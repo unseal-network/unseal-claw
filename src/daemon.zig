@@ -1244,12 +1244,18 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     const has_supervised_channels = hasSupervisedChannels(config);
     const has_runtime_dependent_channels = channel_catalog.hasRuntimeDependentChannels(config);
 
+    const is_unseal_mode = config.isUnsealMode();
+
     var state = DaemonState{
         .started = true,
         .gateway_host = host,
         .gateway_port = port,
     };
-    state.addComponent("gateway");
+    if (!is_unseal_mode) {
+        state.addComponent("gateway");
+    } else {
+        health.markComponentOk("gateway");
+    }
 
     if (has_supervised_channels) {
         state.addComponent("channels");
@@ -1290,13 +1296,16 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     // Event bus (created before gateway+scheduler so all threads can publish)
     var event_bus = bus_mod.Bus.init();
 
-    // Spawn gateway thread
-    state.markRunning("gateway");
-    const gw_thread = std.Thread.spawn(.{ .stack_size = thread_stacks.DAEMON_SERVICE_STACK_SIZE }, gatewayThread, .{ allocator, config, host, port, &state, &event_bus }) catch |err| {
-        state.markError("gateway", @errorName(err));
-        try stdout.print("Failed to spawn gateway: {}\n", .{err});
-        return err;
-    };
+    // Spawn gateway thread (skipped in unseal mode — no HTTP server needed)
+    var gw_thread: ?std.Thread = null;
+    if (!is_unseal_mode) {
+        state.markRunning("gateway");
+        gw_thread = std.Thread.spawn(.{ .stack_size = thread_stacks.DAEMON_SERVICE_STACK_SIZE }, gatewayThread, .{ allocator, config, host, port, &state, &event_bus }) catch |err| {
+            state.markError("gateway", @errorName(err));
+            try stdout.print("Failed to spawn gateway: {}\n", .{err});
+            return err;
+        };
+    }
 
     // Spawn heartbeat thread
     var hb_thread: ?std.Thread = null;
@@ -1405,7 +1414,7 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     event_bus.close();
 
     // Write final state
-    state.markError("gateway", "shutting down");
+    if (!is_unseal_mode) state.markError("gateway", "shutting down");
     writeStateFile(allocator, state_path, &state) catch {};
 
     // Wait for threads
@@ -1414,7 +1423,7 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     if (chan_thread) |t| t.join();
     if (sched_thread) |t| t.join();
     if (hb_thread) |t| t.join();
-    gw_thread.join();
+    if (gw_thread) |t| t.join();
 
     // Stop tunnel if running
     if (tunnel) |*t| {

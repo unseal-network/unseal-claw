@@ -6,6 +6,7 @@ const Provider = @import("root.zig").Provider;
 const reliable = @import("reliable.zig");
 const router = @import("router.zig");
 const api_key = @import("api_key.zig");
+const unseal_provider_queue = @import("../channels/unseal_provider_queue.zig");
 
 const HolderPlan = struct {
     name: []const u8,
@@ -384,6 +385,45 @@ pub const RuntimeProviderBundle = struct {
         return self.primary_key;
     }
 
+    /// Replace the primary provider with credentials from a `context.assign` event.
+    ///
+    /// Creates a new ProviderHolder for `entry.provider` / `entry.api_key`,
+    /// then atomically swaps it in as the primary holder, freeing the old one.
+    /// Router/reliable wrappers are NOT updated; hotSwap only affects the primary
+    /// (unseal channel always uses a simple single-provider bundle).
+    pub fn hotSwap(
+        self: *RuntimeProviderBundle,
+        allocator: std.mem.Allocator,
+        entry: unseal_provider_queue.ProviderEntryInput,
+    ) !void {
+        const new_holder = try allocator.create(ProviderHolder);
+        errdefer allocator.destroy(new_holder);
+        new_holder.* = ProviderHolder.fromConfigWithApiMode(
+            allocator,
+            entry.provider,
+            entry.api_key,
+            null, // base_url — use provider default
+            true, // native_tools
+            null, // user_agent
+            .chat_completions, // api_mode
+            null, // max_streaming_prompt_bytes
+            false, // chat_template_enable_thinking_param
+        );
+
+        const new_key = try allocator.dupe(u8, entry.api_key);
+        errdefer allocator.free(new_key);
+
+        // Swap: free old primary.
+        if (self.primary_holder) |old| {
+            old.deinit();
+            allocator.destroy(old);
+        }
+        if (self.primary_key) |old_key| allocator.free(old_key);
+
+        self.primary_holder = new_holder;
+        self.primary_key = new_key;
+    }
+
     pub fn deinit(self: *RuntimeProviderBundle) void {
         const had_reliable = self.reliable_ptr != null;
         const had_router = self.router_ptr != null;
@@ -655,4 +695,59 @@ test "RuntimeProviderBundle builds router-backed provider when model routes are 
     try std.testing.expectEqual(@as(usize, 2), bundle.router_provider_names.?.len);
     try std.testing.expectEqualStrings("openrouter", bundle.router_provider_names.?[0]);
     try std.testing.expectEqualStrings("groq", bundle.router_provider_names.?[1]);
+}
+
+test "RuntimeProviderBundle.hotSwap replaces primary provider without crash or leak" {
+    var cfg = Config{
+        .workspace_dir = "/tmp",
+        .config_path = "/tmp/config.json",
+        .allocator = std.testing.allocator,
+        .default_provider = "openai",
+    };
+    cfg.reliability.provider_retries = 0;
+
+    var bundle = try RuntimeProviderBundle.init(std.testing.allocator, &cfg);
+    defer bundle.deinit();
+
+    try bundle.hotSwap(std.testing.allocator, .{
+        .api_key = "sk-ant-new",
+        .provider = "anthropic",
+        .model = "claude-opus-4-5",
+        .soul = null,
+        .expires_at = std.time.timestamp() + 3600,
+    });
+
+    // Verify the new primary key is stored.
+    try std.testing.expect(bundle.primary_key != null);
+    try std.testing.expectEqualStrings("sk-ant-new", bundle.primary_key.?);
+}
+
+test "RuntimeProviderBundle.hotSwap can be called multiple times" {
+    var cfg = Config{
+        .workspace_dir = "/tmp",
+        .config_path = "/tmp/config.json",
+        .allocator = std.testing.allocator,
+        .default_provider = "openai",
+    };
+    cfg.reliability.provider_retries = 0;
+
+    var bundle = try RuntimeProviderBundle.init(std.testing.allocator, &cfg);
+    defer bundle.deinit();
+
+    try bundle.hotSwap(std.testing.allocator, .{
+        .api_key = "sk-first",
+        .provider = "anthropic",
+        .model = "claude-3-sonnet",
+        .soul = null,
+        .expires_at = std.time.timestamp() + 3600,
+    });
+    try bundle.hotSwap(std.testing.allocator, .{
+        .api_key = "sk-second",
+        .provider = "openrouter",
+        .model = "openrouter/auto",
+        .soul = null,
+        .expires_at = std.time.timestamp() + 7200,
+    });
+
+    try std.testing.expectEqualStrings("sk-second", bundle.primary_key.?);
 }

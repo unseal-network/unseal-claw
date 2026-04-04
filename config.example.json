@@ -71,6 +71,13 @@
           "allow_from": ["*"]
         }
       }
+    },
+    "unseal": {
+      "homeserver": "https://matrix.unseal.network",
+      "credentials_path": "~/.config/nullclaw/.unseal_credentials.json",
+      "approval_mode": "first_task",
+      "approval_timeout_s": 300,
+      "poll_interval_ms": 2000
     }
   },
 

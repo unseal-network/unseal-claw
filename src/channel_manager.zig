@@ -97,6 +97,7 @@ pub const ChannelManager = struct {
             .signal => |ls| ls.last_activity.load(.acquire),
             .matrix => |ls| ls.last_activity.load(.acquire),
             .max => |ls| ls.last_activity.load(.acquire),
+            .unseal => |ls| ls.last_activity.load(.acquire),
         };
     }
 
@@ -106,6 +107,7 @@ pub const ChannelManager = struct {
             .signal => |ls| ls.stop_requested.store(true, .release),
             .matrix => |ls| ls.stop_requested.store(true, .release),
             .max => |ls| ls.stop_requested.store(true, .release),
+            .unseal => |ls| ls.stop_requested.store(true, .release),
         }
     }
 
@@ -115,6 +117,7 @@ pub const ChannelManager = struct {
             .signal => |ls| self.allocator.destroy(ls),
             .matrix => |ls| self.allocator.destroy(ls),
             .max => |ls| self.allocator.destroy(ls),
+            .unseal => |ls| self.allocator.destroy(ls),
         }
     }
 

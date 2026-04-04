@@ -28,6 +28,7 @@ pub const ChannelId = enum {
     nostr,
     web,
     max,
+    unseal,
 };
 
 pub const ChannelMeta = struct {
@@ -72,6 +73,7 @@ pub const known_channels = [_]ChannelMeta{
     .{ .id = .nostr, .key = "nostr", .label = "Nostr", .configured_message = "Nostr configured", .listener_mode = .gateway_loop },
     .{ .id = .web, .key = "web", .label = "Web", .configured_message = "Web configured", .listener_mode = .gateway_loop },
     .{ .id = .max, .key = "max", .label = "Max", .configured_message = "Max configured", .listener_mode = .polling },
+    .{ .id = .unseal, .key = "unseal", .label = "Unseal", .configured_message = "Unseal configured", .listener_mode = .polling },
 };
 
 pub fn isBuildEnabled(channel_id: ChannelId) bool {
@@ -101,6 +103,7 @@ pub fn isBuildEnabled(channel_id: ChannelId) bool {
         .nostr => build_options.enable_channel_nostr,
         .web => build_options.enable_channel_web,
         .max => build_options.enable_channel_max,
+        .unseal => build_options.enable_channel_unseal,
     };
 }
 
@@ -130,6 +133,7 @@ pub fn isBuildEnabledByKey(comptime key: []const u8) bool {
     if (comptime std.mem.eql(u8, key, "nostr")) return build_options.enable_channel_nostr;
     if (comptime std.mem.eql(u8, key, "web")) return build_options.enable_channel_web;
     if (comptime std.mem.eql(u8, key, "max")) return build_options.enable_channel_max;
+    if (comptime std.mem.eql(u8, key, "unseal")) return build_options.enable_channel_unseal;
     return true;
 }
 
@@ -160,6 +164,7 @@ pub fn configuredCount(cfg: *const Config, channel_id: ChannelId) usize {
         .nostr => if (cfg.channels.nostr != null) 1 else 0,
         .web => cfg.channels.web.len,
         .max => cfg.channels.max.len,
+        .unseal => cfg.channels.unseal.len,
     };
 }
 

@@ -894,6 +894,33 @@ pub const ExternalChannelConfig = struct {
     }
 };
 
+// ── Unseal channel config ───────────────────────────────────────
+
+pub const UnsealConfig = struct {
+    /// Logical account identifier (used by channel_catalog primaryAccount logic).
+    account_id: []const u8 = "default",
+    /// Matrix homeserver base URL (e.g. "https://unseal.network").
+    homeserver: []const u8,
+    /// Matrix device ID assigned during registration.
+    device_id: []const u8 = "",
+    /// Matrix user ID (e.g. "@alice:unseal.network").
+    user_id: []const u8 = "",
+    /// Path to credentials JSON file.
+    /// Defaults to "$workspace_dir/.unseal_credentials.json".
+    credentials_path: ?[]const u8 = null,
+    /// Approval mode for incoming tasks.
+    /// "first_task": first task per sender device requires D2D approval;
+    ///   subsequent tasks from the same device are auto-approved within
+    ///   the process lifetime.
+    approval_mode: []const u8 = "first_task",
+    /// Seconds to wait for D2D approval before rejecting a pending task.
+    approval_timeout_s: u32 = 300,
+    /// Seconds to wait for a context.assign after sending context.request.
+    context_request_timeout_s: u32 = 60,
+    /// Matrix /sync poll interval in milliseconds.
+    poll_interval_ms: u32 = 2000,
+};
+
 pub const ChannelsConfig = struct {
     cli: bool = true,
     telegram: []const TelegramConfig = &.{},
@@ -920,6 +947,7 @@ pub const ChannelsConfig = struct {
     max: []const MaxConfig = &.{},
     external: []const ExternalChannelConfig = &.{},
     nostr: ?*NostrConfig = null,
+    unseal: []const UnsealConfig = &.{},
 
     fn primaryAccount(comptime T: type, items: []const T) ?T {
         if (items.len == 0) return null;
@@ -1001,6 +1029,9 @@ pub const ChannelsConfig = struct {
     }
     pub fn externalPrimary(self: *const ChannelsConfig) ?ExternalChannelConfig {
         return primaryAccount(ExternalChannelConfig, self.external);
+    }
+    pub fn unsealPrimary(self: *const ChannelsConfig) ?UnsealConfig {
+        return primaryAccount(UnsealConfig, self.unseal);
     }
 };
 

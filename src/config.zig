@@ -140,6 +140,7 @@ pub const DmScope = config_types.DmScope;
 pub const IdentityLink = config_types.IdentityLink;
 pub const SessionConfig = config_types.SessionConfig;
 pub const NostrConfig = config_types.NostrConfig;
+pub const UnsealConfig = config_types.UnsealConfig;
 
 const SerializedNamedAgentConfig = struct {
     name: []const u8,
@@ -247,6 +248,29 @@ pub const Config = struct {
 
     allocator: std.mem.Allocator,
     arena: ?*std.heap.ArenaAllocator = null,
+
+    /// Returns true when only unseal channels are configured and no other
+    /// channel types are present.  In this mode the gateway HTTP server is
+    /// skipped — the device communicates exclusively via Matrix to-device messages.
+    pub fn isUnsealMode(self: *const Config) bool {
+        if (self.channels.unseal.len == 0) return false;
+        // Any other active channel disqualifies unseal-only mode.
+        inline for (std.meta.fields(config_types.ChannelsConfig)) |field| {
+            if (comptime std.mem.eql(u8, field.name, "unseal")) continue;
+            if (comptime std.mem.eql(u8, field.name, "cli")) continue;
+            const val = @field(self.channels, field.name);
+            switch (@typeInfo(field.type)) {
+                .pointer => |ptr| {
+                    if (ptr.size == .slice and val.len > 0) return false;
+                },
+                .optional => {
+                    if (val != null) return false;
+                },
+                else => {},
+            }
+        }
+        return true;
+    }
 
     /// Look up a provider's API key from the providers list.
     pub fn getProviderKey(self: *const Config, name: []const u8) ?[]const u8 {
