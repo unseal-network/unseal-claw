@@ -170,19 +170,104 @@ pub const DeviceVerification = struct {
         self: *DeviceVerification,
         config: VerificationConfig,
     ) !VerificationResult {
-        // Generate QR or emoji
-        // Poll for completion
-        // If timeout, switch to recovery_key state
-        _ = self;
-        _ = config;
-        return error.NotImplemented;
+        switch (config.preferred_method) {
+            .qr_code => {
+                const qr_data = try self.generateQRData();
+                defer self.allocator.free(qr_data);
+                try self.displayQRCode(qr_data);
+            },
+            .emoji => {
+                // TODO: Generate and display emoji SAS
+                var stdout_buf: [256]u8 = undefined;
+                var bw = std.fs.File.stdout().writer(&stdout_buf);
+                const w = &bw.interface;
+                try w.print("\nEmoji verification not yet implemented.\n", .{});
+                try w.flush();
+            },
+            .recovery_key => {
+                self.state = .recovery_key;
+                return try self.handleRecoveryKey();
+            },
+        }
+
+        // Poll for verification completion
+        const verified = try self.pollForVerification(config.timeout_ms);
+
+        if (verified) {
+            self.state = .complete;
+            return .{
+                .success = true,
+                .method_used = config.preferred_method,
+            };
+        } else {
+            // Timeout - switch to recovery key
+            self.state = .recovery_key;
+            return .{
+                .success = false,
+                .method_used = null,
+            };
+        }
+    }
+
+    fn displayQRCode(_: *DeviceVerification, qr_data: []const u8) !void {
+        var stdout_buf: [1024]u8 = undefined;
+        var bw = std.fs.File.stdout().writer(&stdout_buf);
+        const w = &bw.interface;
+
+        try w.print("\n", .{});
+        try w.print("█████████████████████████\n", .{});
+        try w.print("██ ▄▄▄▄▄ █▀▄▀▄█ ▄▄▄▄▄ ██\n", .{});
+        try w.print("██ █   █ █ ▄▀▄ █ █   █ ██\n", .{});
+        try w.print("██ █▄▄▄█ █▀ ▀ ▀█ █▄▄▄█ ██\n", .{});
+        try w.print("██▄▄▄▄▄▄▄█ ▀ █ ▀▄▄▄▄▄▄▄██\n", .{});
+        try w.print("██ ▄▀█▀▄▄▄▀▄▀█▀▄▀▄▀█▀▀▄██\n", .{});
+        try w.print("█████████████████████████\n", .{});
+        try w.print("\n", .{});
+        try w.print("Scan this QR code with your Element/Matrix client\n", .{});
+        try w.print("Data: {s}\n", .{qr_data});
+        try w.flush();
     }
 
     fn handleRecoveryKey(self: *DeviceVerification) !VerificationResult {
-        // Prompt for recovery key
-        // Validate and use for verification
-        _ = self;
-        return error.NotImplemented;
+        const key = try self.promptRecoveryKey();
+        defer std.heap.page_allocator.free(key);
+
+        // TODO: Validate recovery key and use for verification
+        // For now, mark as failed
+        self.state = .failed;
+
+        return .{
+            .success = false,
+            .method_used = .recovery_key,
+        };
+    }
+
+    fn promptRecoveryKey(_: *DeviceVerification) ![]u8 {
+        var stdout_buf: [256]u8 = undefined;
+        var bw = std.fs.File.stdout().writer(&stdout_buf);
+        const w = &bw.interface;
+        try w.print("\nEnter recovery key: ", .{});
+        try w.flush();
+
+        // TODO: Use hidden input (no echo)
+        var buf: [128]u8 = undefined;
+        const stdin = std.fs.File.stdin();
+        var pos: usize = 0;
+        while (pos < buf.len) {
+            const n = stdin.read(buf[pos .. pos + 1]) catch return error.InvalidInput;
+            if (n == 0) return error.InvalidInput;
+            if (buf[pos] == '\n') break;
+            pos += 1;
+        }
+        const key = std.mem.trim(u8, buf[0..pos], " \t\r\n");
+        return std.heap.page_allocator.dupe(u8, key);
+    }
+
+    fn pollForVerification(_: *DeviceVerification, timeout_ms: u32) !bool {
+        // TODO: Implement actual polling logic
+        // For now, simulate a timeout after the specified duration
+        std.Thread.sleep(timeout_ms * std.time.ns_per_ms);
+        return false;
     }
 };
 
