@@ -265,11 +265,15 @@ pub const DeviceVerification = struct {
         try w.print("DEBUG: Body: {s}\n", .{body});
         try w.flush();
 
+        var headers = [_][2][]const u8{
+            .{ "Content-Type", "application/json" },
+        };
+
         const req = matrix_client_mod.HttpRequest{
             .method = "PUT",
             .url = url,
             .body = body,
-            .headers = null,
+            .headers = &headers,
         };
 
         const resp = try transport(self.allocator, req);
@@ -280,7 +284,8 @@ pub const DeviceVerification = struct {
         try w.print("DEBUG: Response body: {s}\n", .{resp.body});
         try w.flush();
 
-        if (resp.status != 200) {
+        // Matrix returns 200 for success, but some servers might return other 2xx codes
+        if (resp.status < 200 or resp.status >= 300) {
             return error.SendRequestFailed;
         }
     }
