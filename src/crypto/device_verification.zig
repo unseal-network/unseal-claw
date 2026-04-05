@@ -234,11 +234,19 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(url);
 
-        // Build messages JSON
+        // Build messages JSON according to Matrix spec
+        // https://spec.matrix.org/v1.9/client-server-api/#mkeyverificationrequest
+        const content_json = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"from_device\":\"{s}\",\"transaction_id\":\"{s}\",\"methods\":[\"m.sas.v1\"],\"timestamp\":{d}}}",
+            .{ self.device_id, txn_id, std.time.timestamp() },
+        );
+        defer self.allocator.free(content_json);
+
         const messages_json = try std.fmt.allocPrint(
             self.allocator,
-            "{{\"{s}\":{{\"{s}\":{{\"method\":\"m.sas.v1\",\"timestamp\":{d},\"methods\":[\"m.sas.v1\"]}}}}}}",
-            .{ self.user_id, target_device_id, std.time.timestamp() },
+            "{{\"{s}\":{{\"{s}\":{s}}}}}",
+            .{ self.user_id, target_device_id, content_json },
         );
         defer self.allocator.free(messages_json);
 
@@ -249,6 +257,14 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(body);
 
+        // Debug output
+        var stdout_buf: [2048]u8 = undefined;
+        var bw = std.fs.File.stdout().writer(&stdout_buf);
+        const w = &bw.interface;
+        try w.print("DEBUG: URL: {s}\n", .{url});
+        try w.print("DEBUG: Body: {s}\n", .{body});
+        try w.flush();
+
         const req = matrix_client_mod.HttpRequest{
             .method = "PUT",
             .url = url,
@@ -258,6 +274,11 @@ pub const DeviceVerification = struct {
 
         const resp = try transport(self.allocator, req);
         defer self.allocator.free(resp.body);
+
+        // Debug response
+        try w.print("DEBUG: Response status: {d}\n", .{resp.status});
+        try w.print("DEBUG: Response body: {s}\n", .{resp.body});
+        try w.flush();
 
         if (resp.status != 200) {
             return error.SendRequestFailed;
