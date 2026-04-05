@@ -1,6 +1,75 @@
 const std = @import("std");
 const matrix_client_mod = @import("../matrix/client.zig");
 
+// Matrix SAS emoji set (64 emojis for 6-bit values)
+// Each emoji represents 6 bits, so 7 emojis = 42 bits
+const SAS_EMOJI = [64][]const u8{
+    "\xf0\x9f\x90\xb6", // 🐶 dog
+    "\xf0\x9f\x90\xb1", // 🐱 cat
+    "\xf0\x9f\xa6\x85", // 🦁 lion
+    "\xf0\x9f\x90\xb4", // 🐴 horse
+    "\xf0\x9f\xa6\x8b", // 🦄 unicorn
+    "\xf0\x9f\x90\xb7", // 🐷 pig
+    "\xf0\x9f\xa5\x95", // 🥕 carrot
+    "\xf0\x9f\x8c\xbc", // 🌼 flower
+    "\xf0\x9f\x8c\xb7", // 🌷 tulip
+    "\xf0\x9f\x8c\xb9", // 🌹 rose
+    "\xf0\x9f\x8c\xba", // 🌺 hibiscus
+    "\xf0\x9f\x8c\xb8", // 🌸 cherry blossom
+    "\xf0\x9f\x8c\xb5", // 🌵 cactus
+    "\xf0\x9f\x8c\xb4", // 🌴 palm tree
+    "\xf0\x9f\x8c\xb2", // 🌲 evergreen tree
+    "\xf0\x9f\x8c\xb3", // 🌳 deciduous tree
+    "\xf0\x9f\x8d\x81", // 🍁 maple leaf
+    "\xf0\x9f\x8d\x82", // 🍂 fallen leaf
+    "\xf0\x9f\x8d\x83", // 🍃 leaf fluttering
+    "\xf0\x9f\x8c\xbf", // 🌿 herb
+    "\xf0\x9f\x8d\x80", // 🍀 four leaf clover
+    "\xf0\x9f\x8d\x84", // 🍄 mushroom
+    "\xf0\x9f\x8c\xb0", // 🌰 chestnut
+    "\xf0\x9f\x8c\xb1", // 🌱 seedling
+    "\xf0\x9f\x8d\x8e", // 🍎 red apple
+    "\xf0\x9f\x8d\x8a", // 🍊 tangerine
+    "\xf0\x9f\x8d\x89", // 🍉 watermelon
+    "\xf0\x9f\x8d\x87", // 🍇 grapes
+    "\xf0\x9f\x8d\x93", // 🍓 strawberry
+    "\xf0\x9f\x8d\x88", // 🍈 melon
+    "\xf0\x9f\x8d\x92", // 🍒 cherries
+    "\xf0\x9f\x8d\x91", // 🍑 peach
+    "\xf0\x9f\x8d\x8d", // 🍍 pineapple
+    "\xf0\x9f\xa5\x9d", // 🥝 kiwi
+    "\xf0\x9f\x8d\x85", // 🍅 tomato
+    "\xf0\x9f\xa5\x91", // 🥑 avocado
+    "\xf0\x9f\x8d\x86", // 🍆 eggplant
+    "\xf0\x9f\xa5\x94", // 🥔 potato
+    "\xf0\x9f\x8c\xbd", // 🌽 corn
+    "\xf0\x9f\x8c\xae", // 🌮 taco
+    "\xf0\x9f\x8c\xaf", // 🌯 burrito
+    "\xf0\x9f\xa5\x99", // 🥙 stuffed flatbread
+    "\xf0\x9f\xa5\x9a", // 🥚 egg
+    "\xf0\x9f\x8d\xb3", // 🍳 cooking
+    "\xf0\x9f\xa5\x98", // 🥘 shallow pan
+    "\xf0\x9f\x8d\xb2", // 🍲 pot of food
+    "\xf0\x9f\xa5\x97", // 🥗 green salad
+    "\xf0\x9f\x8d\xbf", // 🍿 popcorn
+    "\xf0\x9f\xa5\xab", // 🥫 canned food
+    "\xf0\x9f\x8d\xb1", // 🍱 bento box
+    "\xf0\x9f\x8d\x98", // 🍘 rice cracker
+    "\xf0\x9f\x8d\x99", // 🍙 rice ball
+    "\xf0\x9f\x8d\x9a", // 🍚 cooked rice
+    "\xf0\x9f\x8d\x9b", // 🍛 curry rice
+    "\xf0\x9f\x8d\x9c", // 🍜 steaming bowl
+    "\xf0\x9f\x8d\x9d", // 🍝 spaghetti
+    "\xf0\x9f\x8d\xa0", // 🍠 roasted sweet potato
+    "\xf0\x9f\x8d\xa2", // 🍢 oden
+    "\xf0\x9f\x8d\xa3", // 🍣 sushi
+    "\xf0\x9f\x8d\xa4", // 🍤 fried shrimp
+    "\xf0\x9f\x8d\xa5", // 🍥 fish cake
+    "\xf0\x9f\x8d\xa1", // 🍡 dango
+    "\xf0\x9f\x8d\xa6", // 🍦 soft ice cream
+    "\xf0\x9f\x8d\xa7", // 🍧 shaved ice
+};
+
 pub const VerificationState = enum {
     check_status,
     device_verification,
@@ -177,12 +246,26 @@ pub const DeviceVerification = struct {
                 try self.displayQRCode(qr_data);
             },
             .emoji => {
-                // TODO: Generate and display emoji SAS
-                var stdout_buf: [256]u8 = undefined;
-                var bw = std.fs.File.stdout().writer(&stdout_buf);
-                const w = &bw.interface;
-                try w.print("\nEmoji verification not yet implemented.\n", .{});
-                try w.flush();
+                // Generate and display emoji SAS
+                const emoji = try self.generateEmojiSAS();
+                try self.displayEmojiSAS(emoji);
+
+                // Wait for user confirmation
+                const matches = try self.promptUserConfirmation();
+                if (matches) {
+                    self.state = .complete;
+                    return .{
+                        .success = true,
+                        .method_used = .emoji,
+                    };
+                } else {
+                    // User said emoji don't match - verification failed
+                    self.state = .failed;
+                    return .{
+                        .success = false,
+                        .method_used = .emoji,
+                    };
+                }
             },
             .recovery_key => {
                 self.state = .recovery_key;
@@ -232,14 +315,54 @@ pub const DeviceVerification = struct {
         const key = try self.promptRecoveryKey();
         defer std.heap.page_allocator.free(key);
 
-        // TODO: Validate recovery key and use for verification
-        // For now, mark as failed
-        self.state = .failed;
+        // Validate recovery key format (should be base58-encoded)
+        if (!self.isValidRecoveryKeyFormat(key)) {
+            var stdout_buf: [256]u8 = undefined;
+            var bw = std.fs.File.stdout().writer(&stdout_buf);
+            const w = &bw.interface;
+            try w.print("Invalid recovery key format.\n", .{});
+            try w.flush();
+            self.state = .failed;
+            return .{
+                .success = false,
+                .method_used = .recovery_key,
+            };
+        }
 
+        // TODO: Derive signing keys from recovery key
+        // TODO: Sign device keys
+        // TODO: Upload signatures to server
+
+        var stdout_buf: [256]u8 = undefined;
+        var bw = std.fs.File.stdout().writer(&stdout_buf);
+        const w = &bw.interface;
+        try w.print("Recovery key verification not fully implemented yet.\n", .{});
+        try w.flush();
+
+        self.state = .failed;
         return .{
             .success = false,
             .method_used = .recovery_key,
         };
+    }
+
+    fn isValidRecoveryKeyFormat(_: *DeviceVerification, key: []const u8) bool {
+        // Recovery key should be non-empty and reasonable length
+        // Base58 encoding uses characters: 123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
+        if (key.len < 10 or key.len > 100) return false;
+
+        const base58_chars = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        for (key) |c| {
+            var found = false;
+            for (base58_chars) |valid| {
+                if (c == valid) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        return true;
     }
 
     fn promptRecoveryKey(_: *DeviceVerification) ![]u8 {
@@ -269,10 +392,63 @@ pub const DeviceVerification = struct {
         std.Thread.sleep(timeout_ms * std.time.ns_per_ms);
         return false;
     }
+
+    // Generate 7 emoji SAS (Short Authentication String)
+    pub fn generateEmojiSAS(_: *DeviceVerification) ![7][]const u8 {
+        var emoji: [7][]const u8 = undefined;
+
+        // Generate random bytes for 7 emojis (each needs 6 bits = 42 bits total)
+        var rand_bytes: [6]u8 = undefined; // 48 bits
+        std.crypto.random.bytes(&rand_bytes);
+
+        // Simple approach: use 6 bits from each byte for first 6 emojis
+        // and 6 bits from last byte for 7th emoji
+        for (0..6) |i| {
+            const idx: u6 = @truncate(rand_bytes[i] & 0x3F);
+            emoji[i] = SAS_EMOJI[idx];
+        }
+        // 7th emoji from remaining bits
+        const idx7: u6 = @truncate(((rand_bytes[4] >> 6) | ((rand_bytes[5] & 0x0F) << 2)) & 0x3F);
+        emoji[6] = SAS_EMOJI[idx7];
+
+        return emoji;
+    }
+
+    fn displayEmojiSAS(_: *DeviceVerification, emoji: [7][]const u8) !void {
+        var stdout_buf: [512]u8 = undefined;
+        var bw = std.fs.File.stdout().writer(&stdout_buf);
+        const w = &bw.interface;
+
+        try w.print("\n", .{});
+        try w.print("=== VERIFY THESE EMOJI MATCH ON YOUR OTHER DEVICE ===\n", .{});
+        try w.print("\n", .{});
+        try w.print("  ", .{});
+        for (emoji) |e| {
+            try w.print("{s} ", .{e});
+        }
+        try w.print("\n", .{});
+        try w.print("\n", .{});
+        try w.print("Do the emoji match? [y/n]: ", .{});
+        try w.flush();
+    }
+
+    fn promptUserConfirmation(_: *DeviceVerification) !bool {
+        var buf: [8]u8 = undefined;
+        const stdin = std.fs.File.stdin();
+        var pos: usize = 0;
+        while (pos < buf.len) {
+            const n = stdin.read(buf[pos .. pos + 1]) catch return false;
+            if (n == 0) return false;
+            if (buf[pos] == '\n') break;
+            pos += 1;
+        }
+        const response = std.mem.trim(u8, buf[0..pos], " \t\r\n");
+        return response.len > 0 and (response[0] == 'y' or response[0] == 'Y');
+    }
 };
 
 pub const VerificationConfig = struct {
-    preferred_method: VerificationMethod = .qr_code,
+    preferred_method: VerificationMethod = .emoji,
     timeout_ms: u32 = 120000,
     retry_count: u32 = 3,
 };

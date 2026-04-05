@@ -21,9 +21,9 @@ pub fn displayVerificationMenu() !device_verification_mod.VerificationMethod {
     try w.print("\n=== Device Verification ===\n", .{});
     try w.print("New device detected. Verification required for end-to-end encryption.\n\n", .{});
     try w.print("Select verification method:\n", .{});
-    try w.print("[1] QR Code (scan with Element app) - Recommended\n", .{});
-    try w.print("[2] Emoji comparison (7 emojis)\n", .{});
-    try w.print("[3] Recovery key\n\n", .{});
+    try w.print("[1] Emoji comparison (7 emojis) - Recommended\n", .{});
+    try w.print("[2] Recovery key\n", .{});
+    try w.print("[3] QR Code (scan with Element app)\n\n", .{});
     try w.print("Choice: ", .{});
     try w.flush();
 
@@ -32,12 +32,12 @@ pub fn displayVerificationMenu() !device_verification_mod.VerificationMethod {
     const input = try readLine(&buf);
 
     if (input) |choice| {
-        if (choice.len > 0 and choice[0] == '1') return .qr_code;
-        if (choice.len > 0 and choice[0] == '2') return .emoji;
-        if (choice.len > 0 and choice[0] == '3') return .recovery_key;
+        if (choice.len > 0 and choice[0] == '1') return .emoji;
+        if (choice.len > 0 and choice[0] == '2') return .recovery_key;
+        if (choice.len > 0 and choice[0] == '3') return .qr_code;
     }
 
-    return .qr_code; // Default
+    return .emoji; // Default
 }
 
 pub fn displayQRCode(qr_data: []const u8) !void {
