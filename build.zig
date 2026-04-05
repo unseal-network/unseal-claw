@@ -622,5 +622,26 @@ pub fn build(b: *std.Build) void {
         const exe_tests = b.addTest(.{ .root_module = exe.root_module });
         test_step.dependOn(&b.addRunArtifact(lib_tests).step);
         test_step.dependOn(&b.addRunArtifact(exe_tests).step);
+
+        // ---------- tests directory ----------
+        const tests_mod = b.createModule(.{
+            .root_source_file = b.path("tests/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "nullclaw", .module = lib_mod.? }},
+        });
+        tests_mod.addImport("build_options", build_options_module);
+        if (sqlite3) |lib| {
+            tests_mod.linkLibrary(lib);
+        }
+        if (enable_postgres) {
+            tests_mod.linkSystemLibrary("pq", .{});
+        }
+        if (enable_channel_unseal) {
+            tests_mod.addIncludePath(b.path("vendor/libolm"));
+            tests_mod.addObjectFile(b.path("vendor/libolm/libolm.a"));
+        }
+        const tests_tests = b.addTest(.{ .root_module = tests_mod });
+        test_step.dependOn(&b.addRunArtifact(tests_tests).step);
     }
 }

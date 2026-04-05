@@ -11,6 +11,14 @@ pub const http_util = @import("http_util.zig");
 pub const net_security = @import("net_security.zig");
 pub const websocket = @import("websocket.zig");
 
+// Crypto utilities
+pub const crypto = struct {
+    pub const device_verification = @import("crypto/device_verification.zig");
+    pub const megolm = @import("crypto/megolm.zig");
+    pub const olm = @import("crypto/olm.zig");
+    pub const sessions = @import("crypto/sessions.zig");
+};
+
 // Phase 1: Core
 pub const bus = @import("bus.zig");
 pub const config = @import("config.zig");
