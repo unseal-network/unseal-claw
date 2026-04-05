@@ -878,6 +878,17 @@ pub fn mockTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!Ht
             };
         }
     }
+    if (std.mem.indexOf(u8, req.url, "auth_metadata") != null) {
+        return HttpResponse{
+            .status = 200,
+            .body = try allocator.dupe(u8,
+                \\{"issuer":"https://auth.example.com/",
+                \\"device_authorization_endpoint":"https://auth.example.com/device_authorization",
+                \\"token_endpoint":"https://auth.example.com/token",
+                \\"registration_endpoint":"https://auth.example.com/oauth2/registration"}
+            ),
+        };
+    }
     if (std.mem.endsWith(u8, req.url, "auth_issuer") or
         std.mem.indexOf(u8, req.url, "auth_issuer") != null)
     {
