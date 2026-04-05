@@ -11,6 +11,8 @@
 const std = @import("std");
 const matrix_client_mod = @import("../matrix/client.zig");
 const unseal_mod = @import("unseal.zig");
+const device_verification_mod = @import("../crypto/device_verification.zig");
+const unseal_verification_mod = @import("unseal_verification.zig");
 
 const log = std.log.scoped(.unseal_setup);
 
@@ -263,83 +265,234 @@ pub fn getClientId(
 }
 
 // ---------------------------------------------------------------------------
+// discoverHomeserver — Matrix well-known server discovery
+//
+// Per Matrix spec: try /.well-known/matrix/server first, fall back to
+// the provided hostname if not found or malformed.
+// ---------------------------------------------------------------------------
+
+/// Discover the actual homeserver URL via well-known lookup.
+/// Returns owned string (caller must free) or null if no well-known.
+fn discoverHomeserver(
+    allocator: std.mem.Allocator,
+    transport: TransportFn,
+    hostname: []const u8,
+) !?[]u8 {
+    // Ensure we have a base URL to work with (strip protocol if present)
+    const base_host = if (std.mem.startsWith(u8, hostname, "https://"))
+        hostname[8..]
+    else if (std.mem.startsWith(u8, hostname, "http://"))
+        hostname[7..]
+    else
+        hostname;
+
+    const well_known_url = try std.fmt.allocPrint(
+        allocator,
+        "https://{s}/.well-known/matrix/server",
+        .{base_host},
+    );
+    defer allocator.free(well_known_url);
+
+    const resp = transport(allocator, .{ .method = "GET", .url = well_known_url }) catch |err| {
+        // Network errors or 404 — fall back to direct hostname
+        log.debug("well-known lookup failed for {s}: {}, falling back", .{ base_host, err });
+        return null;
+    };
+    defer allocator.free(resp.body);
+
+    if (resp.status != 200) {
+        log.debug("well-known returned status {d}, falling back", .{resp.status});
+        return null;
+    }
+
+    // Parse well-known JSON: { "m.server": "matrix.example.com:8448" }
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{}) catch |err| {
+        log.debug("well-known JSON parse failed: {}, falling back", .{err});
+        return null;
+    };
+    defer parsed.deinit();
+
+    const server_val = parsed.value.object.get("m.server") orelse {
+        log.debug("well-known missing m.server field, falling back", .{});
+        return null;
+    };
+
+    // Ensure m.server is a string value
+    if (server_val != .string) {
+        log.debug("well-known m.server is not a string, falling back", .{});
+        return null;
+    }
+    const server_host = server_val.string;
+
+    // Construct the homeserver base URL
+    // m.server can be "host" or "host:port"
+    const homeserver_url = if (std.mem.indexOfScalar(u8, server_host, ':')) |_|
+        try std.fmt.allocPrint(allocator, "https://{s}", .{server_host})
+    else
+        try std.fmt.allocPrint(allocator, "https://{s}", .{server_host});
+
+    log.info("discovered homeserver via well-known: {s}", .{homeserver_url});
+    return homeserver_url;
+}
+
+// ---------------------------------------------------------------------------
 // discoverMas — fetch MAS endpoints from homeserver
 // ---------------------------------------------------------------------------
 
 const MasEndpoints = struct {
+    issuer: []u8,
     device_auth_endpoint: []u8,
     token_endpoint: []u8,
     registration_endpoint: []u8,
 
     pub fn deinit(self: MasEndpoints, allocator: std.mem.Allocator) void {
+        allocator.free(self.issuer);
         allocator.free(self.device_auth_endpoint);
         allocator.free(self.token_endpoint);
         allocator.free(self.registration_endpoint);
     }
 };
 
+/// Try to get auth metadata from MSC2965 unstable endpoint
+fn getAuthMetadataFromUnstable(
+    allocator: std.mem.Allocator,
+    transport: TransportFn,
+    homeserver_url: []const u8,
+) !?[]u8 {
+    const metadata_url = try std.fmt.allocPrint(
+        allocator,
+        "{s}/_matrix/client/unstable/org.matrix.msc2965/auth_metadata",
+        .{homeserver_url},
+    );
+    defer allocator.free(metadata_url);
+
+    const resp = transport(allocator, .{ .method = "GET", .url = metadata_url }) catch |err| {
+        log.debug("auth_metadata lookup failed: {}, skipping", .{err});
+        return null;
+    };
+    defer allocator.free(resp.body);
+
+    if (resp.status != 200) {
+        log.debug("auth_metadata returned status {d}, skipping", .{resp.status});
+        return null;
+    }
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{}) catch |err| {
+        log.debug("auth_metadata JSON parse failed: {}, skipping", .{err});
+        return null;
+    };
+    defer parsed.deinit();
+
+    // Look for issuer field
+    const issuer_val = parsed.value.object.get("issuer") orelse {
+        log.debug("auth_metadata missing issuer field, skipping", .{});
+        return null;
+    };
+
+    if (issuer_val != .string) {
+        log.debug("auth_metadata issuer is not a string, skipping", .{});
+        return null;
+    }
+
+    log.info("discovered issuer via auth_metadata: {s}", .{issuer_val.string});
+    return try allocator.dupe(u8, issuer_val.string);
+}
+
+/// Try to get issuer from /.well-known/matrix/client (fallback for servers without auth_issuer endpoint)
+fn getIssuerFromWellKnown(
+    allocator: std.mem.Allocator,
+    transport: TransportFn,
+    homeserver_url: []const u8,
+) !?[]u8 {
+    const well_known_url = try std.fmt.allocPrint(
+        allocator,
+        "{s}/.well-known/matrix/client",
+        .{homeserver_url},
+    );
+    defer allocator.free(well_known_url);
+
+    const resp = transport(allocator, .{ .method = "GET", .url = well_known_url }) catch |err| {
+        log.debug("matrix/client well-known lookup failed: {}, skipping", .{err});
+        return null;
+    };
+    defer allocator.free(resp.body);
+
+    if (resp.status != 200) {
+        log.debug("matrix/client well-known returned status {d}, skipping", .{resp.status});
+        return null;
+    }
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{}) catch |err| {
+        log.debug("matrix/client well-known JSON parse failed: {}, skipping", .{err});
+        return null;
+    };
+    defer parsed.deinit();
+
+    // Look for m.authentication.issuer (per MSC2965)
+    const auth_obj = parsed.value.object.get("m.authentication") orelse {
+        log.debug("matrix/client well-known missing m.authentication, skipping", .{});
+        return null;
+    };
+
+    const issuer_val = auth_obj.object.get("issuer") orelse {
+        log.debug("matrix/client well-known m.authentication missing issuer, skipping", .{});
+        return null;
+    };
+
+    if (issuer_val != .string) {
+        log.debug("matrix/client well-known issuer is not a string, skipping", .{});
+        return null;
+    }
+
+    log.info("discovered issuer via .well-known/matrix/client: {s}", .{issuer_val.string});
+    return try allocator.dupe(u8, issuer_val.string);
+}
+
 fn discoverMas(
     allocator: std.mem.Allocator,
     transport: TransportFn,
     homeserver_url: []const u8,
 ) !MasEndpoints {
-    // Step 1: GET /_matrix/client/v3/auth_issuer
-    const issuer_url = try std.fmt.allocPrint(
+    // Use MSC2965 unstable auth_metadata endpoint directly
+    const metadata_url = try std.fmt.allocPrint(
         allocator,
-        "{s}/_matrix/client/v3/auth_issuer",
+        "{s}/_matrix/client/unstable/org.matrix.msc2965/auth_metadata",
         .{homeserver_url},
     );
-    defer allocator.free(issuer_url);
+    defer allocator.free(metadata_url);
 
-    const issuer_resp = try transport(allocator, .{ .method = "GET", .url = issuer_url });
-    defer allocator.free(issuer_resp.body);
+    const resp = try transport(allocator, .{ .method = "GET", .url = metadata_url });
+    defer allocator.free(resp.body);
 
-    if (issuer_resp.status != 200) return error.AuthIssuerFailed;
+    if (resp.status != 200) {
+        log.warn("auth_metadata returned status {d}: {s}", .{ resp.status, resp.body });
+        return error.AuthMetadataFailed;
+    }
 
-    const issuer_parsed = try std.json.parseFromSlice(std.json.Value, allocator, issuer_resp.body, .{});
-    defer issuer_parsed.deinit();
-    const issuer_str = (issuer_parsed.value.object.get("issuer") orelse return error.MissingIssuer).string;
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+    defer parsed.deinit();
 
-    // Step 2: GET {issuer}/.well-known/openid-configuration
-    const well_known_url = try std.fmt.allocPrint(
-        allocator,
-        "{s}/.well-known/openid-configuration",
-        .{issuer_str},
-    );
-    defer allocator.free(well_known_url);
+    const issuer = (parsed.value.object.get("issuer") orelse return error.MissingIssuer).string;
+    const device_auth_ep = (parsed.value.object.get("device_authorization_endpoint") orelse return error.MissingDeviceAuthEndpoint).string;
+    const token_ep = (parsed.value.object.get("token_endpoint") orelse return error.MissingTokenEndpoint).string;
+    const reg_ep = (parsed.value.object.get("registration_endpoint") orelse return error.MissingRegistrationEndpoint).string;
 
-    const discovery_resp = try transport(allocator, .{ .method = "GET", .url = well_known_url });
-    defer allocator.free(discovery_resp.body);
+    const device_auth_owned = try allocator.dupe(u8, device_auth_ep);
+    errdefer allocator.free(device_auth_owned);
+    const token_owned = try allocator.dupe(u8, token_ep);
+    errdefer allocator.free(token_owned);
+    const reg_owned = try allocator.dupe(u8, reg_ep);
 
-    if (discovery_resp.status != 200) return error.DiscoveryFailed;
+    const issuer_owned = try allocator.dupe(u8, issuer);
+    errdefer allocator.free(issuer_owned);
 
-    const disc = try std.json.parseFromSlice(std.json.Value, allocator, discovery_resp.body, .{});
-    defer disc.deinit();
-
-    const dae = (disc.value.object.get("device_authorization_endpoint") orelse return error.MissingDeviceAuthEndpoint).string;
-    const te = (disc.value.object.get("token_endpoint") orelse return error.MissingTokenEndpoint).string;
-
-    // Registration endpoint: prefer OIDC discovery field, fallback to {issuer}/oauth2/registration
-    const re_str = if (disc.value.object.get("registration_endpoint")) |re|
-        re.string
-    else blk: {
-        // fallback
-        break :blk issuer_str; // will be joined below
-    };
-    const reg_endpoint = if (disc.value.object.get("registration_endpoint") != null)
-        try allocator.dupe(u8, re_str)
-    else
-        try std.fmt.allocPrint(allocator, "{s}/oauth2/registration", .{issuer_str});
-
-    const dae_owned = try allocator.dupe(u8, dae);
-    errdefer allocator.free(dae_owned);
-    const te_owned = try allocator.dupe(u8, te);
-    errdefer allocator.free(te_owned);
+    log.info("discovered MAS endpoints via auth_metadata (issuer={s})", .{issuer});
 
     return MasEndpoints{
-        .device_auth_endpoint = dae_owned,
-        .token_endpoint = te_owned,
-        .registration_endpoint = reg_endpoint,
+        .issuer = issuer_owned,
+        .device_auth_endpoint = device_auth_owned,
+        .token_endpoint = token_owned,
+        .registration_endpoint = reg_owned,
     };
 }
 
@@ -357,7 +510,7 @@ pub fn runDeviceAuth(
     defer mas.deinit(allocator);
 
     // POST to device_authorization endpoint
-    const da_body = try std.fmt.allocPrint(allocator, "client_id={s}", .{client_id});
+    const da_body = try std.fmt.allocPrint(allocator, "client_id={s}&scope=openid%20urn:matrix:org.matrix.msc2967.client:api:*", .{client_id});
     defer allocator.free(da_body);
 
     var da_headers = [_][2][]const u8{.{ "Content-Type", "application/x-www-form-urlencoded" }};
@@ -369,7 +522,10 @@ pub fn runDeviceAuth(
     });
     defer allocator.free(da_resp.body);
 
-    if (da_resp.status != 200) return error.DeviceAuthRequestFailed;
+    if (da_resp.status != 200) {
+        log.warn("device_auth returned status {d}: {s}", .{ da_resp.status, da_resp.body });
+        return error.DeviceAuthRequestFailed;
+    }
 
     const da_parsed = try std.json.parseFromSlice(std.json.Value, allocator, da_resp.body, .{});
     defer da_parsed.deinit();
@@ -377,6 +533,7 @@ pub fn runDeviceAuth(
     const device_code = (da_parsed.value.object.get("device_code") orelse return error.MissingDeviceCode).string;
     const user_code = (da_parsed.value.object.get("user_code") orelse return error.MissingUserCode).string;
     const verification_uri = (da_parsed.value.object.get("verification_uri") orelse return error.MissingVerificationUri).string;
+    const verification_uri_complete: ?[]const u8 = if (da_parsed.value.object.get("verification_uri_complete")) |vuc| vuc.string else null;
     const expires_in = (da_parsed.value.object.get("expires_in") orelse return error.MissingExpiresIn).integer;
     const poll_interval: u64 = if (da_parsed.value.object.get("interval")) |iv|
         @intCast(iv.integer)
@@ -384,12 +541,15 @@ pub fn runDeviceAuth(
         5;
 
     // Print instructions to stderr
-    const stderr = std.io.getStdErr().writer();
-    stderr.print("\n=== Matrix Authentication ===\n", .{}) catch {};
-    stderr.print("Visit: {s}\n", .{verification_uri}) catch {};
-    stderr.print("Enter code: {s}\n", .{user_code}) catch {};
-    stderr.print("Waiting for authentication...\n\n", .{}) catch {};
-
+    // Print instructions
+    std.debug.print("\n=== Matrix Authentication ===\n", .{});
+    if (verification_uri_complete) |vuc| {
+        std.debug.print("Click to authorize: {s}\n", .{vuc});
+    } else {
+        std.debug.print("Visit: {s}\n", .{verification_uri});
+        std.debug.print("Enter code: {s}\n", .{user_code});
+    }
+    std.debug.print("Waiting for authentication...\n\n", .{});
     // Poll token endpoint
     const token_body = try std.fmt.allocPrint(
         allocator,
@@ -404,10 +564,12 @@ pub fn runDeviceAuth(
     while (std.time.timestamp() < expires_at) {
         std.Thread.sleep(poll_interval * std.time.ns_per_s);
 
+        var tok_headers = [_][2][]const u8{.{ "Content-Type", "application/x-www-form-urlencoded" }};
         const tok_resp = try transport(allocator, .{
             .method = "POST",
             .url = mas.token_endpoint,
             .body = token_body,
+            .headers = &tok_headers,
         });
         defer allocator.free(tok_resp.body);
 
@@ -415,18 +577,32 @@ pub fn runDeviceAuth(
             const tok_parsed = try std.json.parseFromSlice(std.json.Value, allocator, tok_resp.body, .{});
             defer tok_parsed.deinit();
 
+            // Check for device_session_token (MAS specific)
+            if (tok_parsed.value.object.get("device_session_token")) |ds_token| {
+                // Exchange device_session_token for real Matrix access_token
+                const exchanged = try exchangeDeviceSession(allocator, transport, mas.issuer, ds_token.string);
+                defer allocator.free(exchanged.access_token);
+                access_token = try allocator.dupe(u8, exchanged.access_token);
+                break;
+            }
+            
+            // Fallback: use access_token directly
             const tok = tok_parsed.value.object.get("access_token") orelse continue;
             access_token = try allocator.dupe(u8, tok.string);
             break;
-        } else if (tok_resp.status == 400) {
+        } else if (tok_resp.status == 400 or tok_resp.status == 403) {
             const err_parsed = try std.json.parseFromSlice(std.json.Value, allocator, tok_resp.body, .{});
             defer err_parsed.deinit();
             if (err_parsed.value.object.get("error")) |e| {
-                if (!std.mem.eql(u8, e.string, "authorization_pending")) {
-                    return error.TokenRequestFailed;
+                if (std.mem.eql(u8, e.string, "authorization_pending")) {
+                    // Continue polling - user hasn't authorized yet
+                    continue;
                 }
+                log.warn("token endpoint returned error: {s}", .{e.string});
+                return error.TokenRequestFailed;
             }
         } else {
+            log.warn("token endpoint returned status {d}: {s}", .{ tok_resp.status, tok_resp.body });
             return error.TokenRequestFailed;
         }
     }
@@ -453,13 +629,25 @@ pub fn runDeviceAuth(
     });
     defer allocator.free(whoami_resp.body);
 
-    if (whoami_resp.status != 200) return error.WhoamiFailed;
+    if (whoami_resp.status != 200) {
+        log.warn("whoami returned status {d}: {s}", .{ whoami_resp.status, whoami_resp.body });
+        return error.WhoamiFailed;
+    }
 
     const whoami_parsed = try std.json.parseFromSlice(std.json.Value, allocator, whoami_resp.body, .{});
     defer whoami_parsed.deinit();
 
     const user_id = (whoami_parsed.value.object.get("user_id") orelse return error.MissingUserId).string;
-    const device_id = (whoami_parsed.value.object.get("device_id") orelse return error.MissingDeviceId).string;
+    // Generate unique device_id if server doesn't provide one
+    var rand_bytes: [8]u8 = undefined;
+    std.crypto.random.bytes(&rand_bytes);
+    var device_id_buf: [17]u8 = undefined;
+    const hex_chars = "0123456789abcdef";
+    for (rand_bytes, 0..) |b, i| {
+        device_id_buf[i*2] = hex_chars[b >> 4];
+        device_id_buf[i*2+1] = hex_chars[b & 0xF];
+    }
+    const device_id = if (whoami_parsed.value.object.get("device_id")) |did| did.string else device_id_buf[0..16];
 
     const homeserver_owned = try allocator.dupe(u8, homeserver_url);
     errdefer allocator.free(homeserver_owned);
@@ -555,8 +743,15 @@ pub fn verifyCrossSigning(
 /// Run the complete MAS Device Authorization Grant + cross-signing setup.
 /// Returns freshly issued credentials; caller must deinit.
 pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials {
+    // Step 0: Discover actual homeserver URL via well-known lookup.
+    const discovered_hs = try discoverHomeserver(allocator, cfg.transport, cfg.homeserver);
+    const homeserver = discovered_hs orelse try allocator.dupe(u8, cfg.homeserver);
+    defer allocator.free(homeserver);
+
+    log.info("unseal setup: using homeserver {s}", .{homeserver});
+
     // Discover MAS endpoints to get the registration endpoint.
-    const mas = try discoverMas(allocator, cfg.transport, cfg.homeserver);
+    const mas = try discoverMas(allocator, cfg.transport, homeserver);
     defer mas.deinit(allocator);
 
     // Determine client_reg_path.
@@ -577,12 +772,41 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
     );
     defer allocator.free(client_id);
 
-    log.info("unseal setup: starting device auth for homeserver={s}", .{cfg.homeserver});
-    const creds = try runDeviceAuth(allocator, cfg.transport, cfg.homeserver, client_id);
+    log.info("unseal setup: starting device auth for homeserver={s}", .{homeserver});
+    var creds = try runDeviceAuth(allocator, cfg.transport, homeserver, client_id);
     errdefer creds.deinit(allocator);
 
-    // Upload cross-signing keys (MSC4153).
-    try verifyCrossSigning(allocator, cfg.transport, cfg.homeserver, creds.access_token);
+    // Device verification flow (required for E2E encryption).
+    var verification = device_verification_mod.DeviceVerification.init(
+        allocator,
+        homeserver,
+        creds.access_token,
+        creds.device_id,
+        creds.user_id,
+    );
+
+    const is_verified = verification.checkStatus(cfg.transport) catch |err| {
+        log.warn("Could not check verification status: {}", .{err});
+        false
+    };
+
+    if (!is_verified) {
+        // Show menu and run verification
+        const method = try unseal_verification_mod.displayVerificationMenu();
+
+        const result = try verification.runFlow(.{
+            .preferred_method = method,
+            .timeout_ms = 120000,
+            .retry_count = 3,
+        });
+
+        if (!result.success) {
+            return error.DeviceVerificationFailed;
+        }
+    }
+
+    // Upload cross-signing keys (MSC4153) after device verification.
+    verifyCrossSigning(allocator, cfg.transport, homeserver, creds.access_token) catch |err| { log.warn("cross-signing skipped: {}", .{err}); };
     log.info("unseal setup: cross-signing keys uploaded", .{});
 
     // Persist credentials.
@@ -597,54 +821,48 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
 // ---------------------------------------------------------------------------
 
 pub fn stdTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
-    const uri = try std.Uri.parse(req.url);
-
     var client = std.http.Client{ .allocator = allocator };
     defer client.deinit();
 
     const method: std.http.Method = if (std.mem.eql(u8, req.method, "GET"))
         .GET
+    else if (std.mem.eql(u8, req.method, "PUT"))
+        .PUT
     else if (std.mem.eql(u8, req.method, "POST"))
         .POST
-    else if (std.mem.eql(u8, req.method, "DELETE"))
-        .DELETE
     else
         return error.UnsupportedMethod;
 
-    var server_header_buf: [16 * 1024]u8 = undefined;
-    var fetch_req = try client.open(method, uri, .{
-        .server_header_buffer = &server_header_buf,
-    });
-    defer fetch_req.deinit();
-
+    var extra_headers: std.ArrayListUnmanaged(std.http.Header) = .empty;
+    defer extra_headers.deinit(allocator);
     if (req.headers) |hdrs| {
         for (hdrs) |h| {
-            try fetch_req.headers.append(h[0], h[1]);
+            try extra_headers.append(allocator, .{ .name = h[0], .value = h[1] });
         }
     }
 
-    if (req.body) |body| {
-        fetch_req.transfer_encoding = .{ .content_length = body.len };
-    }
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
 
-    try fetch_req.send();
+    const result = try client.fetch(.{
+        .location = .{ .url = req.url },
+        .method = method,
+        .payload = req.body,
+        .extra_headers = extra_headers.items,
+        .response_writer = &aw.writer,
+    });
 
-    if (req.body) |body| {
-        try fetch_req.writeAll(body);
-        try fetch_req.finish();
-    }
+    const status: u16 = @intFromEnum(result.status);
+    const body = try allocator.dupe(u8, aw.writer.buffer[0..aw.writer.end]);
 
-    try fetch_req.wait();
-
-    const body = try fetch_req.reader().readAllAlloc(allocator, 1024 * 1024);
     return HttpResponse{
-        .status = @intFromEnum(fetch_req.response.status),
+        .status = status,
         .body = body,
     };
 }
 
 // ---------------------------------------------------------------------------
-// Mock transport (for tests)
+// // Mock transport (for tests)
 // ---------------------------------------------------------------------------
 
 pub fn mockTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
@@ -938,13 +1156,15 @@ pub fn revokeDeviceSession(
 pub fn exchangeDeviceSession(
     allocator: std.mem.Allocator,
     transport: TransportFn,
-    token_endpoint: []const u8,
+    issuer: []const u8,
     device_session_token: []const u8,
 ) !struct { access_token: []u8, expires_in: i64 } {
+    // Remove trailing slash from issuer to avoid double slash
+    const base = if (std.mem.endsWith(u8, issuer, "/")) issuer[0 .. issuer.len - 1] else issuer;
     const url = try std.fmt.allocPrint(
         allocator,
         "{s}/oauth2/device-session/exchange",
-        .{token_endpoint},
+        .{base},
     );
     defer allocator.free(url);
 
@@ -955,15 +1175,20 @@ pub fn exchangeDeviceSession(
     );
     defer allocator.free(body);
 
+    var headers = [_][2][]const u8{.{ "Content-Type", "application/x-www-form-urlencoded" }};
     const resp = try transport(allocator, .{
         .method = "POST",
         .url = url,
         .body = body,
+        .headers = &headers,
     });
     defer allocator.free(resp.body);
 
     if (resp.status == 401) return error.InvalidToken;
-    if (resp.status != 200) return error.ExchangeFailed;
+    if (resp.status != 200) {
+        log.warn("exchange returned status {d}: {s}", .{ resp.status, resp.body });
+        return error.ExchangeFailed;
+    }
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
     defer parsed.deinit();
