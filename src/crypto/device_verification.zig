@@ -127,13 +127,65 @@ pub const DeviceVerification = struct {
         _ = self;
         return try self.allocator.dupe(u8, "ed25519:key_placeholder");
     }
-};
 
-pub fn runFlow(self: *DeviceVerification, config: VerificationConfig) !VerificationResult {
-    _ = self;
-    _ = config;
-    return error.NotImplemented;
-}
+    pub fn runFlow(
+        self: *DeviceVerification,
+        config: VerificationConfig,
+    ) !VerificationResult {
+        var attempts: u32 = 0;
+
+        while (attempts < config.retry_count) : (attempts += 1) {
+            switch (self.state) {
+                .check_status => {
+                    // Already checked before calling runFlow
+                    self.state = .device_verification;
+                },
+                .device_verification => {
+                    return try self.handleDeviceVerification(config);
+                },
+                .recovery_key => {
+                    return try self.handleRecoveryKey();
+                },
+                .complete => {
+                    return .{
+                        .success = true,
+                        .method_used = config.preferred_method,
+                    };
+                },
+                .error => {
+                    return .{
+                        .success = false,
+                        .method_used = null,
+                    };
+                },
+            }
+        }
+
+        return .{
+            .success = false,
+            .method_used = null,
+        };
+    }
+
+    fn handleDeviceVerification(
+        self: *DeviceVerification,
+        config: VerificationConfig,
+    ) !VerificationResult {
+        // Generate QR or emoji
+        // Poll for completion
+        // If timeout, switch to recovery_key state
+        _ = self;
+        _ = config;
+        return error.NotImplemented;
+    }
+
+    fn handleRecoveryKey(self: *DeviceVerification) !VerificationResult {
+        // Prompt for recovery key
+        // Validate and use for verification
+        _ = self;
+        return error.NotImplemented;
+    }
+};
 
 pub const VerificationConfig = struct {
     preferred_method: VerificationMethod = .qr_code,
