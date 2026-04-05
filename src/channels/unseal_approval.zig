@@ -178,10 +178,17 @@ pub const ApprovalTable = struct {
         }
 
         // Remove pending entry.
+        // IMPORTANT: remove() must be called BEFORE freeing the key, because
+        // `sk` points directly into the hashmap's key storage.  Freeing first
+        // and then passing the same pointer to remove() is a use-after-free —
+        // the original cause of the SIGABRT in the approval test.
+        // Regression guard: ApprovalTable handleAuthResponse approves sender.
         if (self.pending.getEntry(sk)) |entry| {
-            self.allocator.free(entry.value_ptr.request_id);
-            self.allocator.free(entry.key_ptr.*);
-            _ = self.pending.remove(sk);
+            const key_to_free = entry.key_ptr.*;
+            const req_id_to_free = entry.value_ptr.request_id;
+            _ = self.pending.remove(sk); // remove first, then free owned memory
+            self.allocator.free(req_id_to_free);
+            self.allocator.free(key_to_free);
         }
 
         log.info("D2D auth response: sender={s} approved={}", .{ sk, resp.approved });
@@ -257,9 +264,7 @@ pub fn buildAuthRequestJson(
 pub fn generateRequestId(allocator: std.mem.Allocator) ![]u8 {
     var rand_bytes: [8]u8 = undefined;
     std.crypto.random.bytes(&rand_bytes);
-    return std.fmt.allocPrint(allocator, "req-{x}", .{
-        std.fmt.fmtSliceHexLower(&rand_bytes),
-    });
+    return std.fmt.allocPrint(allocator, "req-{x}", .{rand_bytes});
 }
 
 // ---------------------------------------------------------------------------

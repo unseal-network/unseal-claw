@@ -3,12 +3,22 @@
 //! These are the on-wire schemas for `io.unseal.a2d` to-device events between
 //! the cloud agent (`unseal-agents`) and device execution nodes.
 //!
-//! Source of truth: `docs/unseal/a2d-protocol.md`.
+//! Source of truth: packages/common/src/schemas/a2d.ts in unseal-agents repo.
 //! Status: Current — matches deployed cloud agent implementation.
 //!
 //! All messages share the outer envelope:
 //!   { "msgtype": "<subtype>", "content": { ... } }
-//! (optional `room_id` field at top level for newer cloud agent versions)
+//!
+//! The full reception envelope wraps this as:
+//!   { "type": "io.unseal.a2d", "room_id": "!...", "content": { msgtype, content } }
+//!
+//! context.assign full wire format (content sub-object):
+//!   { "agent": { "id", "apiKey", "baseUrl", "provider", "model" },
+//!     "soul": "<system prompt>",
+//!     "sts": { "credentials": { "accessKeyId", "secretAccessKey",
+//!                                "sessionToken", "expiration" },
+//!              "s3Config": { "endpoint", "region", "bucket", "prefix" } },
+//!     "expires_at": "<ISO8601>" }
 
 const std = @import("std");
 
@@ -60,14 +70,57 @@ pub fn parseTaskExecuteContent(allocator: std.mem.Allocator, json: []const u8) !
 // Inbound: context.assign (Cloud Agent → Device)
 // ---------------------------------------------------------------------------
 
+/// AWS STS temporary credentials delivered in `context.assign`.
+/// Used by the device for S3 file-transfer operations.
+pub const StsCredentials = struct {
+    access_key_id: []u8, // owned
+    secret_access_key: []u8, // owned
+    session_token: []u8, // owned
+    expiration: []u8, // owned, ISO8601 string
+
+    pub fn deinit(self: *StsCredentials, allocator: std.mem.Allocator) void {
+        allocator.free(self.access_key_id);
+        allocator.free(self.secret_access_key);
+        allocator.free(self.session_token);
+        allocator.free(self.expiration);
+    }
+};
+
+/// S3 bucket config delivered alongside STS credentials.
+pub const S3Config = struct {
+    endpoint: []u8, // owned
+    region: []u8, // owned
+    bucket: []u8, // owned
+    prefix: []u8, // owned
+
+    pub fn deinit(self: *S3Config, allocator: std.mem.Allocator) void {
+        allocator.free(self.endpoint);
+        allocator.free(self.region);
+        allocator.free(self.bucket);
+        allocator.free(self.prefix);
+    }
+};
+
+/// STS payload: credentials + S3 config.
+pub const StsPayload = struct {
+    credentials: StsCredentials,
+    s3_config: S3Config,
+
+    pub fn deinit(self: *StsPayload, allocator: std.mem.Allocator) void {
+        self.credentials.deinit(allocator);
+        self.s3_config.deinit(allocator);
+    }
+};
+
 /// Parsed content of a `context.assign` message.
-/// Delivers LLM credentials and optional system prompt to the device.
+/// Delivers LLM credentials, system prompt, and STS/S3 config to the device.
 pub const ContextAssignContent = struct {
     api_key: []u8, // owned — agent.apiKey
     base_url: []u8, // owned — agent.baseUrl
     provider: []u8, // owned — agent.provider
     model: []u8, // owned — agent.model
     soul: ?[]u8, // owned, optional system prompt
+    sts: ?StsPayload, // owned, optional STS+S3 credentials for file transfer
     expires_at_ms: i64, // milliseconds since epoch (from expires_at ISO8601)
 
     pub fn deinit(self: *ContextAssignContent, allocator: std.mem.Allocator) void {
@@ -76,12 +129,41 @@ pub const ContextAssignContent = struct {
         allocator.free(self.provider);
         allocator.free(self.model);
         if (self.soul) |s| allocator.free(s);
+        if (self.sts) |*s| s.deinit(allocator);
     }
 };
 
 /// Parse the `content` sub-object of a `context.assign` envelope.
 /// Input: full content_json of the context.assign message.
 /// Returns owned `ContextAssignContent`; caller must call `.deinit()`.
+/// Parse an ISO 8601 datetime string (e.g. "2026-04-05T12:00:00Z") to
+/// milliseconds since Unix epoch.  Only handles the common UTC format
+/// produced by the cloud agent.  Returns error.InvalidIso8601 if the
+/// string cannot be parsed.
+fn parseIso8601ToMs(s: []const u8) !i64 {
+    // Minimum expected: "YYYY-MM-DDTHH:MM:SSZ" = 20 chars
+    if (s.len < 20) return error.InvalidIso8601;
+    const year = std.fmt.parseInt(i32, s[0..4], 10) catch return error.InvalidIso8601;
+    const month = std.fmt.parseInt(u8, s[5..7], 10) catch return error.InvalidIso8601;
+    const day = std.fmt.parseInt(u8, s[8..10], 10) catch return error.InvalidIso8601;
+    const hour = std.fmt.parseInt(u8, s[11..13], 10) catch return error.InvalidIso8601;
+    const minute = std.fmt.parseInt(u8, s[14..16], 10) catch return error.InvalidIso8601;
+    const second = std.fmt.parseInt(u8, s[17..19], 10) catch return error.InvalidIso8601;
+
+    // Days since Unix epoch using a simple Gregorian calendar computation.
+    // Based on the civil date algorithm by Howard Hinnant (public domain).
+    const y: i64 = if (month <= 2) year - 1 else year;
+    const era: i64 = @divFloor(y, 400);
+    const yoe: i64 = y - era * 400; // [0, 399]
+    const m: i64 = month;
+    const doy: i64 = @divFloor((153 * (if (m > 2) m - 3 else m + 9) + 2), 5) + day - 1;
+    const doe: i64 = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    const days: i64 = era * 146097 + doe - 719468;
+
+    const unix_s: i64 = days * 86400 + @as(i64, hour) * 3600 + @as(i64, minute) * 60 + @as(i64, second);
+    return unix_s * 1000;
+}
+
 pub fn parseContextAssignContent(allocator: std.mem.Allocator, content_json: []const u8) !ContextAssignContent {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content_json, .{});
     defer parsed.deinit();
@@ -128,16 +210,68 @@ pub fn parseContextAssignContent(allocator: std.mem.Allocator, content_json: []c
     } else null;
     errdefer if (soul) |s| allocator.free(s);
 
+    // Parse optional sts payload: { credentials: {...}, s3Config: {...} }
+    const sts: ?StsPayload = blk: {
+        const sts_val = obj.get("sts") orelse break :blk null;
+        const sts_obj = switch (sts_val) {
+            .object => |o| o,
+            else => break :blk null,
+        };
+        const creds_val = sts_obj.get("credentials") orelse break :blk null;
+        const creds_obj = switch (creds_val) {
+            .object => |o| o,
+            else => break :blk null,
+        };
+        const s3_val = sts_obj.get("s3Config") orelse break :blk null;
+        const s3_obj = switch (s3_val) {
+            .object => |o| o,
+            else => break :blk null,
+        };
+
+        const access_key_id = try allocator.dupe(u8, getField(creds_obj, "accessKeyId") orelse "");
+        errdefer allocator.free(access_key_id);
+        const secret_access_key = try allocator.dupe(u8, getField(creds_obj, "secretAccessKey") orelse "");
+        errdefer allocator.free(secret_access_key);
+        const session_token = try allocator.dupe(u8, getField(creds_obj, "sessionToken") orelse "");
+        errdefer allocator.free(session_token);
+        const expiration = try allocator.dupe(u8, getField(creds_obj, "expiration") orelse "");
+        errdefer allocator.free(expiration);
+
+        const endpoint = try allocator.dupe(u8, getField(s3_obj, "endpoint") orelse "");
+        errdefer allocator.free(endpoint);
+        const region = try allocator.dupe(u8, getField(s3_obj, "region") orelse "");
+        errdefer allocator.free(region);
+        const bucket = try allocator.dupe(u8, getField(s3_obj, "bucket") orelse "");
+        errdefer allocator.free(bucket);
+        const prefix = try allocator.dupe(u8, getField(s3_obj, "prefix") orelse "");
+        errdefer allocator.free(prefix);
+
+        break :blk StsPayload{
+            .credentials = StsCredentials{
+                .access_key_id = access_key_id,
+                .secret_access_key = secret_access_key,
+                .session_token = session_token,
+                .expiration = expiration,
+            },
+            .s3_config = S3Config{
+                .endpoint = endpoint,
+                .region = region,
+                .bucket = bucket,
+                .prefix = prefix,
+            },
+        };
+    };
+    errdefer if (sts) |*s| {
+        var mut_s = s;
+        mut_s.deinit(allocator);
+    };
+
     // expires_at: accept either integer (unix ms) or ISO8601 string.
     const expires_at_ms: i64 = blk: {
         const ev = obj.get("expires_at") orelse break :blk 0;
         switch (ev) {
             .integer => |i| break :blk i,
-            .string => |s| {
-                // Parse ISO8601 — for now store as 0 if unparseable.
-                _ = s;
-                break :blk 0;
-            },
+            .string => |s| break :blk parseIso8601ToMs(s) catch 0,
             else => break :blk 0,
         }
     };
@@ -148,6 +282,7 @@ pub fn parseContextAssignContent(allocator: std.mem.Allocator, content_json: []c
         .provider = provider,
         .model = model,
         .soul = soul,
+        .sts = sts,
         .expires_at_ms = expires_at_ms,
     };
 }
@@ -181,15 +316,15 @@ pub fn serializeTaskResult(allocator: std.mem.Allocator, content: TaskResultCont
         .failed => "failed",
     };
 
-    try w.print("{{\"msgtype\":\"task.result\",\"content\":{{\"task_id\":{},\"status\":{}", .{
+    try w.print("{{\"msgtype\":\"task.result\",\"content\":{{\"task_id\":{f},\"status\":{f}", .{
         std.json.fmt(content.task_id, .{}),
         std.json.fmt(status_str, .{}),
     });
     if (content.message) |msg| {
-        try w.print(",\"message\":{}", .{std.json.fmt(msg, .{})});
+        try w.print(",\"message\":{f}", .{std.json.fmt(msg, .{})});
     }
     if (content.err) |e| {
-        try w.print(",\"error\":{}", .{std.json.fmt(e, .{})});
+        try w.print(",\"error\":{f}", .{std.json.fmt(e, .{})});
     }
     try w.writeAll("}}");
 
@@ -207,7 +342,7 @@ pub fn serializeContextRequest(allocator: std.mem.Allocator, reason: ?[]const u8
     if (reason) |r| {
         return std.fmt.allocPrint(
             allocator,
-            "{{\"msgtype\":\"context.request\",\"content\":{{\"reason\":{}}}}}",
+            "{{\"msgtype\":\"context.request\",\"content\":{{\"reason\":{f}}}}}",
             .{std.json.fmt(r, .{})},
         );
     }
@@ -234,13 +369,13 @@ pub fn serializeTaskProgress(allocator: std.mem.Allocator, content: TaskProgress
     defer buf.deinit(allocator);
     const w = buf.writer(allocator);
 
-    try w.print("{{\"msgtype\":\"task.progress\",\"content\":{{\"task_id\":{},\"status\":{},\"progress\":{{\"percent\":{d}", .{
+    try w.print("{{\"msgtype\":\"task.progress\",\"content\":{{\"task_id\":{f},\"status\":{f},\"progress\":{{\"percent\":{d}", .{
         std.json.fmt(content.task_id, .{}),
         std.json.fmt(content.status, .{}),
         content.percent,
     });
     if (content.message) |msg| {
-        try w.print(",\"message\":{}", .{std.json.fmt(msg, .{})});
+        try w.print(",\"message\":{f}", .{std.json.fmt(msg, .{})});
     }
     try w.writeAll("}}}}");
 
@@ -297,7 +432,8 @@ pub fn extractInnerContent(allocator: std.mem.Allocator, content_json: []const u
 
     const obj = parsed.value.object;
     if (obj.get("content")) |content_val| {
-        return std.json.stringifyAlloc(allocator, content_val, .{});
+        // Re-stringify the inner content sub-object.
+        return try std.json.Stringify.valueAlloc(allocator, content_val, .{});
     }
     // Legacy: the whole object is the content.
     return allocator.dupe(u8, content_json);
@@ -438,4 +574,56 @@ test "parseContextAssignContent: nested agent object" {
     try std.testing.expectEqualStrings("claude-3", c.model);
     try std.testing.expectEqualStrings("Be helpful.", c.soul.?);
     try std.testing.expectEqual(@as(i64, 9999999999), c.expires_at_ms);
+    try std.testing.expect(c.sts == null); // no sts in this payload
+}
+
+test "parseContextAssignContent: full wire format with sts" {
+    // Mirrors exact wire format sent by unseal-agents handleContextRequest.
+    const json =
+        \\{"agent":{"id":"@agent:unseal.network","apiKey":"sk-live","baseUrl":"https://api.anthropic.com","provider":"anthropic","model":"claude-opus-4-5"},"soul":"You are a helpful assistant.","sts":{"credentials":{"accessKeyId":"ASIA123","secretAccessKey":"secret456","sessionToken":"token789","expiration":"2026-04-05T13:00:00Z"},"s3Config":{"endpoint":"https://s3.us-east-1.amazonaws.com","region":"us-east-1","bucket":"unseal-files","prefix":"uploads/"}},"expires_at":"2026-04-05T13:00:00Z"}
+    ;
+    var c = try parseContextAssignContent(std.testing.allocator, json);
+    defer c.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("sk-live", c.api_key);
+    try std.testing.expectEqualStrings("anthropic", c.provider);
+    try std.testing.expectEqualStrings("claude-opus-4-5", c.model);
+    try std.testing.expectEqualStrings("You are a helpful assistant.", c.soul.?);
+    try std.testing.expect(c.sts != null);
+    const sts = c.sts.?;
+    try std.testing.expectEqualStrings("ASIA123", sts.credentials.access_key_id);
+    try std.testing.expectEqualStrings("secret456", sts.credentials.secret_access_key);
+    try std.testing.expectEqualStrings("token789", sts.credentials.session_token);
+    try std.testing.expectEqualStrings("2026-04-05T13:00:00Z", sts.credentials.expiration);
+    try std.testing.expectEqualStrings("us-east-1", sts.s3_config.region);
+    try std.testing.expectEqualStrings("unseal-files", sts.s3_config.bucket);
+    try std.testing.expectEqualStrings("uploads/", sts.s3_config.prefix);
+    // expires_at parsed from ISO8601 must be nonzero
+    try std.testing.expect(c.expires_at_ms > 0);
+}
+
+test "parseIso8601ToMs: known UTC timestamp" {
+    // 2024-01-01T00:00:00Z = Unix epoch 1704067200s = 1704067200000 ms
+    const ms = try parseIso8601ToMs("2024-01-01T00:00:00Z");
+    try std.testing.expectEqual(@as(i64, 1704067200000), ms);
+}
+
+test "parseIso8601ToMs: Unix epoch" {
+    // 1970-01-01T00:00:00Z = 0 ms
+    const ms = try parseIso8601ToMs("1970-01-01T00:00:00Z");
+    try std.testing.expectEqual(@as(i64, 0), ms);
+}
+
+test "parseIso8601ToMs: invalid string returns error" {
+    const result = parseIso8601ToMs("not-a-date");
+    try std.testing.expectError(error.InvalidIso8601, result);
+}
+
+test "parseContextAssignContent: expires_at as ISO8601 string" {
+    // 2024-01-01T00:00:00Z
+    const json =
+        \\{"apiKey":"sk-iso","provider":"openai","model":"gpt-4","expires_at":"2024-01-01T00:00:00Z"}
+    ;
+    var c = try parseContextAssignContent(std.testing.allocator, json);
+    defer c.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(i64, 1704067200000), c.expires_at_ms);
 }

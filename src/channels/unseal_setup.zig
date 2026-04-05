@@ -785,9 +785,9 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
         creds.user_id,
     );
 
-    const is_verified = verification.checkStatus(cfg.transport) catch |err| {
+    const is_verified = verification.checkStatus(cfg.transport) catch |err| blk: {
         log.warn("Could not check verification status: {}", .{err});
-        false
+        break :blk false;
     };
 
     if (!is_verified) {

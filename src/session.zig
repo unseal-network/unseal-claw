@@ -219,6 +219,12 @@ pub const SessionManager = struct {
     observer: Observer,
     policy: ?*const SecurityPolicy = null,
     subagent_manager: ?*@import("subagent.zig").SubagentManager = null,
+    /// Unseal mode: cloud-provided model name (replaces config.default_model when set).
+    /// Protected by `mutex`. Owned by this struct; freed on deinit.
+    unseal_model_override: ?[]u8 = null,
+    /// Unseal mode: cloud-provided system prompt (soul). Applied to new sessions when set.
+    /// Protected by `mutex`. Owned by this struct; freed on deinit.
+    unseal_system_prompt_override: ?[]u8 = null,
 
     /// Result of the startup vision probe against the configured model.
     /// null = not yet confirmed (probe not run, skipped, or inconclusive), true = model accepts images,
@@ -325,6 +331,8 @@ pub const SessionManager = struct {
         self.claim_attempts.deinit(self.allocator);
 
         if (self.claim_state_path) |path| self.allocator.free(path);
+        if (self.unseal_model_override) |m| self.allocator.free(m);
+        if (self.unseal_system_prompt_override) |s| self.allocator.free(s);
     }
 
     /// Probe whether the configured model accepts image input by sending a minimal
@@ -1323,6 +1331,21 @@ pub const SessionManager = struct {
         else
             self.mem_rt;
 
+        // In unseal mode, config.default_model is null (zero-config). Patch a
+        // shallow copy with the cloud-provided override so fromConfigWithProfile
+        // doesn't return error.NoDefaultModel.
+        var config_override: Config = undefined;
+        const effective_config: *const Config = blk: {
+            if (selected_config.default_model == null) {
+                if (self.unseal_model_override) |m| {
+                    config_override = selected_config.*;
+                    config_override.default_model = m;
+                    break :blk &config_override;
+                }
+            }
+            break :blk selected_config;
+        };
+
         var provider_ctx = try self.resolveProviderForSession(agent_profile);
         errdefer provider_ctx.deinit(self.allocator);
 
@@ -1339,7 +1362,7 @@ pub const SessionManager = struct {
 
         var agent = try Agent.fromConfigWithProfile(
             self.allocator,
-            selected_config,
+            effective_config,
             session_provider,
             selected_tools,
             selected_mem,
@@ -1351,6 +1374,16 @@ pub const SessionManager = struct {
         agent.response_cache = selected_response_cache;
         agent.mem_rt = selected_mem_rt;
         agent.memory_session_id = owned_key;
+
+        // In unseal mode, apply the cloud-provided soul as the system prompt when
+        // no profile-level system prompt was set by fromConfigWithProfile.
+        if (agent.profile_system_prompt == null) {
+            if (self.unseal_system_prompt_override) |soul| {
+                const duped_soul = try self.allocator.dupe(u8, soul);
+                agent.profile_system_prompt = duped_soul;
+                agent.profile_system_prompt_owned = true;
+            }
+        }
         var owned_memory_session_id: ?[]u8 = null;
         errdefer if (owned_memory_session_id) |sid| self.allocator.free(sid);
         if (agent_profile) |profile| {

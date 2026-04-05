@@ -1275,14 +1275,18 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     var stdout_buf: [4096]u8 = undefined;
     var bw = std.fs.File.stdout().writer(&stdout_buf);
     const stdout = &bw.interface;
-    try stdout.print("nullclaw gateway runtime started\n", .{});
-    try stdout.print("  Gateway:  http://{s}:{d}\n", .{ state.gateway_host, state.gateway_port });
-    if (state.tunnel_url) |url| {
-        try stdout.print("  Tunnel:   {s} ({s})\n", .{ url, state.tunnel_provider });
+    if (is_unseal_mode) {
+        try stdout.print("unseal runtime started\n", .{});
+    } else {
+        try stdout.print("nullclaw gateway runtime started\n", .{});
+        try stdout.print("  Gateway:  http://{s}:{d}\n", .{ state.gateway_host, state.gateway_port });
+        if (state.tunnel_url) |url| {
+            try stdout.print("  Tunnel:   {s} ({s})\n", .{ url, state.tunnel_provider });
+        }
     }
     try stdout.print("  Components: {d} active\n", .{state.component_count});
     try stdout.flush();
-    config.printModelConfig();
+    if (!is_unseal_mode) config.printModelConfig();
     try stdout.print("  Ctrl+C to stop\n\n", .{});
     try stdout.flush();
 
@@ -1430,7 +1434,7 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
         t.stop();
     }
 
-    try stdout.print("nullclaw gateway runtime stopped.\n", .{});
+    try stdout.writeAll(if (is_unseal_mode) "unseal runtime stopped.\n" else "nullclaw gateway runtime stopped.\n");
 }
 
 // ── Tests ────────────────────────────────────────────────────────

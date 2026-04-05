@@ -14,6 +14,8 @@ pub const ProviderEntry = struct {
     provider: []u8,
     /// Owned slice.
     model: []u8,
+    /// Owned slice (optional custom base URL, e.g. a proxy endpoint).
+    base_url: ?[]u8,
     /// Owned slice (optional persona/soul identifier).
     soul: ?[]u8,
     /// Unix timestamp after which this entry is considered stale.
@@ -23,6 +25,7 @@ pub const ProviderEntry = struct {
         allocator.free(self.api_key);
         allocator.free(self.provider);
         allocator.free(self.model);
+        if (self.base_url) |u| allocator.free(u);
         if (self.soul) |s| allocator.free(s);
     }
 };
@@ -33,6 +36,8 @@ pub const ProviderEntryInput = struct {
     api_key: []const u8,
     provider: []const u8,
     model: []const u8,
+    /// Optional custom base URL forwarded from `context.assign` agent.baseUrl.
+    base_url: ?[]const u8,
     soul: ?[]const u8,
     expires_at: i64,
 };
@@ -65,6 +70,11 @@ pub const ProviderConfigQueue = struct {
         errdefer self.allocator.free(provider);
         const model = try self.allocator.dupe(u8, input.model);
         errdefer self.allocator.free(model);
+        const base_url: ?[]u8 = if (input.base_url) |u| blk: {
+            const duped = try self.allocator.dupe(u8, u);
+            break :blk duped;
+        } else null;
+        errdefer if (base_url) |u| self.allocator.free(u);
         const soul: ?[]u8 = if (input.soul) |s| blk: {
             const duped = try self.allocator.dupe(u8, s);
             break :blk duped;
@@ -75,6 +85,7 @@ pub const ProviderConfigQueue = struct {
             .api_key = api_key,
             .provider = provider,
             .model = model,
+            .base_url = base_url,
             .soul = soul,
             .expires_at = input.expires_at,
         };
@@ -100,6 +111,7 @@ pub const ProviderConfigQueue = struct {
                     .api_key = e.api_key,
                     .provider = e.provider,
                     .model = e.model,
+                    .base_url = e.base_url,
                     .soul = e.soul,
                     .expires_at = e.expires_at,
                 };
@@ -132,6 +144,7 @@ pub const ProviderEntryView = struct {
     api_key: []const u8,
     provider: []const u8,
     model: []const u8,
+    base_url: ?[]const u8,
     soul: ?[]const u8,
     expires_at: i64,
 };
@@ -148,6 +161,7 @@ test "ProviderConfigQueue: push and peek round-trip" {
         .api_key = "sk-1",
         .provider = "anthropic",
         .model = "claude-opus-4-5",
+        .base_url = null,
         .soul = null,
         .expires_at = std.time.timestamp() + 3600,
     });
@@ -157,6 +171,7 @@ test "ProviderConfigQueue: push and peek round-trip" {
     try std.testing.expectEqualStrings("sk-1", view.?.api_key);
     try std.testing.expectEqualStrings("anthropic", view.?.provider);
     try std.testing.expectEqualStrings("claude-opus-4-5", view.?.model);
+    try std.testing.expect(view.?.base_url == null);
     try std.testing.expect(view.?.soul == null);
 }
 
@@ -168,6 +183,7 @@ test "ProviderConfigQueue: peek returns most recent entry" {
         .api_key = "sk-old",
         .provider = "openai",
         .model = "gpt-4",
+        .base_url = null,
         .soul = null,
         .expires_at = std.time.timestamp() + 3600,
     });
@@ -175,6 +191,7 @@ test "ProviderConfigQueue: peek returns most recent entry" {
         .api_key = "sk-new",
         .provider = "anthropic",
         .model = "claude-opus-4-5",
+        .base_url = null,
         .soul = null,
         .expires_at = std.time.timestamp() + 7200,
     });
@@ -193,6 +210,7 @@ test "ProviderConfigQueue: sweepExpired removes stale entries" {
         .api_key = "old",
         .provider = "openai",
         .model = "gpt-4",
+        .base_url = null,
         .soul = null,
         .expires_at = std.time.timestamp() - 1,
     });
@@ -209,6 +227,7 @@ test "ProviderConfigQueue: sweepExpired keeps valid entries" {
         .api_key = "valid",
         .provider = "openai",
         .model = "gpt-4",
+        .base_url = null,
         .soul = null,
         .expires_at = std.time.timestamp() + 3600,
     });
@@ -227,6 +246,7 @@ test "ProviderConfigQueue: soul field round-trips" {
         .api_key = "sk-x",
         .provider = "anthropic",
         .model = "claude-3",
+        .base_url = null,
         .soul = "research-assistant",
         .expires_at = std.time.timestamp() + 3600,
     });
@@ -235,6 +255,25 @@ test "ProviderConfigQueue: soul field round-trips" {
     try std.testing.expect(view != null);
     try std.testing.expect(view.?.soul != null);
     try std.testing.expectEqualStrings("research-assistant", view.?.soul.?);
+}
+
+test "ProviderConfigQueue: base_url field round-trips" {
+    var q = ProviderConfigQueue.init(std.testing.allocator);
+    defer q.deinit();
+
+    try q.push(.{
+        .api_key = "sk-y",
+        .provider = "openai",
+        .model = "gpt-4o",
+        .base_url = "https://proxy.example.com/v1",
+        .soul = null,
+        .expires_at = std.time.timestamp() + 3600,
+    });
+
+    const view = q.peek();
+    try std.testing.expect(view != null);
+    try std.testing.expect(view.?.base_url != null);
+    try std.testing.expectEqualStrings("https://proxy.example.com/v1", view.?.base_url.?);
 }
 
 test "ProviderConfigQueue: empty queue peek returns null" {

@@ -72,8 +72,6 @@ fn realHttpTransport(
     var client = std.http.Client{ .allocator = allocator };
     defer client.deinit();
 
-    const uri = try std.Uri.parse(req.url);
-
     const method: std.http.Method = if (std.mem.eql(u8, req.method, "GET"))
         .GET
     else if (std.mem.eql(u8, req.method, "PUT"))
@@ -83,27 +81,28 @@ fn realHttpTransport(
     else
         return error.UnsupportedMethod;
 
-    var server_header_buf: [16 * 1024]u8 = undefined;
-    var fetch_req = try client.open(method, uri, .{
-        .server_header_buffer = &server_header_buf,
+    // Convert [2][]const u8 headers to std.http.Header slice.
+    var extra_headers: std.ArrayListUnmanaged(std.http.Header) = .empty;
+    defer extra_headers.deinit(allocator);
+    if (req.headers) |hdrs| {
+        for (hdrs) |h| {
+            try extra_headers.append(allocator, .{ .name = h[0], .value = h[1] });
+        }
+    }
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+
+    const result = try client.fetch(.{
+        .location = .{ .url = req.url },
+        .method = method,
+        .payload = req.body,
+        .extra_headers = extra_headers.items,
+        .response_writer = &aw.writer,
     });
-    defer fetch_req.deinit();
 
-    if (req.body) |body| {
-        fetch_req.transfer_encoding = .{ .content_length = body.len };
-    }
-
-    try fetch_req.send();
-
-    if (req.body) |body| {
-        try fetch_req.writeAll(body);
-        try fetch_req.finish();
-    }
-
-    try fetch_req.wait();
-
-    const status: u16 = @intFromEnum(fetch_req.response.status);
-    const body = try fetch_req.reader().readAllAlloc(allocator, 16 * 1024 * 1024);
+    const status: u16 = @intFromEnum(result.status);
+    const body = try allocator.dupe(u8, aw.writer.buffer[0..aw.writer.end]);
 
     return matrix_client_mod.HttpResponse{
         .status = status,
@@ -185,6 +184,7 @@ pub const UnsealChannel = struct {
                 var new_creds = try unseal_setup.runMasSetup(self.allocator, .{
                     .homeserver = self.homeserver,
                     .credentials_path = path,
+                    .transport = realHttpTransport,
                 });
                 defer new_creds.deinit(self.allocator);
                 access_token_owned = try self.allocator.dupe(u8, new_creds.access_token);
@@ -468,6 +468,7 @@ pub const UnsealChannel = struct {
             .api_key = assigned.api_key,
             .provider = assigned.provider,
             .model = assigned.model,
+            .base_url = assigned.base_url,
             .soul = assigned.soul,
             .expires_at = assigned.expires_at_ms,
         }) catch |err| {
@@ -579,8 +580,8 @@ pub fn parseOlmInnerEvent(allocator: std.mem.Allocator, decrypted: []const u8) !
     errdefer allocator.free(event_type);
 
     const content_val = obj.get("content") orelse return error.MissingContent;
-    // Re-stringify the content sub-object so the caller gets a JSON string.
-    const content_json = try std.json.stringifyAlloc(allocator, content_val, .{});
+    // Re-stringify the content sub-object to JSON string for the caller.
+    const content_json = try std.json.Stringify.valueAlloc(allocator, content_val, .{});
     errdefer allocator.free(content_json);
 
     return OlmInnerEvent{

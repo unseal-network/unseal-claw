@@ -402,7 +402,7 @@ pub const RuntimeProviderBundle = struct {
             allocator,
             entry.provider,
             entry.api_key,
-            null, // base_url — use provider default
+            entry.base_url, // forwarded from context.assign agent.baseUrl
             true, // native_tools
             null, // user_agent
             .chat_completions, // api_mode
@@ -713,6 +713,7 @@ test "RuntimeProviderBundle.hotSwap replaces primary provider without crash or l
         .api_key = "sk-ant-new",
         .provider = "anthropic",
         .model = "claude-opus-4-5",
+        .base_url = null,
         .soul = null,
         .expires_at = std.time.timestamp() + 3600,
     });
@@ -738,6 +739,7 @@ test "RuntimeProviderBundle.hotSwap can be called multiple times" {
         .api_key = "sk-first",
         .provider = "anthropic",
         .model = "claude-3-sonnet",
+        .base_url = null,
         .soul = null,
         .expires_at = std.time.timestamp() + 3600,
     });
@@ -745,6 +747,7 @@ test "RuntimeProviderBundle.hotSwap can be called multiple times" {
         .api_key = "sk-second",
         .provider = "openrouter",
         .model = "openrouter/auto",
+        .base_url = null,
         .soul = null,
         .expires_at = std.time.timestamp() + 7200,
     });

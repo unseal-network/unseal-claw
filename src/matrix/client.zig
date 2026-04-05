@@ -76,7 +76,7 @@ pub const MatrixClient = struct {
     }
 
     pub fn sync(self: *MatrixClient) !SyncResult {
-        var url_buf = std.ArrayList(u8).init(self.allocator);
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
         defer url_buf.deinit();
         const writer = url_buf.writer();
         try writer.print("{s}/_matrix/client/v3/sync?access_token={s}", .{ self.base_url, self.access_token });
@@ -114,7 +114,7 @@ pub const MatrixClient = struct {
         txn_id: []const u8,
         messages_json: []const u8,
     ) !void {
-        var url_buf = std.ArrayList(u8).init(self.allocator);
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
         defer url_buf.deinit();
         const writer = url_buf.writer();
         try writer.print("{s}/_matrix/client/v3/sendToDevice/{s}/{s}?access_token={s}", .{
@@ -152,7 +152,7 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
     const next_batch = try allocator.dupe(u8, root.object.get("next_batch").?.string);
     errdefer allocator.free(next_batch);
 
-    var events = std.ArrayList(ToDeviceEvent).init(allocator);
+    var events = std.array_list.Managed(ToDeviceEvent).init(allocator);
     defer events.deinit();
 
     if (root.object.get("to_device")) |to_device| {

@@ -555,13 +555,13 @@ pub fn build(b: *std.Build) void {
     });
     const exe = if (is_static)
         b.addExecutable(.{
-            .name = "nullclaw",
+            .name = "unseal",
             .root_module = exe_root_module,
             .linkage = .static,
         })
     else
         b.addExecutable(.{
-            .name = "nullclaw",
+            .name = "unseal",
             .root_module = exe_root_module,
         });
     exe.root_module.addImport("build_options", build_options_module);
@@ -596,7 +596,7 @@ pub fn build(b: *std.Build) void {
     }
 
     // ---------- run step ----------
-    const run_step = b.step("run", "Run nullclaw");
+    const run_step = b.step("run", "Run unseal");
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
     run_cmd.step.dependOn(b.getInstallStep());

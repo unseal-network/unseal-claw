@@ -52,6 +52,7 @@ pub const bootstrap = @import("bootstrap/root.zig");
 pub const gateway = @import("gateway.zig");
 pub const channels = @import("channels/root.zig");
 pub const a2a = @import("a2a.zig");
+pub const unseal_setup = @import("channels/unseal_setup.zig");
 
 // Phase 4: Extensions
 pub const security = @import("security/root.zig");

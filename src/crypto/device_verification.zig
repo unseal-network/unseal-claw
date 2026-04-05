@@ -6,7 +6,7 @@ pub const VerificationState = enum {
     device_verification,
     recovery_key,
     complete,
-    error,
+    failed,
 };
 
 pub const VerificationMethod = enum {
@@ -124,7 +124,6 @@ pub const DeviceVerification = struct {
     fn getDeviceKey(self: *DeviceVerification) ![]u8 {
         // Get Ed25519 identity key from Olm account
         // Placeholder - will integrate with existing OlmAccount
-        _ = self;
         return try self.allocator.dupe(u8, "ed25519:key_placeholder");
     }
 
@@ -152,7 +151,7 @@ pub const DeviceVerification = struct {
                         .method_used = config.preferred_method,
                     };
                 },
-                .error => {
+                .failed => {
                     return .{
                         .success = false,
                         .method_used = null,

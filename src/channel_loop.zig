@@ -2384,11 +2384,34 @@ fn unsealApplyProviderIfNeeded(
             .api_key = entry.api_key,
             .provider = entry.provider,
             .model = entry.model,
+            .base_url = entry.base_url,
             .soul = entry.soul,
             .expires_at = entry.expires_at,
         }) catch |err| {
             log.warn("unseal: hotSwap failed: {}", .{err});
+            return;
         };
+        // Sync session_mgr.provider so new sessions get the live holder's vtable.
+        // Without this, session_mgr.provider.ptr still points to the old (freed)
+        // ProviderHolder — a use-after-free on the next getOrCreate call.
+        runtime.session_mgr.provider = runtime.provider_bundle.provider();
+
+        // Propagate model override into session_mgr so new sessions know which
+        // model to use (config.default_model is null in zero-config unseal mode).
+        const new_model = allocator.dupe(u8, entry.model) catch null;
+        if (new_model) |m| {
+            if (runtime.session_mgr.unseal_model_override) |old| allocator.free(old);
+            runtime.session_mgr.unseal_model_override = m;
+        }
+
+        // Propagate soul (system prompt) override for new sessions.
+        if (entry.soul) |soul_slice| {
+            const new_soul = allocator.dupe(u8, soul_slice) catch null;
+            if (new_soul) |s| {
+                if (runtime.session_mgr.unseal_system_prompt_override) |old| allocator.free(old);
+                runtime.session_mgr.unseal_system_prompt_override = s;
+            }
+        }
     } else {
         // Queue is empty — request fresh credentials.
         us_ptr.sendContextRequest() catch |err| {

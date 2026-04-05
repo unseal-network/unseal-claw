@@ -117,17 +117,17 @@ pub fn parseD2DAuthResponse(allocator: std.mem.Allocator, json: []const u8) !D2D
 // ---------------------------------------------------------------------------
 
 pub fn serializeD2DAuthRequest(allocator: std.mem.Allocator, content: D2DAuthRequestContent) ![]u8 {
-    var buf = std.ArrayList(u8).init(allocator);
+    var buf = std.array_list.Managed(u8).init(allocator);
     defer buf.deinit();
     const w = buf.writer();
 
-    try w.print("{{\"request_id\":{},\"task_id\":{},\"capability\":{}", .{
+    try w.print("{{\"request_id\":{f},\"task_id\":{f},\"capability\":{f}", .{
         std.json.fmt(content.request_id, .{}),
         std.json.fmt(content.task_id, .{}),
         std.json.fmt(content.capability, .{}),
     });
     if (content.payload_preview) |pp| {
-        try w.print(",\"payload_preview\":{}", .{std.json.fmt(pp, .{})});
+        try w.print(",\"payload_preview\":{f}", .{std.json.fmt(pp, .{})});
     } else {
         try w.writeAll(",\"payload_preview\":null");
     }
@@ -140,16 +140,16 @@ pub fn serializeD2DAuthRequest(allocator: std.mem.Allocator, content: D2DAuthReq
 }
 
 pub fn serializeD2DAuthResponse(allocator: std.mem.Allocator, content: D2DAuthResponseContent) ![]u8 {
-    var buf = std.ArrayList(u8).init(allocator);
+    var buf = std.array_list.Managed(u8).init(allocator);
     defer buf.deinit();
     const w = buf.writer();
 
-    try w.print("{{\"request_id\":{},\"approved\":{s}", .{
+    try w.print("{{\"request_id\":{f},\"approved\":{s}", .{
         std.json.fmt(content.request_id, .{}),
         if (content.approved) "true" else "false",
     });
     if (content.reason) |r| {
-        try w.print(",\"reason\":{}", .{std.json.fmt(r, .{})});
+        try w.print(",\"reason\":{f}", .{std.json.fmt(r, .{})});
     } else {
         try w.writeAll(",\"reason\":null");
     }

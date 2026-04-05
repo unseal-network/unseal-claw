@@ -24,12 +24,12 @@ const Entry = struct {
 
 pub const SessionCache = struct {
     allocator: std.mem.Allocator,
-    entries: std.ArrayList(Entry),
+    entries: std.array_list.Managed(Entry),
 
     pub fn init(allocator: std.mem.Allocator) SessionCache {
         return .{
             .allocator = allocator,
-            .entries = std.ArrayList(Entry).init(allocator),
+            .entries = std.array_list.Managed(Entry).init(allocator),
         };
     }
 
