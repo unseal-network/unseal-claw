@@ -15,7 +15,22 @@ test "DeviceVerification init" {
     try std.testing.expectEqualStrings("https://example.com", dv.homeserver);
 }
 
-test "VerificationState transitions" {
-    const state = device_verification.VerificationState.check_status;
-    try std.testing.expectEqual(.check_status, state);
+test "DeviceVerification generateQRData returns properly formatted string" {
+    var dv = device_verification.DeviceVerification.init(
+        std.testing.allocator,
+        "https://example.com",
+        "token123",
+        "DEVICE123",
+        "@user:example.com",
+    );
+
+    const qr_data = try dv.generateQRData();
+    defer std.testing.allocator.free(qr_data);
+
+    // Verify QR data starts with MATRIX:VERIFICATION prefix
+    try std.testing.expect(std.mem.startsWith(u8, qr_data, "MATRIX:VERIFICATION:"));
+
+    // Verify the QR data contains expected components (user_id, device_id)
+    try std.testing.expect(std.mem.indexOf(u8, qr_data, "@user:example.com") != null);
+    try std.testing.expect(std.mem.indexOf(u8, qr_data, "DEVICE123") != null);
 }
