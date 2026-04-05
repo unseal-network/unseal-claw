@@ -794,7 +794,7 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
         // Show menu and run verification
         const method = try unseal_verification_mod.displayVerificationMenu();
 
-        const result = try verification.runFlow(.{
+        const result = try verification.runFlow(cfg.transport, .{
             .preferred_method = method,
             .timeout_ms = 120000,
             .retry_count = 3,

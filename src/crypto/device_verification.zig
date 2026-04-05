@@ -154,6 +154,116 @@ pub const DeviceVerification = struct {
         return our_device.object.get("signatures") != null;
     }
 
+    /// Find other verified devices that can verify us
+    pub fn findVerifiedDevices(self: *DeviceVerification, transport: matrix_client_mod.TransportFn) ![][]const u8 {
+        const url = try std.fmt.allocPrint(
+            self.allocator,
+            "{s}/_matrix/client/v3/keys/query",
+            .{self.homeserver},
+        );
+        defer self.allocator.free(url);
+
+        const request_body = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"device_keys\":{{\"{s}\":[]}}}}",
+            .{self.user_id},
+        );
+        defer self.allocator.free(request_body);
+
+        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
+        defer self.allocator.free(auth_header);
+
+        var headers = [_][2][]const u8{
+            .{ "Content-Type", "application/json" },
+            .{ "Authorization", auth_header },
+        };
+
+        const req = matrix_client_mod.HttpRequest{
+            .method = "POST",
+            .url = url,
+            .body = request_body,
+            .headers = &headers,
+        };
+
+        const resp = try transport(self.allocator, req);
+        defer self.allocator.free(resp.body);
+
+        if (resp.status != 200) {
+            return error.QueryFailed;
+        }
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{});
+        defer parsed.deinit();
+
+        var verified_devices: std.ArrayListUnmanaged([]const u8) = .empty;
+        errdefer {
+            for (verified_devices.items) |d| self.allocator.free(d);
+            verified_devices.deinit(self.allocator);
+        }
+
+        const device_keys = parsed.value.object.get("device_keys") orelse return verified_devices.toOwnedSlice(self.allocator);
+        const user_devices = device_keys.object.get(self.user_id) orelse return verified_devices.toOwnedSlice(self.allocator);
+
+        var iter = user_devices.object.iterator();
+        while (iter.next()) |entry| {
+            const device_id = entry.key_ptr.*;
+            // Skip our own device
+            if (std.mem.eql(u8, device_id, self.device_id)) continue;
+
+            // Check if device has signatures (is verified)
+            const device_info = entry.value_ptr.*;
+            if (device_info.object.get("signatures") != null) {
+                try verified_devices.append(self.allocator, try self.allocator.dupe(u8, device_id));
+            }
+        }
+
+        return verified_devices.toOwnedSlice(self.allocator);
+    }
+
+    /// Send verification request to a specific device
+    pub fn sendVerificationRequest(
+        self: *DeviceVerification,
+        transport: matrix_client_mod.TransportFn,
+        target_device_id: []const u8,
+        txn_id: []const u8,
+    ) !void {
+        const url = try std.fmt.allocPrint(
+            self.allocator,
+            "{s}/_matrix/client/v3/sendToDevice/m.key.verification.request/{s}?access_token={s}",
+            .{ self.homeserver, txn_id, self.access_token },
+        );
+        defer self.allocator.free(url);
+
+        // Build messages JSON
+        const messages_json = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"{s}\":{{\"{s}\":{{\"method\":\"m.sas.v1\",\"timestamp\":{d},\"methods\":[\"m.sas.v1\"]}}}}}}",
+            .{ self.user_id, target_device_id, std.time.timestamp() },
+        );
+        defer self.allocator.free(messages_json);
+
+        const body = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"messages\":{s}}}",
+            .{messages_json},
+        );
+        defer self.allocator.free(body);
+
+        const req = matrix_client_mod.HttpRequest{
+            .method = "PUT",
+            .url = url,
+            .body = body,
+            .headers = null,
+        };
+
+        const resp = try transport(self.allocator, req);
+        defer self.allocator.free(resp.body);
+
+        if (resp.status != 200) {
+            return error.SendRequestFailed;
+        }
+    }
+
     pub fn generateQRData(self: *DeviceVerification) ![]u8 {
         // Generate verification request event
         const txn_id = try self.generateTransactionId();
@@ -198,6 +308,7 @@ pub const DeviceVerification = struct {
 
     pub fn runFlow(
         self: *DeviceVerification,
+        transport: matrix_client_mod.TransportFn,
         config: VerificationConfig,
     ) !VerificationResult {
         var attempts: u32 = 0;
@@ -209,7 +320,7 @@ pub const DeviceVerification = struct {
                     self.state = .device_verification;
                 },
                 .device_verification => {
-                    return try self.handleDeviceVerification(config);
+                    return try self.handleDeviceVerification(transport, config);
                 },
                 .recovery_key => {
                     return try self.handleRecoveryKey();
@@ -237,6 +348,7 @@ pub const DeviceVerification = struct {
 
     fn handleDeviceVerification(
         self: *DeviceVerification,
+        transport: matrix_client_mod.TransportFn,
         config: VerificationConfig,
     ) !VerificationResult {
         switch (config.preferred_method) {
@@ -244,52 +356,131 @@ pub const DeviceVerification = struct {
                 const qr_data = try self.generateQRData();
                 defer self.allocator.free(qr_data);
                 try self.displayQRCode(qr_data);
-            },
-            .emoji => {
-                // Generate and display emoji SAS
-                const emoji = try self.generateEmojiSAS();
-                try self.displayEmojiSAS(emoji);
 
-                // Wait for user confirmation
-                const matches = try self.promptUserConfirmation();
-                if (matches) {
+                // Poll for verification completion
+                const verified = try self.pollForVerification(config.timeout_ms);
+
+                if (verified) {
                     self.state = .complete;
                     return .{
                         .success = true,
-                        .method_used = .emoji,
+                        .method_used = config.preferred_method,
                     };
                 } else {
-                    // User said emoji don't match - verification failed
-                    self.state = .failed;
+                    // Timeout - switch to recovery key
+                    self.state = .recovery_key;
                     return .{
                         .success = false,
-                        .method_used = .emoji,
+                        .method_used = null,
                     };
                 }
+            },
+            .emoji => {
+                return try self.handleEmojiVerification(transport, config);
             },
             .recovery_key => {
                 self.state = .recovery_key;
                 return try self.handleRecoveryKey();
             },
         }
+    }
 
-        // Poll for verification completion
-        const verified = try self.pollForVerification(config.timeout_ms);
+    fn handleEmojiVerification(
+        self: *DeviceVerification,
+        transport: matrix_client_mod.TransportFn,
+        _: VerificationConfig,
+    ) !VerificationResult {
+        // Step 1: Find other verified devices that can verify us
+        const verified_devices = try self.findVerifiedDevices(transport);
+        defer {
+            for (verified_devices) |d| self.allocator.free(d);
+            self.allocator.free(verified_devices);
+        }
 
-        if (verified) {
-            self.state = .complete;
-            return .{
-                .success = true,
-                .method_used = config.preferred_method,
-            };
-        } else {
-            // Timeout - switch to recovery key
-            self.state = .recovery_key;
+        if (verified_devices.len == 0) {
+            var stdout_buf: [512]u8 = undefined;
+            var bw = std.fs.File.stdout().writer(&stdout_buf);
+            const w = &bw.interface;
+            try w.print("\nNo verified devices found.\n", .{});
+            try w.print("You need to use a device that's already verified to verify this one.\n", .{});
+            try w.print("Options:\n", .{});
+            try w.print("  1. Use recovery key verification instead\n", .{});
+            try w.print("  2. Verify this device from Element Web/Desktop (Settings > Security & Privacy)\n", .{});
+            try w.flush();
+
+            self.state = .failed;
             return .{
                 .success = false,
-                .method_used = null,
+                .method_used = .emoji,
             };
         }
+
+        // Step 2: Display available devices and let user choose
+        var stdout_buf: [1024]u8 = undefined;
+        var bw = std.fs.File.stdout().writer(&stdout_buf);
+        const w = &bw.interface;
+
+        try w.print("\nFound {d} verified device(s) that can verify you:\n", .{verified_devices.len});
+        for (verified_devices, 0..) |device_id, i| {
+            try w.print("  [{d}] {s}\n", .{ i + 1, device_id });
+        }
+        try w.print("\nSelect device to verify with (1-{d}): ", .{verified_devices.len});
+        try w.flush();
+
+        // Read user selection
+        var buf: [8]u8 = undefined;
+        const stdin = std.fs.File.stdin();
+        var pos: usize = 0;
+        while (pos < buf.len) {
+            const n = stdin.read(buf[pos .. pos + 1]) catch break;
+            if (n == 0 or buf[pos] == '\n') break;
+            pos += 1;
+        }
+
+        const choice = std.mem.trim(u8, buf[0..pos], " \t\r\n");
+        if (choice.len == 0 or choice[0] < '1' or choice[0] > '9') {
+            try w.print("Invalid selection.\n", .{});
+            try w.flush();
+            self.state = .failed;
+            return .{ .success = false, .method_used = .emoji };
+        }
+
+        const device_idx = (choice[0] - '1');
+        if (device_idx >= verified_devices.len) {
+            try w.print("Invalid device selection.\n", .{});
+            try w.flush();
+            self.state = .failed;
+            return .{ .success = false, .method_used = .emoji };
+        }
+
+        const target_device = verified_devices[device_idx];
+
+        // Step 3: Generate transaction ID and send verification request
+        const txn_id = try self.generateTransactionId();
+        defer self.allocator.free(txn_id);
+
+        try w.print("\nSending verification request to {s}...\n", .{target_device});
+        try w.flush();
+
+        self.sendVerificationRequest(transport, target_device, txn_id) catch |err| {
+            try w.print("Failed to send verification request: {}\n", .{err});
+            try w.flush();
+            self.state = .failed;
+            return .{ .success = false, .method_used = .emoji };
+        };
+
+        try w.print("Verification request sent!\n", .{});
+        try w.print("NOTE: The other device must accept the verification request.\n", .{});
+        try w.print("\nIMPORTANT: Full emoji SAS verification requires cryptographic key exchange\n", .{});
+        try w.print("which is not yet fully implemented.\n", .{});
+        try w.print("\nFor now, please verify this device from Element Web/Desktop:\n", .{});
+        try w.print("  Settings > Security & Privacy > Verify this session\n", .{});
+        try w.flush();
+
+        // TODO: Implement full SAS verification with ECDH key exchange
+        // For now, wait for manual verification
+        self.state = .failed;
+        return .{ .success = false, .method_used = .emoji };
     }
 
     fn displayQRCode(_: *DeviceVerification, qr_data: []const u8) !void {
