@@ -60,6 +60,8 @@ pub const SetupConfig = struct {
     client_reg_path: ?[]const u8 = null,
     /// Optional transport override (for testing).
     transport: TransportFn = stdTransport,
+    /// Enable HTTP debug logging for all Matrix API requests.
+    debug_http: bool = false,
 };
 
 // ---------------------------------------------------------------------------
@@ -743,15 +745,24 @@ pub fn verifyCrossSigning(
 /// Run the complete MAS Device Authorization Grant + cross-signing setup.
 /// Returns freshly issued credentials; caller must deinit.
 pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials {
+    // Enable HTTP debug logging if configured
+    matrix_client_mod.http_debug_logging_enabled = cfg.debug_http;
+
+    // Wrap transport with logging if debug is enabled
+    const transport = if (cfg.debug_http)
+        matrix_client_mod.loggingTransport(cfg.transport)
+    else
+        cfg.transport;
+
     // Step 0: Discover actual homeserver URL via well-known lookup.
-    const discovered_hs = try discoverHomeserver(allocator, cfg.transport, cfg.homeserver);
+    const discovered_hs = try discoverHomeserver(allocator, transport, cfg.homeserver);
     const homeserver = discovered_hs orelse try allocator.dupe(u8, cfg.homeserver);
     defer allocator.free(homeserver);
 
     log.info("unseal setup: using homeserver {s}", .{homeserver});
 
     // Discover MAS endpoints to get the registration endpoint.
-    const mas = try discoverMas(allocator, cfg.transport, homeserver);
+    const mas = try discoverMas(allocator, transport, homeserver);
     defer mas.deinit(allocator);
 
     // Determine client_reg_path.
@@ -766,14 +777,14 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
 
     const client_id = try getClientId(
         allocator,
-        cfg.transport,
+        transport,
         mas.registration_endpoint,
         reg_path,
     );
     defer allocator.free(client_id);
 
     log.info("unseal setup: starting device auth for homeserver={s}", .{homeserver});
-    var creds = try runDeviceAuth(allocator, cfg.transport, homeserver, client_id);
+    var creds = try runDeviceAuth(allocator, transport, homeserver, client_id);
     errdefer creds.deinit(allocator);
 
     // Device verification flow (required for E2E encryption).
@@ -785,7 +796,7 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
         creds.user_id,
     );
 
-    const is_verified = verification.checkStatus(cfg.transport) catch |err| blk: {
+    const is_verified = verification.checkStatus(transport) catch |err| blk: {
         log.warn("Could not check verification status: {}", .{err});
         break :blk false;
     };
@@ -794,7 +805,7 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
         // Show menu and run verification
         const method = try unseal_verification_mod.displayVerificationMenu();
 
-        const result = try verification.runFlow(cfg.transport, .{
+        const result = try verification.runFlow(transport, .{
             .preferred_method = method,
             .timeout_ms = 120000,
             .retry_count = 3,
@@ -806,7 +817,7 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
     }
 
     // Upload cross-signing keys (MSC4153) after device verification.
-    verifyCrossSigning(allocator, cfg.transport, homeserver, creds.access_token) catch |err| { log.warn("cross-signing skipped: {}", .{err}); };
+    verifyCrossSigning(allocator, transport, homeserver, creds.access_token) catch |err| { log.warn("cross-signing skipped: {}", .{err}); };
     log.info("unseal setup: cross-signing keys uploaded", .{});
 
     // Persist credentials.

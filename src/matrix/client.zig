@@ -22,6 +22,41 @@ pub const TransportFn = *const fn (
     req: HttpRequest,
 ) anyerror!HttpResponse;
 
+/// Global flag to enable/disable HTTP debug logging (default: false)
+pub var http_debug_logging_enabled: bool = false;
+
+/// Inner transport function pointer for logging wrapper
+var logging_transport_inner: ?TransportFn = null;
+
+/// Creates a logging wrapper around a transport function
+/// Usage: const transport = loggingTransport(stdTransport);
+pub fn loggingTransport(inner: TransportFn) TransportFn {
+    logging_transport_inner = inner;
+    return loggedTransport;
+}
+
+fn loggedTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    const inner = logging_transport_inner.?;
+
+    if (http_debug_logging_enabled) {
+        std.log.debug("[HTTP] {s} {s}", .{ req.method, req.url });
+        if (req.body) |body| {
+            const max_len = @min(body.len, 1000);
+            std.log.debug("[HTTP] Request body: {s}", .{body[0..max_len]});
+        }
+    }
+
+    const resp = try inner(allocator, req);
+
+    if (http_debug_logging_enabled) {
+        std.log.debug("[HTTP] Response status: {d}", .{resp.status});
+        const max_len = @min(resp.body.len, 1000);
+        std.log.debug("[HTTP] Response body: {s}", .{resp.body[0..max_len]});
+    }
+
+    return resp;
+}
+
 pub const ToDeviceEvent = struct {
     event_type: []const u8,
     sender: []const u8,
