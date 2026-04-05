@@ -745,14 +745,17 @@ pub fn verifyCrossSigning(
 /// Run the complete MAS Device Authorization Grant + cross-signing setup.
 /// Returns freshly issued credentials; caller must deinit.
 pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials {
-    // Enable HTTP debug logging if configured
-    matrix_client_mod.http_debug_logging_enabled = cfg.debug_http;
+    // Configure HTTP debug logging if enabled
+    if (cfg.debug_http) {
+        matrix_client_mod.configureHttpDebug(.{
+            .enabled = true,
+            .max_body_len = 2000,
+            .log_prefix = "[Matrix]",
+        });
+    }
 
-    // Wrap transport with logging if debug is enabled
-    const transport = if (cfg.debug_http)
-        matrix_client_mod.loggingTransport(cfg.transport)
-    else
-        cfg.transport;
+    // Wrap transport with logging
+    const transport = matrix_client_mod.wrapTransport(cfg.transport);
 
     // Step 0: Discover actual homeserver URL via well-known lookup.
     const discovered_hs = try discoverHomeserver(allocator, transport, cfg.homeserver);

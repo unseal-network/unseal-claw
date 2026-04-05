@@ -22,40 +22,71 @@ pub const TransportFn = *const fn (
     req: HttpRequest,
 ) anyerror!HttpResponse;
 
-/// Global flag to enable/disable HTTP debug logging (default: false)
-pub var http_debug_logging_enabled: bool = false;
+/// Configuration for HTTP debug logging
+pub const HttpDebugConfig = struct {
+    enabled: bool = false,
+    max_body_len: usize = 1000,
+    log_prefix: []const u8 = "[HTTP]",
+};
 
-/// Inner transport function pointer for logging wrapper
-var logging_transport_inner: ?TransportFn = null;
+/// Global configuration for HTTP debug logging
+pub var http_debug_config: HttpDebugConfig = .{};
 
-/// Creates a logging wrapper around a transport function
-/// Usage: const transport = loggingTransport(stdTransport);
-pub fn loggingTransport(inner: TransportFn) TransportFn {
-    logging_transport_inner = inner;
-    return loggedTransport;
-}
+/// Current transport function being used (set by wrapTransport)
+var current_transport: TransportFn = undefined;
 
+/// Transport function that applies logging based on global config
 fn loggedTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
-    const inner = logging_transport_inner.?;
+    const cfg = http_debug_config;
 
-    if (http_debug_logging_enabled) {
-        std.log.debug("[HTTP] {s} {s}", .{ req.method, req.url });
+    if (cfg.enabled) {
+        std.log.debug("{s} {s} {s}", .{ cfg.log_prefix, req.method, req.url });
         if (req.body) |body| {
-            const max_len = @min(body.len, 1000);
-            std.log.debug("[HTTP] Request body: {s}", .{body[0..max_len]});
+            const max_len = @min(body.len, cfg.max_body_len);
+            std.log.debug("{s} Request body: {s}", .{ cfg.log_prefix, body[0..max_len] });
         }
     }
 
-    const resp = try inner(allocator, req);
+    const start_time = std.time.milliTimestamp();
+    const resp = try current_transport(allocator, req);
+    const elapsed = std.time.milliTimestamp() - start_time;
 
-    if (http_debug_logging_enabled) {
-        std.log.debug("[HTTP] Response status: {d}", .{resp.status});
-        const max_len = @min(resp.body.len, 1000);
-        std.log.debug("[HTTP] Response body: {s}", .{resp.body[0..max_len]});
+    if (cfg.enabled) {
+        std.log.debug("{s} Response status: {d} ({d}ms)", .{ cfg.log_prefix, resp.status, elapsed });
+        const max_len = @min(resp.body.len, cfg.max_body_len);
+        std.log.debug("{s} Response body: {s}", .{ cfg.log_prefix, resp.body[0..max_len] });
     }
 
     return resp;
 }
+
+/// Wraps a transport function with optional debug logging
+/// Returns the original transport if logging is disabled, or a wrapped version if enabled
+pub fn wrapTransport(inner: TransportFn) TransportFn {
+    if (!http_debug_config.enabled) {
+        return inner;
+    }
+    current_transport = inner;
+    return loggedTransport;
+}
+
+/// Enable HTTP debug logging with default settings
+pub fn enableHttpDebugLogging() void {
+    http_debug_config.enabled = true;
+}
+
+/// Disable HTTP debug logging
+pub fn disableHttpDebugLogging() void {
+    http_debug_config.enabled = false;
+}
+
+/// Configure HTTP debug logging
+pub fn configureHttpDebug(config: HttpDebugConfig) void {
+    http_debug_config = config;
+}
+
+/// Backwards compatibility alias
+pub var http_debug_logging_enabled: bool = undefined;
 
 pub const ToDeviceEvent = struct {
     event_type: []const u8,
