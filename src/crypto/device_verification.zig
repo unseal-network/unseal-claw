@@ -84,6 +84,49 @@ pub const DeviceVerification = struct {
         // Check for signatures field indicating verification
         return our_device.object.get("signatures") != null;
     }
+
+    pub fn generateQRData(self: *DeviceVerification) ![]u8 {
+        // Generate verification request event
+        const txn_id = try self.generateTransactionId();
+        defer self.allocator.free(txn_id);
+
+        const device_key = try self.getDeviceKey();
+        defer self.allocator.free(device_key);
+
+        const qr_payload = try std.fmt.allocPrint(
+            self.allocator,
+            "MATRIX:VERIFICATION:{s}:{s}:{s}:{s}",
+            .{
+                self.user_id,
+                self.device_id,
+                txn_id,
+                device_key,
+            },
+        );
+
+        return qr_payload;
+    }
+
+    fn generateTransactionId(self: *DeviceVerification) ![]u8 {
+        var rand_bytes: [16]u8 = undefined;
+        std.crypto.random.bytes(&rand_bytes);
+
+        const hex_chars = "0123456789abcdef";
+        var result: [32]u8 = undefined;
+        for (rand_bytes, 0..) |b, i| {
+            result[i * 2] = hex_chars[b >> 4];
+            result[i * 2 + 1] = hex_chars[b & 0xF];
+        }
+
+        return try self.allocator.dupe(u8, &result);
+    }
+
+    fn getDeviceKey(self: *DeviceVerification) ![]u8 {
+        // Get Ed25519 identity key from Olm account
+        // Placeholder - will integrate with existing OlmAccount
+        _ = self;
+        return try self.allocator.dupe(u8, "ed25519:key_placeholder");
+    }
 };
 
 pub fn runFlow(self: *DeviceVerification, config: VerificationConfig) !VerificationResult {
