@@ -1063,8 +1063,13 @@ pub const DeviceVerification = struct {
         defer self.allocator.free(commitment_b64);
         _ = enc.encode(commitment_b64, &commit_hash);
 
-        // Send m.key.verification.accept.
-        try self.sendVerificationAccept(transport, target_device, txn_id, commitment_b64);
+        // Parse SAS parameters from start_content and send m.key.verification.accept.
+        const params = try self.parseSASParameters(start_content);
+        defer self.allocator.free(params.hash);
+        defer self.allocator.free(params.key_agreement_protocol);
+        defer self.allocator.free(params.message_authentication_code);
+        defer self.allocator.free(params.short_authentication_string);
+        try self.sendVerificationAccept(transport, target_device, txn_id, commitment_b64, params);
         try w.print("Sent accept. Waiting for their key...\n", .{});
         try w.flush();
 
@@ -1187,6 +1192,7 @@ pub const DeviceVerification = struct {
         target_device_id: []const u8,
         txn_id: []const u8,
         commitment_b64: []const u8,
+        params: SASParameters,
     ) !void {
         const url = try std.fmt.allocPrint(
             self.allocator,
@@ -1198,13 +1204,13 @@ pub const DeviceVerification = struct {
         const content = try std.fmt.allocPrint(
             self.allocator,
             "{{\"commitment\":\"{s}\"," ++
-                "\"hash\":\"sha-256\"," ++
-                "\"key_agreement_protocol\":\"curve25519-hkdf-sha256\"," ++
-                "\"message_authentication_code\":\"hkdf-hmac-sha256.v2\"," ++
+                "\"hash\":\"{s}\"," ++
+                "\"key_agreement_protocol\":\"{s}\"," ++
+                "\"message_authentication_code\":\"{s}\"," ++
                 "\"method\":\"m.sas.v1\"," ++
-                "\"short_authentication_string\":[\"emoji\"]," ++
+                "\"short_authentication_string\":[{s}]," ++
                 "\"transaction_id\":\"{s}\"}}",
-            .{ commitment_b64, txn_id },
+            .{ commitment_b64, params.hash, params.key_agreement_protocol, params.message_authentication_code, params.short_authentication_string, txn_id },
         );
         defer self.allocator.free(content);
 
