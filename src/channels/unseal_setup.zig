@@ -689,6 +689,7 @@ pub fn runDeviceAuth(
         user_code,
         verification_uri_complete,
     );
+    try stderr.flush();
     // Poll token endpoint
     const token_body = try std.fmt.allocPrint(
         allocator,
@@ -1283,6 +1284,7 @@ test "renderDeviceAuthStep shows url and code for device_code mode" {
 
     const rendered = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, rendered, "Step 2 of 4: Sign In With Device Code") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "https://example.com/device") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "Enter code:") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "ABCD-1234") != null);
 }
