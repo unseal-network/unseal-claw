@@ -218,6 +218,8 @@ pub const UnsealChannel = struct {
             .approval_timeout_s = cfg.approval_timeout_s,
             .context_request_timeout_s = cfg.context_request_timeout_s,
             .poll_interval_ms = cfg.poll_interval_ms,
+            .approval_table = approval_mod.ApprovalTable.init(allocator),
+            .provider_queue = provider_queue_mod.ProviderConfigQueue.init(allocator),
         };
     }
 
@@ -273,7 +275,7 @@ pub const UnsealChannel = struct {
     pub fn requestContextFromSelectedAgent(
         self: *UnsealChannel,
         api: *api_unseal_mod.UnsealApiClient,
-        selector: ?[]const u8,
+        selector: []const u8,
         reason: ?[]const u8,
     ) !void {
         const agents_json = try api.listAgents();
@@ -314,7 +316,7 @@ pub const UnsealChannel = struct {
             .model = assigned.model,
             .base_url = assigned.base_url,
             .soul = assigned.soul,
-            .expires_at = assigned.expires_at_ms,
+            .expires_at_ms = assigned.expires_at_ms,
         }) catch |err| {
             log.warn("unseal: failed to push context.assign to provider_queue: {}", .{err});
             return;
@@ -338,18 +340,26 @@ pub const UnsealChannel = struct {
         self: *UnsealChannel,
         allocator: std.mem.Allocator,
         sender: []const u8,
+        sender_device: []const u8,
         content_json: []const u8,
     ) void {
-        const dispatch_fn = self.dispatch_fn orelse return;
-        const runtime_ptr = self.dispatch_runtime orelse return;
-
         var task_content = a2d_mod.parseTaskExecuteContent(allocator, content_json) catch |err| {
             log.warn("unseal: failed to parse task.execute from {s}: {}", .{ sender, err });
             return;
         };
         defer task_content.deinit(allocator);
 
-        if (!self.checkApproval(allocator, sender, task_content.prompt)) return;
+        if (!self.hasUsableProviderConfig()) {
+            self.sendContextRequestToSender(sender, "provider config unavailable") catch |err| {
+                log.warn("unseal: failed to request provider config from {s}: {}", .{ sender, err });
+            };
+            return;
+        }
+
+        const dispatch_fn = self.dispatch_fn orelse return;
+        const runtime_ptr = self.dispatch_runtime orelse return;
+
+        if (!self.checkApproval(allocator, sender, sender_device, task_content.prompt)) return;
         dispatch_fn(runtime_ptr, allocator, self, sender, task_content.prompt);
     }
 
@@ -357,14 +367,21 @@ pub const UnsealChannel = struct {
         self: *UnsealChannel,
         allocator: std.mem.Allocator,
         sender: []const u8,
+        sender_device: []const u8,
         prompt: []const u8,
     ) bool {
         if (self.approval_table == null) return true;
         if (!std.mem.eql(u8, self.approval_mode, "first_task")) return true;
 
         const table = if (self.approval_table) |*t| t else return true;
-        const needs = table.needsApproval(sender) catch |err| {
-            log.warn("unseal: approval lookup failed for {s}: {}", .{ sender, err });
+        const sender_key = approval_mod.buildSenderDeviceKey(allocator, sender, sender_device) catch |err| {
+            log.warn("unseal: failed to build approval key for {s}/{s}: {}", .{ sender, sender_device, err });
+            return false;
+        };
+        defer allocator.free(sender_key);
+
+        const needs = table.needsApproval(sender_key) catch |err| {
+            log.warn("unseal: approval lookup failed for {s}/{s}: {}", .{ sender, sender_device, err });
             return false;
         };
         if (!needs) return true;
@@ -381,11 +398,11 @@ pub const UnsealChannel = struct {
         const req_json = approval_mod.buildAuthRequestJson(
             allocator,
             request_id,
-            sender,
+            sender_key,
             preview,
             self.approval_timeout_s * 1000,
         ) catch |err| {
-            log.warn("unseal: failed to build approval request for {s}: {}", .{ sender, err });
+            log.warn("unseal: failed to build approval request for {s}/{s}: {}", .{ sender, sender_device, err });
             return false;
         };
         defer allocator.free(req_json);
@@ -403,14 +420,19 @@ pub const UnsealChannel = struct {
         };
         defer allocator.free(txn_id);
 
-        const mc = self.matrix_client orelse return false;
-        mc.sendToDevice(events_mod.EVENT_D2D, txn_id, messages_json) catch |err| {
-            log.warn("unseal: failed to send D2D auth request to {s}: {}", .{ self.user_id, err });
+        const mc = self.matrix_client orelse {
+            table.clearPendingRequest(sender_key);
+            return false;
+        };
+        table.recordPendingRequest(sender_key, request_id) catch |err| {
+            log.warn("unseal: failed to record pending approval for {s}/{s}: {}", .{ sender, sender_device, err });
+            table.clearPendingRequest(sender_key);
             return false;
         };
 
-        table.recordPendingRequest(sender, request_id) catch |err| {
-            log.warn("unseal: failed to record pending approval for {s}: {}", .{ sender, err });
+        mc.sendToDevice(events_mod.EVENT_D2D, txn_id, messages_json) catch |err| {
+            log.warn("unseal: failed to send D2D auth request to {s}: {}", .{ self.user_id, err });
+            table.clearPendingRequest(sender_key);
             return false;
         };
 
@@ -418,7 +440,7 @@ pub const UnsealChannel = struct {
         const poll_ns: u64 = 200 * std.time.ns_per_ms;
         while (std.time.nanoTimestamp() < deadline_ns) {
             std.Thread.sleep(poll_ns);
-            switch (table.decisionFor(sender)) {
+            switch (table.decisionFor(sender_key)) {
                 .approved => return true,
                 .denied => return false,
                 .pending => continue,
@@ -426,6 +448,20 @@ pub const UnsealChannel = struct {
         }
 
         log.warn("unseal: D2D approval timeout for {s}", .{sender});
+        return false;
+    }
+
+    fn hasUsableProviderConfig(self: *UnsealChannel) bool {
+        const queue = if (self.provider_queue) |*q| q else return false;
+        queue.sweepExpired();
+        const snapshot = queue.peekOwned(self.allocator) catch |err| {
+            log.warn("unseal: failed to inspect provider queue: {}", .{err});
+            return false;
+        };
+        if (snapshot) |entry| {
+            entry.deinit(self.allocator);
+            return true;
+        }
         return false;
     }
 };
@@ -466,7 +502,6 @@ fn handleA2DEvent(
     content_json: []const u8,
 ) !void {
     const self: *UnsealChannel = @ptrCast(@alignCast(ptr));
-    _ = sender_device;
     const msgtype = a2d_mod.parseMsgtype(content_json);
     switch (msgtype) {
         .context_assign => self.handleContextAssign(allocator, content_json),
@@ -476,7 +511,7 @@ fn handleA2DEvent(
                 return;
             };
             defer allocator.free(inner);
-            self.handleTaskExecute(allocator, sender, inner);
+            self.handleTaskExecute(allocator, sender, sender_device, inner);
         },
         else => {},
     }
@@ -574,8 +609,8 @@ test "sendContextRequest targets selected agent user_id only" {
     defer client.deinit();
 
     var api = api_unseal_mod.UnsealApiClient.init(std.testing.allocator, &client);
-    var ch = UnsealChannel{
-        .allocator = std.testing.allocator,
+    var ch = UnsealChannel.initFromConfig(std.testing.allocator, .{
+        .account_id = "default",
         .homeserver = "https://hs.example",
         .device_id = "LOCALDEV",
         .user_id = "@local:hs.example",
@@ -584,8 +619,9 @@ test "sendContextRequest targets selected agent user_id only" {
         .approval_timeout_s = 300,
         .context_request_timeout_s = 60,
         .poll_interval_ms = 1000,
-        .matrix_client = &client,
-    };
+    });
+    defer ch.deinit();
+    ch.setMatrixClient(&client);
 
     try ch.requestContextFromSelectedAgent(&api, "Cloud Agent", "initial");
     try std.testing.expectEqualStrings("PUT", state.method.?);
@@ -595,8 +631,8 @@ test "sendContextRequest targets selected agent user_id only" {
 }
 
 test "eventHandler routes context.assign into provider queue" {
-    var ch = UnsealChannel{
-        .allocator = std.testing.allocator,
+    var ch = UnsealChannel.initFromConfig(std.testing.allocator, .{
+        .account_id = "default",
         .homeserver = "https://hs",
         .device_id = "MYDEV",
         .user_id = "@me:hs",
@@ -605,12 +641,8 @@ test "eventHandler routes context.assign into provider queue" {
         .approval_timeout_s = 300,
         .context_request_timeout_s = 60,
         .poll_interval_ms = 1000,
-        .provider_queue = provider_queue_mod.ProviderConfigQueue.init(std.testing.allocator),
-    };
-    defer {
-        ch.provider_queue.?.deinit();
-        ch.provider_queue = null;
-    }
+    });
+    defer ch.deinit();
 
     try ch.eventHandler().handleA2DEvent(
         std.testing.allocator,
@@ -619,15 +651,18 @@ test "eventHandler routes context.assign into provider queue" {
         "{\"msgtype\":\"context.assign\",\"content\":{\"agent\":{\"apiKey\":\"k\",\"provider\":\"openai\",\"model\":\"gpt-test\",\"baseUrl\":\"https://api.example.com\"},\"soul\":\"sys\",\"expires_at\":4102444800000}}",
     );
 
-    const entry = ch.provider_queue.?.peek().?;
-    try std.testing.expectEqualStrings("openai", entry.provider);
-    try std.testing.expectEqualStrings("gpt-test", entry.model);
-    try std.testing.expectEqualStrings("k", entry.api_key);
+    const entry = try ch.provider_queue.?.peekOwned(std.testing.allocator);
+    defer if (entry) |value| value.deinit(std.testing.allocator);
+    try std.testing.expect(entry != null);
+    try std.testing.expectEqualStrings("openai", entry.?.provider);
+    try std.testing.expectEqualStrings("gpt-test", entry.?.model);
+    try std.testing.expectEqualStrings("k", entry.?.api_key);
+    try std.testing.expectEqual(@as(i64, 4102444800000), entry.?.expires_at_ms);
 }
 
 test "eventHandler routes task.execute through dispatch context" {
-    var ch = UnsealChannel{
-        .allocator = std.testing.allocator,
+    var ch = UnsealChannel.initFromConfig(std.testing.allocator, .{
+        .account_id = "default",
         .homeserver = "https://hs",
         .device_id = "MYDEV",
         .user_id = "@me:hs",
@@ -636,12 +671,21 @@ test "eventHandler routes task.execute through dispatch context" {
         .approval_timeout_s = 300,
         .context_request_timeout_s = 60,
         .poll_interval_ms = 1000,
-    };
+    });
     defer ch.deinit();
 
     var capture = DispatchCapture{};
     defer capture.deinit(std.testing.allocator);
     ch.setDispatchContext(&capture, captureDispatch);
+
+    try ch.provider_queue.?.push(.{
+        .api_key = "sk-live",
+        .provider = "openai",
+        .model = "gpt-4",
+        .base_url = null,
+        .soul = null,
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+    });
 
     try ch.eventHandler().handleA2DEvent(
         std.testing.allocator,
@@ -654,9 +698,112 @@ test "eventHandler routes task.execute through dispatch context" {
     try std.testing.expectEqualStrings("hello daemon", capture.prompt.?);
 }
 
+test "eventHandler task.execute requests sender context when provider queue is empty" {
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "tok",
+        "LOCALDEV",
+        lookupTransport,
+    );
+    defer client.deinit();
+
+    var ch = UnsealChannel.initFromConfig(std.testing.allocator, .{
+        .account_id = "default",
+        .homeserver = "https://hs.example",
+        .device_id = "LOCALDEV",
+        .user_id = "@local:hs.example",
+        .credentials_path = null,
+        .approval_mode = "off",
+        .approval_timeout_s = 300,
+        .context_request_timeout_s = 60,
+        .poll_interval_ms = 1000,
+    });
+    defer ch.deinit();
+    ch.setMatrixClient(&client);
+
+    try ch.eventHandler().handleA2DEvent(
+        std.testing.allocator,
+        "@alice:hs",
+        "ALICEDEV",
+        "{\"msgtype\":\"task.execute\",\"content\":{\"prompt\":\"hello daemon\"}}",
+    );
+
+    try std.testing.expectEqualStrings("PUT", state.method.?);
+    try std.testing.expect(std.mem.indexOf(u8, state.url.?, "/sendToDevice/io.unseal.a2d/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.body.?, "@alice:hs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.body.?, "@local:hs.example") == null);
+}
+
+test "eventHandler task.execute rolls back pending approval on send failure" {
+    const transport = struct {
+        fn call(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !client_mod.HttpResponse {
+            if (std.mem.indexOf(u8, req.url, "/sendToDevice/io.unseal.d2d/") != null) {
+                return .{ .status = 500, .body = try allocator.dupe(u8, "{}") };
+            }
+            return .{ .status = 200, .body = try allocator.dupe(u8, "{}") };
+        }
+    }.call;
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "tok",
+        "LOCALDEV",
+        transport,
+    );
+    defer client.deinit();
+
+    var ch = UnsealChannel.initFromConfig(std.testing.allocator, .{
+        .account_id = "default",
+        .homeserver = "https://hs.example",
+        .device_id = "LOCALDEV",
+        .user_id = "@local:hs.example",
+        .credentials_path = null,
+        .approval_mode = "first_task",
+        .approval_timeout_s = 300,
+        .context_request_timeout_s = 60,
+        .poll_interval_ms = 1000,
+    });
+    defer ch.deinit();
+    ch.setMatrixClient(&client);
+    try ch.provider_queue.?.push(.{
+        .api_key = "sk-live",
+        .provider = "openai",
+        .model = "gpt-4",
+        .base_url = null,
+        .soul = null,
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+    });
+
+    var capture = DispatchCapture{};
+    defer capture.deinit(std.testing.allocator);
+    ch.setDispatchContext(&capture, captureDispatch);
+
+    try ch.eventHandler().handleA2DEvent(
+        std.testing.allocator,
+        "@alice:hs",
+        "ALICEDEV",
+        "{\"msgtype\":\"task.execute\",\"content\":{\"prompt\":\"hello daemon\"}}",
+    );
+
+    const sender_key = try approval_mod.buildSenderDeviceKey(std.testing.allocator, "@alice:hs", "ALICEDEV");
+    defer std.testing.allocator.free(sender_key);
+    try std.testing.expectEqual(@as(usize, 0), ch.approval_table.?.pendingCount());
+    try std.testing.expect(try ch.approval_table.?.needsApproval(sender_key));
+    try std.testing.expectEqual(@as(usize, 1), ch.approval_table.?.pendingCount());
+    try std.testing.expect(capture.sender == null);
+    try std.testing.expect(capture.prompt == null);
+}
+
 test "eventHandler routes D2D auth response into approval table" {
-    var ch = UnsealChannel{
-        .allocator = std.testing.allocator,
+    var ch = UnsealChannel.initFromConfig(std.testing.allocator, .{
+        .account_id = "default",
         .homeserver = "https://hs",
         .device_id = "MYDEV",
         .user_id = "@me:hs",
@@ -665,12 +812,13 @@ test "eventHandler routes D2D auth response into approval table" {
         .approval_timeout_s = 300,
         .context_request_timeout_s = 60,
         .poll_interval_ms = 1000,
-        .approval_table = approval_mod.ApprovalTable.init(std.testing.allocator),
-    };
+    });
     defer ch.deinit();
 
-    _ = try ch.approval_table.?.needsApproval("@alice:hs");
-    try ch.approval_table.?.recordPendingRequest("@alice:hs", "req-123");
+    const sender_key = try approval_mod.buildSenderDeviceKey(std.testing.allocator, "@alice:hs", "ALICEDEV");
+    defer std.testing.allocator.free(sender_key);
+    _ = try ch.approval_table.?.needsApproval(sender_key);
+    try ch.approval_table.?.recordPendingRequest(sender_key, "req-123");
 
     try ch.eventHandler().handleD2DEvent(
         std.testing.allocator,
@@ -679,4 +827,5 @@ test "eventHandler routes D2D auth response into approval table" {
     );
 
     try std.testing.expectEqual(@as(usize, 0), ch.approval_table.?.pendingCount());
+    try std.testing.expect(!try ch.approval_table.?.needsApproval(sender_key));
 }

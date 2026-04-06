@@ -316,7 +316,7 @@ pub const UnsealApiClient = struct {
 pub fn selectAgentUserId(
     allocator: std.mem.Allocator,
     agents_json: []const u8,
-    selector: ?[]const u8,
+    selector: []const u8,
 ) ![]u8 {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, agents_json, .{});
     defer parsed.deinit();
@@ -328,7 +328,7 @@ pub fn selectAgentUserId(
 fn selectAgentUserIdFromValue(
     allocator: std.mem.Allocator,
     value: std.json.Value,
-    selector: ?[]const u8,
+    selector: []const u8,
 ) !?[]u8 {
     return switch (value) {
         .array => |items| blk: {
@@ -351,9 +351,7 @@ fn selectAgentUserIdFromValue(
                 }
             }
 
-            if (selector) |wanted| {
-                if (!agentMatchesSelector(obj, wanted)) break :blk null;
-            }
+            if (!agentMatchesSelector(obj, selector)) break :blk null;
 
             const user_id = deriveAgentUserId(allocator, obj) catch |err| switch (err) {
                 error.MissingAgentLocalpart, error.MissingServerName => break :blk null,
@@ -642,7 +640,7 @@ test "selectAgentUserId derives Matrix user_id from a flat agents array" {
     try std.testing.expectEqualStrings("@cloud-bot:hs.example", user_id);
 }
 
-test "selectAgentUserId handles nested agents wrapper and selector fallback" {
+test "selectAgentUserId handles nested agents wrapper with explicit selector" {
     const json =
         \\{"agents":[
         \\  {"id":9,"bot_name":"alpha","localpart":"alpha","server_name":"hs.example","display_name":"Alpha"},
@@ -652,4 +650,11 @@ test "selectAgentUserId handles nested agents wrapper and selector fallback" {
     const user_id = try selectAgentUserId(std.testing.allocator, json, "beta");
     defer std.testing.allocator.free(user_id);
     try std.testing.expectEqualStrings("@beta:hs.example", user_id);
+}
+
+test "selectAgentUserId returns AgentNotFound when selector misses" {
+    const json =
+        \\[{"id":1,"bot_name":"noise","localpart":"noise","server_name":"hs.example","display_name":"Noise"}]
+    ;
+    try std.testing.expectError(error.AgentNotFound, selectAgentUserId(std.testing.allocator, json, "Cloud Agent"));
 }

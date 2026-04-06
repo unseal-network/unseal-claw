@@ -26,6 +26,14 @@ const d2d_mod = if (builtin.is_test) test_d2d else @import("../protocol/d2d.zig"
 
 const log = std.log.scoped(.unseal_approval);
 
+pub fn buildSenderDeviceKey(
+    allocator: std.mem.Allocator,
+    user_id: []const u8,
+    device_id: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ user_id, device_id });
+}
+
 const test_d2d = struct {
     pub const D2DAuthRequestContent = struct {
         request_id: []u8,
@@ -152,11 +160,11 @@ pub const ApprovalTable = struct {
         self.states.deinit();
     }
 
-    pub fn needsApproval(self: *ApprovalTable, sender: []const u8) !bool {
+    pub fn needsApproval(self: *ApprovalTable, sender_key: []const u8) !bool {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        if (self.states.get(sender)) |state| {
+        if (self.states.get(sender_key)) |state| {
             return switch (state) {
                 .pending => true,
                 .approved => false,
@@ -164,7 +172,7 @@ pub const ApprovalTable = struct {
             };
         }
 
-        const key = try self.allocator.dupe(u8, sender);
+        const key = try self.allocator.dupe(u8, sender_key);
         errdefer self.allocator.free(key);
         try self.states.put(key, .pending);
         return true;
@@ -172,19 +180,18 @@ pub const ApprovalTable = struct {
 
     pub fn recordPendingRequest(
         self: *ApprovalTable,
-        sender: []const u8,
+        sender_key: []const u8,
         request_id: []const u8,
     ) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        if (self.pending.getEntry(sender)) |entry| {
-            self.allocator.free(entry.value_ptr.request_id);
-            self.allocator.free(entry.key_ptr.*);
-            _ = self.pending.remove(sender);
+        if (self.pending.fetchRemove(sender_key)) |removed| {
+            self.allocator.free(removed.value.request_id);
+            self.allocator.free(@constCast(removed.key));
         }
 
-        const key = try self.allocator.dupe(u8, sender);
+        const key = try self.allocator.dupe(u8, sender_key);
         errdefer self.allocator.free(key);
         const req_id = try self.allocator.dupe(u8, request_id);
         errdefer self.allocator.free(req_id);
@@ -193,6 +200,19 @@ pub const ApprovalTable = struct {
             .request_id = req_id,
             .sent_at_ms = std.time.milliTimestamp(),
         });
+    }
+
+    pub fn clearPendingRequest(self: *ApprovalTable, sender_key: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        if (self.pending.fetchRemove(sender_key)) |removed| {
+            self.allocator.free(removed.value.request_id);
+            self.allocator.free(@constCast(removed.key));
+        }
+        if (self.states.fetchRemove(sender_key)) |removed| {
+            self.allocator.free(@constCast(removed.key));
+        }
     }
 
     pub fn handleAuthResponse(
@@ -225,33 +245,30 @@ pub const ApprovalTable = struct {
             try self.states.put(k2, new_state);
         }
 
-        // IMPORTANT: remove the entry before freeing its key memory.
-        if (self.pending.getEntry(sk)) |entry| {
-            const key_to_free = entry.key_ptr.*;
-            const req_id_to_free = entry.value_ptr.request_id;
-            _ = self.pending.remove(sk);
-            self.allocator.free(req_id_to_free);
-            self.allocator.free(key_to_free);
+        if (self.pending.fetchRemove(sk)) |removed| {
+            log.info("D2D auth response: sender={s} approved={}", .{ removed.key, resp.approved });
+            self.allocator.free(removed.value.request_id);
+            self.allocator.free(@constCast(removed.key));
+            return true;
         }
-
-        log.info("D2D auth response: sender={s} approved={}", .{ sk, resp.approved });
-        return true;
+        log.warn("D2D auth response matched request_id={s} but pending entry was missing", .{ resp.request_id });
+        return false;
     }
 
-    pub fn decisionFor(self: *ApprovalTable, sender: []const u8) SenderState {
+    pub fn decisionFor(self: *ApprovalTable, sender_key: []const u8) SenderState {
         self.mutex.lock();
         defer self.mutex.unlock();
-        return self.states.get(sender) orelse .pending;
+        return self.states.get(sender_key) orelse .pending;
     }
 
-    pub fn approve(self: *ApprovalTable, sender: []const u8) !void {
+    pub fn approve(self: *ApprovalTable, sender_key: []const u8) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        if (self.states.getPtr(sender)) |ptr| {
+        if (self.states.getPtr(sender_key)) |ptr| {
             ptr.* = .approved;
         } else {
-            const k = try self.allocator.dupe(u8, sender);
+            const k = try self.allocator.dupe(u8, sender_key);
             errdefer self.allocator.free(k);
             try self.states.put(k, .approved);
         }
@@ -272,15 +289,27 @@ pub const ApprovalTable = struct {
 pub fn buildAuthRequestJson(
     allocator: std.mem.Allocator,
     request_id: []const u8,
-    sender: []const u8,
+    sender_key: []const u8,
     prompt_preview: ?[]const u8,
     timeout_ms: u32,
 ) ![]u8 {
+    const request_id_owned = try allocator.dupe(u8, request_id);
+    errdefer allocator.free(request_id_owned);
+    const task_id_owned = try allocator.dupe(u8, sender_key);
+    errdefer allocator.free(task_id_owned);
+    const capability_owned = try allocator.dupe(u8, "task.execute");
+    errdefer allocator.free(capability_owned);
+    const preview_owned: ?[]u8 = if (prompt_preview) |pp| blk: {
+        const duped = try allocator.dupe(u8, pp);
+        break :blk duped;
+    } else null;
+    errdefer if (preview_owned) |value| allocator.free(value);
+
     var req = d2d_mod.D2DAuthRequestContent{
-        .request_id = try allocator.dupe(u8, request_id),
-        .task_id = try allocator.dupe(u8, sender),
-        .capability = try allocator.dupe(u8, "task.execute"),
-        .payload_preview = if (prompt_preview) |pp| try allocator.dupe(u8, pp) else null,
+        .request_id = request_id_owned,
+        .task_id = task_id_owned,
+        .capability = capability_owned,
+        .payload_preview = preview_owned,
         .requested_at = std.time.milliTimestamp(),
         .timeout_ms = timeout_ms,
     };
@@ -299,9 +328,11 @@ test "ApprovalTable: first-time sender needs approval and is marked pending" {
     var table = ApprovalTable.init(std.testing.allocator);
     defer table.deinit();
 
-    const needs = try table.needsApproval("@alice:example.org");
+    const sender_key = try buildSenderDeviceKey(std.testing.allocator, "@alice:example.org", "ALICEDEV");
+    defer std.testing.allocator.free(sender_key);
+    const needs = try table.needsApproval(sender_key);
     try std.testing.expect(needs);
-    try std.testing.expectEqual(SenderState.pending, table.decisionFor("@alice:example.org"));
+    try std.testing.expectEqual(SenderState.pending, table.decisionFor(sender_key));
     try std.testing.expectEqual(@as(usize, 1), table.pendingCount());
 }
 
@@ -309,24 +340,45 @@ test "ApprovalTable: approved sender does not need approval" {
     var table = ApprovalTable.init(std.testing.allocator);
     defer table.deinit();
 
-    try table.approve("@bob:example.org");
-    const needs = try table.needsApproval("@bob:example.org");
+    const sender_key = try buildSenderDeviceKey(std.testing.allocator, "@bob:example.org", "BOBDEV");
+    defer std.testing.allocator.free(sender_key);
+    try table.approve(sender_key);
+    const needs = try table.needsApproval(sender_key);
     try std.testing.expect(!needs);
+}
+
+test "ApprovalTable: approval state is per device key" {
+    var table = ApprovalTable.init(std.testing.allocator);
+    defer table.deinit();
+
+    const alice_dev1 = try buildSenderDeviceKey(std.testing.allocator, "@alice:example.org", "DEV1");
+    defer std.testing.allocator.free(alice_dev1);
+    const alice_dev2 = try buildSenderDeviceKey(std.testing.allocator, "@alice:example.org", "DEV2");
+    defer std.testing.allocator.free(alice_dev2);
+
+    try std.testing.expect(try table.needsApproval(alice_dev1));
+    try std.testing.expect(try table.needsApproval(alice_dev2));
+    try table.approve(alice_dev1);
+
+    try std.testing.expectEqual(SenderState.approved, table.decisionFor(alice_dev1));
+    try std.testing.expectEqual(SenderState.pending, table.decisionFor(alice_dev2));
 }
 
 test "ApprovalTable: handleAuthResponse approves sender" {
     var table = ApprovalTable.init(std.testing.allocator);
     defer table.deinit();
 
-    _ = try table.needsApproval("@carol:example.org");
-    try table.recordPendingRequest("@carol:example.org", "req-abc123");
+    const sender_key = try buildSenderDeviceKey(std.testing.allocator, "@carol:example.org", "CAROLDEV");
+    defer std.testing.allocator.free(sender_key);
+    _ = try table.needsApproval(sender_key);
+    try table.recordPendingRequest(sender_key, "req-abc123");
 
     const resp_json =
         \\{"request_id":"req-abc123","approved":true,"responded_at":1712345680}
     ;
     const matched = try table.handleAuthResponse(std.testing.allocator, resp_json);
     try std.testing.expect(matched);
-    try std.testing.expectEqual(SenderState.approved, table.decisionFor("@carol:example.org"));
+    try std.testing.expectEqual(SenderState.approved, table.decisionFor(sender_key));
     try std.testing.expectEqual(@as(usize, 0), table.pendingCount());
 }
 
@@ -334,15 +386,17 @@ test "ApprovalTable: handleAuthResponse denies sender" {
     var table = ApprovalTable.init(std.testing.allocator);
     defer table.deinit();
 
-    _ = try table.needsApproval("@dave:example.org");
-    try table.recordPendingRequest("@dave:example.org", "req-denied");
+    const sender_key = try buildSenderDeviceKey(std.testing.allocator, "@dave:example.org", "DAVEDEV");
+    defer std.testing.allocator.free(sender_key);
+    _ = try table.needsApproval(sender_key);
+    try table.recordPendingRequest(sender_key, "req-denied");
 
     const resp_json =
         \\{"request_id":"req-denied","approved":false,"reason":"Rejected","responded_at":1712345690}
     ;
     const matched = try table.handleAuthResponse(std.testing.allocator, resp_json);
     try std.testing.expect(matched);
-    try std.testing.expectEqual(SenderState.denied, table.decisionFor("@dave:example.org"));
+    try std.testing.expectEqual(SenderState.denied, table.decisionFor(sender_key));
 }
 
 test "ApprovalTable: unknown request_id returns false" {
@@ -357,10 +411,13 @@ test "ApprovalTable: unknown request_id returns false" {
 }
 
 test "buildAuthRequestJson: produces valid JSON with preview" {
+    const sender_key = try buildSenderDeviceKey(std.testing.allocator, "@alice:example.org", "ALICEDEV");
+    defer std.testing.allocator.free(sender_key);
+
     const json = try buildAuthRequestJson(
         std.testing.allocator,
         "req-test-1",
-        "@alice:example.org",
+        sender_key,
         "run my script",
         30000,
     );
@@ -369,6 +426,24 @@ test "buildAuthRequestJson: produces valid JSON with preview" {
     try std.testing.expect(std.mem.indexOf(u8, json, "req-test-1") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "task.execute") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "run my script") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "@alice:example.org/ALICEDEV") != null);
+}
+
+test "buildAuthRequestJson: partial allocation failure does not leak" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    failing.fail_index = 3;
+    const allocator = failing.allocator();
+
+    const sender_key = try buildSenderDeviceKey(std.testing.allocator, "@alice:example.org", "ALICEDEV");
+    defer std.testing.allocator.free(sender_key);
+
+    const result = buildAuthRequestJson(allocator, "req-fail", sender_key, "preview", 30000);
+    if (result) |json| {
+        defer allocator.free(json);
+        try std.testing.expect(false);
+    } else |err| {
+        try std.testing.expectEqual(error.OutOfMemory, err);
+    }
 }
 
 test "generateRequestId: produces non-empty unique string" {
