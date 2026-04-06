@@ -88,6 +88,9 @@ pub const multimodal = @import("multimodal.zig");
 // Phase 4e: Agent Routing
 pub const agent_routing = @import("agent_routing.zig");
 
+// Matrix module (store requires sqlite)
+pub const matrix = @import("matrix/root.zig");
+
 // Phase 5: Hardware & Integrations
 pub const hardware = @import("hardware.zig");
 pub const integrations = @import("integrations.zig");
