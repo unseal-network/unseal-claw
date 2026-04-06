@@ -448,6 +448,7 @@ pub const MatrixStore = struct {
         const sk_ptr = c.sqlite3_column_text(stmt, 2);
         const sk_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
         const signing_key = try allocator.dupe(u8, sk_ptr[0..sk_len]);
+        errdefer allocator.free(signing_key);
         return OlmAccountRow{ .pickle = pickle, .identity_key = identity_key, .signing_key = signing_key };
     }
 
@@ -540,6 +541,7 @@ pub const MatrixStore = struct {
         const sig_ptr = c.sqlite3_column_text(stmt, 2);
         const sig_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
         const signing_key = try allocator.dupe(u8, sig_ptr[0..sig_len]);
+        errdefer allocator.free(signing_key);
         const is_a2d = c.sqlite3_column_int64(stmt, 3) != 0;
         return MegolmInboundRow{ .pickle = pickle, .sender_key = sender_key, .signing_key = signing_key, .is_a2d = is_a2d };
     }
@@ -593,6 +595,7 @@ pub const MatrixStore = struct {
         const p_ptr = c.sqlite3_column_text(stmt, 1);
         const p_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
         const pickle = try allocator.dupe(u8, p_ptr[0..p_len]);
+        errdefer allocator.free(pickle);
         const message_index: u32 = @intCast(c.sqlite3_column_int64(stmt, 2));
         const created_at: i64 = c.sqlite3_column_int64(stmt, 3);
         const is_a2d = c.sqlite3_column_int64(stmt, 4) != 0;
@@ -657,6 +660,7 @@ pub const MatrixStore = struct {
         const kj_ptr = c.sqlite3_column_text(stmt, 2);
         const kj_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
         const keys_json = try allocator.dupe(u8, kj_ptr[0..kj_len]);
+        errdefer allocator.free(keys_json);
         const verified = c.sqlite3_column_int64(stmt, 3) != 0;
         return DeviceKeyRow{ .identity_key = identity_key, .signing_key = signing_key, .keys_json = keys_json, .verified = verified };
     }
@@ -691,6 +695,7 @@ pub const MatrixStore = struct {
                 const e_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
                 break :blk try allocator.dupe(u8, e_ptr[0..e_len]);
             };
+            errdefer if (enc) |e| allocator.free(e);
             try rows.append(allocator, RoomRow{ .room_id = room_id, .name = name, .encryption_algorithm = enc });
         }
         return try rows.toOwnedSlice(allocator);
