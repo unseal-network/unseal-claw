@@ -584,11 +584,10 @@ fn parseLoginMode(input: []const u8) !LoginMode {
     return error.InvalidLoginMode;
 }
 
-fn readMenuChoice(buf: []u8) ![]const u8 {
-    const stdin = std.fs.File.stdin();
+fn readMenuChoiceFrom(reader: anytype, buf: []u8) ![]const u8 {
     var pos: usize = 0;
     while (pos < buf.len) {
-        const n = try stdin.read(buf[pos .. pos + 1]);
+        const n = try reader.read(buf[pos .. pos + 1]);
         if (n == 0) {
             if (pos == 0) return error.EndOfStream;
             break;
@@ -599,7 +598,7 @@ fn readMenuChoice(buf: []u8) ![]const u8 {
     if (pos == buf.len) {
         var discard: [1]u8 = undefined;
         while (true) {
-            const n = try stdin.read(&discard);
+            const n = try reader.read(&discard);
             if (n == 0 or discard[0] == '\n') break;
         }
     }
@@ -642,14 +641,7 @@ fn renderDeviceVerificationPlaceholder(out: *std.Io.Writer) !void {
     try out.writeAll("Setup currently stops after login completes.\n\n");
 }
 
-fn promptLoginMode() !LoginMode {
-    const stderr = std.fs.File.stderr();
-    var err_buf: [1024]u8 = undefined;
-    var err_writer = stderr.writer(&err_buf);
-    const out = &err_writer.interface;
-
-    var in_buf: [32]u8 = undefined;
-
+fn promptLoginModeFrom(reader: anytype, out: *std.Io.Writer, in_buf: []u8) !LoginMode {
     while (true) {
         try writeStepHeader(out, "Step 1 of 4: Choose Sign-In Mode");
         try out.writeAll("[1] Device Code\n    Open the auth page and enter a short code\n\n");
@@ -657,12 +649,23 @@ fn promptLoginMode() !LoginMode {
         try out.writeAll("Select a mode [1-2]: ");
         try out.flush();
 
-        const line = try readMenuChoice(&in_buf);
+        const line = try readMenuChoiceFrom(reader, in_buf);
         return parseLoginMode(line) catch {
             try out.writeAll("\nInvalid selection. Enter 1 or 2.\n");
             continue;
         };
     }
+}
+
+fn promptLoginMode() !LoginMode {
+    const stdin = std.fs.File.stdin();
+    const stderr = std.fs.File.stderr();
+    var err_buf: [1024]u8 = undefined;
+    var err_writer = stderr.writer(&err_buf);
+    const out = &err_writer.interface;
+
+    var in_buf: [32]u8 = undefined;
+    return promptLoginModeFrom(stdin, out, &in_buf);
 }
 
 /// Generate a random 10-character uppercase alphanumeric device ID.
@@ -1396,6 +1399,31 @@ test "parseLoginMode rejects blank input" {
 
 test "parseLoginMode rejects invalid selection" {
     try std.testing.expectError(error.InvalidLoginMode, parseLoginMode("9"));
+}
+
+test "promptLoginMode retries blank input until valid selection" {
+    var input = std.io.fixedBufferStream("\n2\n");
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+
+    var in_buf: [32]u8 = undefined;
+    const mode = try promptLoginModeFrom(input.reader(), &output.writer, &in_buf);
+    try std.testing.expectEqual(LoginMode.link_url, mode);
+
+    const rendered = output.written();
+    // Regression: blank input must re-prompt instead of exiting on the first Enter keypress.
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Invalid selection. Enter 1 or 2.") != null);
+}
+
+test "readMenuChoiceFrom drains overlong input before the next read" {
+    var input = std.io.fixedBufferStream("123456789\n2\n");
+    var buf: [4]u8 = undefined;
+
+    const first = try readMenuChoiceFrom(input.reader(), &buf);
+    try std.testing.expectEqualStrings("1234", first);
+
+    const second = try readMenuChoiceFrom(input.reader(), &buf);
+    try std.testing.expectEqualStrings("2", second);
 }
 
 test "renderDeviceVerificationPlaceholder reserves step 4" {
