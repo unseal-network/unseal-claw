@@ -96,7 +96,8 @@ CREATE TABLE olm_account (
     updated_at  INTEGER NOT NULL
 );
 
--- Olm sessions (per sender_key; used for to-device A2D/D2D decryption)
+-- Olm sessions (per sender_key; used for m.room_key delivery and room message key exchange)
+-- NOT used for A2D message encryption (A2D uses Megolm)
 CREATE TABLE olm_sessions (
     session_id TEXT    PRIMARY KEY,
     sender_key TEXT    NOT NULL,
@@ -105,24 +106,31 @@ CREATE TABLE olm_sessions (
 );
 CREATE INDEX idx_olm_sessions_sender ON olm_sessions (sender_key);
 
--- Megolm inbound sessions (room message decryption)
+-- Megolm inbound sessions (room message decryption + A2D inbound decryption)
+-- room_id can be a real room ID or a virtual A2D room ID (!a2d_{userDev}_{agentDev}:{server})
 CREATE TABLE megolm_inbound_sessions (
     session_id          TEXT    PRIMARY KEY,
     room_id             TEXT    NOT NULL,
     sender_key          TEXT    NOT NULL,
     signing_key         TEXT    NOT NULL,
     pickle              TEXT    NOT NULL,
-    first_known_index   INTEGER NOT NULL DEFAULT 0
+    first_known_index   INTEGER NOT NULL DEFAULT 0,
+    is_a2d              INTEGER NOT NULL DEFAULT 0   -- 1 if this is an A2D virtual room session
 );
 CREATE INDEX idx_megolm_inbound_room ON megolm_inbound_sessions (room_id);
 
--- Megolm outbound sessions (room message encryption, one per room)
+-- Megolm outbound sessions (room message encryption + A2D outbound encryption)
+-- room_id can be a real room ID or a virtual A2D room ID
+-- A2D sessions rotate every 1 message or 60 seconds (aggressive rotation)
 CREATE TABLE megolm_outbound_sessions (
-    room_id       TEXT    PRIMARY KEY,
-    session_id    TEXT    NOT NULL,
-    pickle        TEXT    NOT NULL,
-    message_index INTEGER NOT NULL,
-    created_at    INTEGER NOT NULL
+    room_id           TEXT    PRIMARY KEY,
+    session_id        TEXT    NOT NULL,
+    pickle            TEXT    NOT NULL,
+    message_index     INTEGER NOT NULL,
+    created_at        INTEGER NOT NULL,
+    is_a2d            INTEGER NOT NULL DEFAULT 0,
+    rotation_messages INTEGER NOT NULL DEFAULT 100,  -- 1 for A2D, 100 for rooms
+    rotation_ms       INTEGER NOT NULL DEFAULT 604800000  -- 60000 for A2D, 7 days for rooms
 );
 
 -- Device key cache (for Olm encryption before claim/session creation)
@@ -193,29 +201,71 @@ CREATE TABLE to_device_events (
 );
 ```
 
-### A2D/D2D Key Flow
+### A2D Encryption Model (Megolm over virtual room ID)
 
-A2D and D2D events arrive as `m.room.encrypted` to-device messages (Olm-encrypted). Decryption must happen before dispatch.
+**A2D does NOT use Olm for message encryption.** A2D messages use Megolm with a virtual room ID, sent directly as `io.unseal.a2d` to-device events (not wrapped in `m.room.encrypted`).
+
+**Virtual room ID formula:** `!a2d_{userDeviceID}_{agentDeviceID}:{serverName}`
+Both sender and receiver reconstruct the same virtual room ID from device IDs in the message content.
+
+**Receive path (inbound A2D decryption):**
+```
+Sync returns to-device event (event_type = "io.unseal.a2d")
+  │
+  ├─ Parse content: { algorithm, sender_key, session_id, device_id, ciphertext }
+  ├─ If algorithm == "m.megolm.v1.aes-sha2":
+  │     virtualRoomID = "!a2d_{content.device_id}_{myDeviceID}:{serverName}"
+  │     Look up MegolmInboundSession(session_id, room_id=virtualRoomID) in SQLite
+  │     │
+  │     ├─ Session found → MegolmDecrypt(ciphertext) → plaintext
+  │     │     UnsealChannel.handle(plaintext)  [IMMEDIATE]
+  │     │
+  │     └─ Session missing → store pending event keyed by (sender_key, session_id)
+  │           (will retry when m.room_key arrives via Olm)
+  │
+  └─ If no algorithm (plaintext A2D) → UnsealChannel.handle(content) [IMMEDIATE]
+  │
+  └─ Write to_device_events → SQLite
+```
+
+**Send path (outbound A2D encryption):**
+```
+sendA2D(targetUserID, targetDeviceID, payload):
+  virtualRoomID = "!a2d_{myDeviceID}_{targetDeviceID}:{serverName}"
+  session = SQLite megolm_outbound_sessions(room_id=virtualRoomID)
+  if no session or expired (1 message or 60 seconds):
+    create new MegolmOutboundSession
+    send m.room_key to targetDeviceID via Olm:
+      1. Query device_keys for targetDeviceID identity_key
+      2. No OlmSession → POST /keys/claim → create OlmSession → SQLite
+      3. Olm-encrypt m.room_key payload → PUT /sendToDevice/m.room.encrypted
+  encrypt payload with Megolm → { algorithm, sender_key, session_id, device_id: myDeviceID, ciphertext }
+  PUT /sendToDevice/io.unseal.a2d/{txnId}
+  update session pickle + message_index → SQLite
+```
+
+**m.room_key arrival → retry pending A2D decrypts:**
+```
+Receive m.room.encrypted to-device event:
+  Olm-decrypt → inner type = "m.room_key"
+  { room_id, session_id, session_key }
+  If room_id matches "!a2d_" prefix:
+    Create MegolmInboundSession(is_a2d=1) → SQLite
+    Retry all pending events keyed by (sender_key, session_id)
+```
+
+### D2D Messages (plaintext — Olm encryption TODO)
+
+D2D (`io.unseal.d2d`) messages are currently sent and received as plaintext to-device events. Olm encryption for D2D is deferred as a future TODO.
 
 ```
-Sync returns to-device event (event_type = "m.room.encrypted")
-  │
-  ├─ Look up OlmSession by sender_key in SQLite
-  ├─ msg_type 0 (pre-key): create new OlmSession via OlmAccount
-  ├─ msg_type 1 (normal): decrypt with existing OlmSession
-  ├─ Write updated OlmSession pickle → SQLite
-  │
-  └─ Dispatch by inner_type:
-       "io.unseal.a2d"        → UnsealChannel.handle()  [IMMEDIATE]
-       "io.unseal.d2d"        → UnsealChannel.handle()  [IMMEDIATE]
-       "m.room_key"           → KeyManager.storeInboundSession()
-       "m.forwarded_room_key" → KeyManager.storeForwardedSession()
-       "m.room_key_request"   → KeyManager.handleKeyRequest()
-  │
-  └─ Write to_device_events (inner_type, decrypted_json) → SQLite
+Receive to-device event (event_type = "io.unseal.d2d"):
+  // No decryption — plaintext
+  UnsealChannel.handle(content)  [IMMEDIATE]
+  Write to_device_events → SQLite
 ```
 
-### OTK Replenishment (ensures senders can establish Olm sessions)
+### OTK Replenishment (ensures Olm session establishment for room key delivery)
 
 Each sync response includes `device_one_time_keys_count`. When the count drops below threshold (default: 20):
 
@@ -226,14 +276,15 @@ OlmAccount.markOneTimeKeysAsPublished()
 Write OlmAccount pickle → SQLite
 ```
 
-### Sending Encrypted to-device (vtableSend + Tool)
+### Sending Olm-encrypted m.room_key (used for A2D session key distribution)
 
 ```
-1. Query SQLite device_keys for target identity_key
-2. No OlmSession → POST /keys/claim → create OlmSession
-3. Olm-encrypt inner payload { type, content, sender, recipient } → m.room.encrypted wrapper
-4. PUT /sendToDevice/m.room.encrypted/{txnId}
-5. Save OlmSession pickle → SQLite
+sendRoomKeyViaOlm(targetUserID, targetDeviceID, room_key_content):
+  1. Query SQLite device_keys for targetDeviceID identity_key
+  2. No OlmSession → POST /keys/claim → create OlmSession → write SQLite
+  3. Olm-encrypt { type: "m.room_key", content: room_key_content }
+  4. PUT /sendToDevice/m.room.encrypted/{txnId}
+  5. Save OlmSession pickle → SQLite
 ```
 
 ---
@@ -265,15 +316,37 @@ Main loop:
 
 ```
 for each event:
-  if event_type == "m.room.encrypted":
+  switch event_type:
+
+  "m.room.encrypted":
     inner = olmDecrypt(event)           // creates or reuses OlmSession
     write OlmSession pickle → SQLite
-    dispatch by inner.type (see Section 2 key flow)
+    dispatch by inner.type:
+      "m.room_key":
+        if room_id has "!a2d_" prefix:
+          storeMegolmInbound(is_a2d=1) → SQLite
+          retryPendingA2DDecrypts(sender_key, session_id)
+        else:
+          storeMegolmInbound(is_a2d=0) → SQLite
+          retroactiveDecrypt(room_id, session_id)
+      "m.forwarded_room_key" → storeMegolmInbound → retroactiveDecrypt
+      "m.room_key_request"   → KeyManager.handleKeyRequest()
     write to_device_events → SQLite
 
-  else if event_type in ["io.unseal.a2d", "io.unseal.d2d"]:
-    // plaintext (trusted/dev peer)
-    UnsealChannel.handle()             [IMMEDIATE]
+  "io.unseal.a2d":
+    parse content.algorithm:
+      "m.megolm.v1.aes-sha2":
+        virtualRoomID = "!a2d_{content.device_id}_{myDeviceID}:{serverName}"
+        session = MegolmCache / SQLite lookup
+        session found → decrypt → UnsealChannel.handle()  [IMMEDIATE]
+        session missing → storePendingA2DEvent(sender_key, session_id, event)
+      no algorithm (plaintext):
+        UnsealChannel.handle()  [IMMEDIATE]
+    write to_device_events → SQLite
+
+  "io.unseal.d2d":
+    // plaintext, Olm encryption TODO
+    UnsealChannel.handle()  [IMMEDIATE]
     write to_device_events → SQLite
 ```
 
