@@ -313,6 +313,114 @@ pub const UnsealApiClient = struct {
     }
 };
 
+pub fn selectAgentUserId(
+    allocator: std.mem.Allocator,
+    agents_json: []const u8,
+    selector: ?[]const u8,
+) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, agents_json, .{});
+    defer parsed.deinit();
+
+    const selected = try selectAgentUserIdFromValue(allocator, parsed.value, selector);
+    return selected orelse error.AgentNotFound;
+}
+
+fn selectAgentUserIdFromValue(
+    allocator: std.mem.Allocator,
+    value: std.json.Value,
+    selector: ?[]const u8,
+) !?[]u8 {
+    return switch (value) {
+        .array => |items| blk: {
+            for (items.items) |item| {
+                if (try selectAgentUserIdFromValue(allocator, item, selector)) |user_id| {
+                    break :blk user_id;
+                }
+            }
+            break :blk null;
+        },
+        .object => |obj| blk: {
+            if (obj.get("agents")) |agents| {
+                if (try selectAgentUserIdFromValue(allocator, agents, selector)) |user_id| {
+                    break :blk user_id;
+                }
+            }
+            if (obj.get("items")) |items| {
+                if (try selectAgentUserIdFromValue(allocator, items, selector)) |user_id| {
+                    break :blk user_id;
+                }
+            }
+
+            if (selector) |wanted| {
+                if (!agentMatchesSelector(obj, wanted)) break :blk null;
+            }
+
+            const user_id = deriveAgentUserId(allocator, obj) catch |err| switch (err) {
+                error.MissingAgentLocalpart, error.MissingServerName => break :blk null,
+                else => return err,
+            };
+            break :blk user_id;
+        },
+        else => error.ExpectedJsonObject,
+    };
+}
+
+fn agentMatchesSelector(obj: std.json.ObjectMap, selector: []const u8) bool {
+    if (jsonStringField(obj, "user_id")) |value| {
+        if (std.mem.eql(u8, value, selector)) return true;
+    }
+    if (jsonStringField(obj, "localpart")) |value| {
+        if (std.mem.eql(u8, value, selector)) return true;
+    }
+    if (jsonStringField(obj, "bot_name")) |value| {
+        if (std.mem.eql(u8, value, selector)) return true;
+    }
+    if (jsonStringField(obj, "display_name")) |value| {
+        if (std.mem.eql(u8, value, selector)) return true;
+    }
+    if (jsonStringField(obj, "provider_agent_id")) |value| {
+        if (std.mem.eql(u8, value, selector)) return true;
+    }
+    if (jsonStringField(obj, "providerAgentId")) |value| {
+        if (std.mem.eql(u8, value, selector)) return true;
+    }
+    if (jsonStringField(obj, "name")) |value| {
+        if (std.mem.eql(u8, value, selector)) return true;
+    }
+
+    if (obj.get("id")) |id_value| {
+        switch (id_value) {
+            .integer => |id| {
+                var id_buf: [32]u8 = undefined;
+                const text = std.fmt.bufPrint(&id_buf, "{}", .{id}) catch return false;
+                if (std.mem.eql(u8, text, selector)) return true;
+            },
+            .string => |id| if (std.mem.eql(u8, id, selector)) return true,
+            else => {},
+        }
+    }
+
+    return false;
+}
+
+fn deriveAgentUserId(allocator: std.mem.Allocator, obj: std.json.ObjectMap) ![]u8 {
+    if (jsonStringField(obj, "user_id")) |user_id| {
+        return allocator.dupe(u8, user_id);
+    }
+
+    const localpart = jsonStringField(obj, "localpart") orelse jsonStringField(obj, "bot_name") orelse return error.MissingAgentLocalpart;
+    const server_name = jsonStringField(obj, "server_name") orelse return error.MissingServerName;
+    return std.fmt.allocPrint(allocator, "@{s}:{s}", .{ localpart, server_name });
+}
+
+fn jsonStringField(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const value = obj.get(key) orelse return null;
+    return switch (value) {
+        .string => |string| string,
+        else => null,
+    };
+}
+
 fn appendUrlEncoded(writer: anytype, text: []const u8) !void {
     for (text) |c| {
         if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~') {
@@ -522,4 +630,26 @@ test "UnsealApiClient returns explicit error on non-2xx" {
     var api = UnsealApiClient.init(std.testing.allocator, &client);
 
     try std.testing.expectError(error.UnsealApiRequestFailed, api.listAgents());
+}
+
+test "selectAgentUserId derives Matrix user_id from a flat agents array" {
+    const json =
+        \\[{"id":1,"bot_name":"noise","localpart":"noise","server_name":"hs.example","display_name":"Noise"},
+        \\ {"id":2,"bot_name":"cloud-bot","localpart":"cloud-bot","server_name":"hs.example","display_name":"Cloud Agent"}]
+    ;
+    const user_id = try selectAgentUserId(std.testing.allocator, json, "Cloud Agent");
+    defer std.testing.allocator.free(user_id);
+    try std.testing.expectEqualStrings("@cloud-bot:hs.example", user_id);
+}
+
+test "selectAgentUserId handles nested agents wrapper and selector fallback" {
+    const json =
+        \\{"agents":[
+        \\  {"id":9,"bot_name":"alpha","localpart":"alpha","server_name":"hs.example","display_name":"Alpha"},
+        \\  {"id":10,"bot_name":"beta","localpart":"beta","server_name":"hs.example","display_name":"Beta"}
+        \\]}
+    ;
+    const user_id = try selectAgentUserId(std.testing.allocator, json, "beta");
+    defer std.testing.allocator.free(user_id);
+    try std.testing.expectEqualStrings("@beta:hs.example", user_id);
 }
