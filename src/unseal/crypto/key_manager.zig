@@ -348,13 +348,28 @@ pub const KeyManager = struct {
         sender_device: []const u8,
         content_json: []const u8,
     ) !void {
-        try self.pending_a2d.append(self.allocator, .{
+        var pending_event = PendingA2DEvent{
             .sender_key = try self.allocator.dupe(u8, sender_key),
-            .session_id = try self.allocator.dupe(u8, session_id),
-            .sender = try self.allocator.dupe(u8, sender),
-            .sender_device = try self.allocator.dupe(u8, sender_device),
-            .content_json = try self.allocator.dupe(u8, content_json),
-        });
+            .session_id = undefined,
+            .sender = undefined,
+            .sender_device = undefined,
+            .content_json = undefined,
+        };
+        errdefer self.allocator.free(pending_event.sender_key);
+
+        pending_event.session_id = try self.allocator.dupe(u8, session_id);
+        errdefer self.allocator.free(pending_event.session_id);
+
+        pending_event.sender = try self.allocator.dupe(u8, sender);
+        errdefer self.allocator.free(pending_event.sender);
+
+        pending_event.sender_device = try self.allocator.dupe(u8, sender_device);
+        errdefer self.allocator.free(pending_event.sender_device);
+
+        pending_event.content_json = try self.allocator.dupe(u8, content_json);
+        errdefer self.allocator.free(pending_event.content_json);
+
+        try self.pending_a2d.append(self.allocator, pending_event);
     }
 
     pub fn freeRetriedPendingA2D(
@@ -768,6 +783,31 @@ test "KeyManager.queuePendingA2D uses key manager allocator ownership" {
     try std.testing.expectEqual(@as(usize, 1), km.pending_a2d.items.len);
     try std.testing.expectEqualStrings("KEY1", km.pending_a2d.items[0].sender_key);
     try std.testing.expectEqualStrings("SID1", km.pending_a2d.items[0].session_id);
+}
+
+test "KeyManager.queuePendingA2D frees partial duplicates on out of memory" {
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, ":memory:");
+    defer store.close();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example.com",
+        "tok",
+        "MYDEV",
+        mockNoOpTransport,
+    );
+    defer client.deinit();
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var km = try KeyManager.init(failing.allocator(), &store, &client, "MYDEV", "unseal.network");
+    defer km.deinit();
+
+    failing.fail_index = failing.alloc_index + 2;
+    try std.testing.expectError(
+        error.OutOfMemory,
+        km.queuePendingA2D("KEY1", "SID1", "@a:hs", "DEV1", "{\"seq\":1}"),
+    );
+    try std.testing.expectEqual(@as(usize, 0), km.pending_a2d.items.len);
 }
 
 test "KeyManager.persistToStore and loadFromStore keep restored sessions clean" {

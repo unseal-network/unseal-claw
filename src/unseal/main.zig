@@ -1,6 +1,10 @@
 const std = @import("std");
 const entry = @import("entry.zig");
 
+comptime {
+    _ = @import("daemon_key_manager_integration_test.zig");
+}
+
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
