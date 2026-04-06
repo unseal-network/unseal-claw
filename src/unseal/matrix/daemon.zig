@@ -165,7 +165,7 @@ const key_manager_mod = if (builtin.is_test) struct {
             return null;
         }
     };
-} else @import("key_manager_shim.zig");
+} else @import("../crypto/key_manager.zig");
 
 pub const EventHandler = struct {
     ptr: *anyopaque,
