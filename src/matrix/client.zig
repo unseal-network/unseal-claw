@@ -296,11 +296,12 @@ pub const MatrixClient = struct {
         );
         const url = try url_buf.toOwnedSlice();
         defer self.allocator.free(url);
+        var headers = [_][2][]const u8{.{ "Content-Type", "application/json" }};
         const resp = try self.transport(self.allocator, .{
             .method = "PUT",
             .url = url,
             .body = content_json,
-            .headers = &.{.{ "Content-Type", "application/json" }},
+            .headers = headers[0..],
         });
         defer self.allocator.free(resp.body);
         if (resp.status != 200) return error.SendFailed;
@@ -387,11 +388,12 @@ pub const MatrixClient = struct {
             .{ device_keys_json, one_time_keys_json },
         );
         defer self.allocator.free(body);
+        var headers = [_][2][]const u8{.{ "Content-Type", "application/json" }};
         const resp = try self.transport(self.allocator, .{
             .method = "POST",
             .url = url,
             .body = body,
-            .headers = &.{.{ "Content-Type", "application/json" }},
+            .headers = headers[0..],
         });
         defer self.allocator.free(resp.body);
         if (resp.status != 200) return error.UploadKeysFailed;
@@ -409,11 +411,12 @@ pub const MatrixClient = struct {
         defer self.allocator.free(url);
         const body = try std.fmt.allocPrint(self.allocator, "{{\"device_keys\":{s}}}", .{user_ids_json});
         defer self.allocator.free(body);
+        var headers = [_][2][]const u8{.{ "Content-Type", "application/json" }};
         const resp = try self.transport(self.allocator, .{
             .method = "POST",
             .url = url,
             .body = body,
-            .headers = &.{.{ "Content-Type", "application/json" }},
+            .headers = headers[0..],
         });
         if (resp.status != 200) {
             self.allocator.free(resp.body);
@@ -435,11 +438,12 @@ pub const MatrixClient = struct {
         defer self.allocator.free(url);
         const body = try std.fmt.allocPrint(self.allocator, "{{\"one_time_keys\":{s}}}", .{one_time_keys_json});
         defer self.allocator.free(body);
+        var headers = [_][2][]const u8{.{ "Content-Type", "application/json" }};
         const resp = try self.transport(self.allocator, .{
             .method = "POST",
             .url = url,
             .body = body,
-            .headers = &.{.{ "Content-Type", "application/json" }},
+            .headers = headers[0..],
         });
         if (resp.status != 200) {
             self.allocator.free(resp.body);
@@ -744,6 +748,25 @@ fn mockSendRoomEventTransport(allocator: std.mem.Allocator, req: HttpRequest) an
     };
 }
 
+fn mockJsonPostTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    try std.testing.expect(req.headers != null);
+    const headers = req.headers.?;
+    try std.testing.expectEqual(@as(usize, 1), headers.len);
+    try std.testing.expectEqualStrings("Content-Type", headers[0][0]);
+    try std.testing.expectEqualStrings("application/json", headers[0][1]);
+
+    if (std.mem.indexOf(u8, req.url, "/keys/upload") != null) {
+        return HttpResponse{ .status = 200, .body = try allocator.dupe(u8, "{}") };
+    }
+    if (std.mem.indexOf(u8, req.url, "/keys/query") != null) {
+        return HttpResponse{ .status = 200, .body = try allocator.dupe(u8, "{\"device_keys\":{}}") };
+    }
+    if (std.mem.indexOf(u8, req.url, "/keys/claim") != null) {
+        return HttpResponse{ .status = 200, .body = try allocator.dupe(u8, "{\"one_time_keys\":{}}") };
+    }
+    return error.UnexpectedUrl;
+}
+
 fn mockWhoamiTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
     _ = req;
     return HttpResponse{
@@ -802,6 +825,35 @@ test "MatrixClient.sendRoomEvent returns event_id" {
     const eid = try client.sendRoomEvent("!test:hs", "m.room.message", "{}", "txn1");
     defer alloc.free(eid);
     try std.testing.expectEqualStrings("$test_event_id", eid);
+}
+
+test "MatrixClient.uploadKeys sends JSON content-type header" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockJsonPostTransport);
+    defer client.deinit();
+
+    // Regression: JSON POST requests must pass a slice-backed header list accepted by HttpRequest.
+    try client.uploadKeys("{}", "{}");
+}
+
+test "MatrixClient.queryKeys sends JSON content-type header" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockJsonPostTransport);
+    defer client.deinit();
+
+    const body = try client.queryKeys("[]");
+    defer alloc.free(body);
+    try std.testing.expectEqualStrings("{\"device_keys\":{}}", body);
+}
+
+test "MatrixClient.claimKeys sends JSON content-type header" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockJsonPostTransport);
+    defer client.deinit();
+
+    const body = try client.claimKeys("{}");
+    defer alloc.free(body);
+    try std.testing.expectEqualStrings("{\"one_time_keys\":{}}", body);
 }
 
 test "MatrixClient.whoami returns user_id" {
