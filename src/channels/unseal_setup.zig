@@ -653,6 +653,22 @@ fn renderPostLoginSteps(out: *std.Io.Writer) !void {
     try out.flush();
 }
 
+threadlocal var post_login_steps_writer_override: ?*std.Io.Writer = null;
+
+fn postLoginStepsWriter(default_out: *std.Io.Writer) *std.Io.Writer {
+    if (builtin.is_test) {
+        if (post_login_steps_writer_override) |override| {
+            return override;
+        }
+    }
+    return default_out;
+}
+
+fn setPostLoginStepsWriterOverride(writer: ?*std.Io.Writer) void {
+    if (!builtin.is_test) @compileError("post-login writer override is test-only");
+    post_login_steps_writer_override = writer;
+}
+
 fn emitPostLoginSteps(out: *std.Io.Writer) void {
     renderPostLoginSteps(out) catch |err| {
         log.warn("post-login setup UI rendering failed: {}", .{err});
@@ -872,7 +888,7 @@ pub fn runDeviceAuth(
     const user_id_owned = try allocator.dupe(u8, user_id);
     errdefer allocator.free(user_id_owned);
 
-    emitPostLoginSteps(stderr);
+    emitPostLoginSteps(postLoginStepsWriter(stderr));
 
     // Transfer ownership of device_session_token — clear defer so it isn't freed here.
     const dst_owned = saved_device_session_token;
@@ -1481,6 +1497,34 @@ test "renderPostLoginSteps renders step 3 before step 4" {
     try std.testing.expect(step3 < step4);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "Authentication succeeded.") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "future device verification UI") != null);
+}
+
+test "runDeviceAuth emits post-login ui after whoami succeeds" {
+    const allocator = std.testing.allocator;
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+
+    setPostLoginStepsWriterOverride(&output.writer);
+    defer setPostLoginStepsWriterOverride(null);
+
+    var creds = try runDeviceAuth(allocator, mockTransport, "https://example.com", "test_client");
+    defer creds.deinit(allocator);
+
+    const rendered = output.written();
+    const step3 = std.mem.indexOf(u8, rendered, "Step 3 of 4: Login Complete") orelse return error.MissingLoginCompleteStep;
+    const step4 = std.mem.indexOf(u8, rendered, "Step 4 of 4: Device Verification") orelse return error.MissingDeviceVerificationStep;
+    try std.testing.expect(step3 < step4);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Authentication succeeded.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Next: device verification.") != null);
+}
+
+test "emitPostLoginSteps swallows writer output failures" {
+    var buf: [0]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    var io_buf: [64]u8 = undefined;
+    var writer = fbs.writer().adaptToNewApi(&io_buf);
+
+    emitPostLoginSteps(&writer.new_interface);
 }
 
 test "verifyCrossSigning succeeds with mock transport" {
