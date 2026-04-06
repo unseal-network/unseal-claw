@@ -1,13 +1,16 @@
 const builtin = @import("builtin");
 const std = @import("std");
 
+const root_channel = @import("../channels/root.zig");
 const config_types = if (builtin.is_test) test_config_types else @import("../config_types.zig");
-const a2d_mod = if (builtin.is_test) test_a2d else @import("../protocol/a2d.zig");
+const a2d_mod = if (builtin.is_test) test_a2d else @import("protocol/a2d.zig");
 const api_unseal_mod = @import("matrix/api_unseal.zig");
 const client_mod = @import("matrix/client.zig");
 const daemon_mod = @import("matrix/daemon.zig");
 const events_mod = @import("matrix/events.zig");
 const approval_mod = @import("approval.zig");
+const key_manager_mod = @import("crypto/key_manager.zig");
+const store_mod = @import("matrix/store.zig");
 const provider_queue_mod = @import("provider_queue.zig");
 
 const log = std.log.scoped(.unseal);
@@ -200,9 +203,15 @@ pub const UnsealChannel = struct {
 
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     matrix_client: ?*client_mod.MatrixClient = null,
+    store: ?*store_mod.MatrixStore = null,
+    key_manager: ?*key_manager_mod.KeyManager = null,
+    daemon: ?*daemon_mod.MatrixDaemon = null,
     approval_table: ?approval_mod.ApprovalTable = null,
     provider_queue: ?provider_queue_mod.ProviderConfigQueue = null,
     txn_counter: u64 = 0,
+    access_token: ?[]u8 = null,
+    effective_homeserver: ?[]u8 = null,
+    active_agent_user_id: ?[]u8 = null,
     dispatch_runtime: ?*anyopaque = null,
     dispatch_fn: ?TaskDispatchFn = null,
 
@@ -232,6 +241,39 @@ pub const UnsealChannel = struct {
             queue.deinit();
             self.provider_queue = null;
         }
+        if (self.daemon) |daemon| {
+            daemon.deinit();
+            self.allocator.destroy(daemon);
+            self.daemon = null;
+        }
+        if (self.key_manager) |km| {
+            km.persistToStore() catch {};
+            km.deinit();
+            self.allocator.destroy(km);
+            self.key_manager = null;
+        }
+        if (self.store) |store| {
+            store.close();
+            self.allocator.destroy(store);
+            self.store = null;
+        }
+        if (self.matrix_client) |client| {
+            client.deinit();
+            self.allocator.destroy(client);
+            self.matrix_client = null;
+        }
+        if (self.access_token) |token| {
+            self.allocator.free(token);
+            self.access_token = null;
+        }
+        if (self.effective_homeserver) |homeserver| {
+            self.allocator.free(homeserver);
+            self.effective_homeserver = null;
+        }
+        if (self.active_agent_user_id) |user_id| {
+            self.allocator.free(user_id);
+            self.active_agent_user_id = null;
+        }
     }
 
     pub fn setMatrixClient(self: *UnsealChannel, client: *client_mod.MatrixClient) void {
@@ -255,6 +297,58 @@ pub const UnsealChannel = struct {
                 .handleD2DEvent = handleD2DEvent,
             },
         };
+    }
+
+    fn realHttpTransport(
+        allocator: std.mem.Allocator,
+        req: client_mod.HttpRequest,
+    ) anyerror!client_mod.HttpResponse {
+        var client = std.http.Client{ .allocator = allocator };
+        defer client.deinit();
+
+        const method: std.http.Method = if (std.mem.eql(u8, req.method, "GET"))
+            .GET
+        else if (std.mem.eql(u8, req.method, "PUT"))
+            .PUT
+        else if (std.mem.eql(u8, req.method, "POST"))
+            .POST
+        else
+            return error.UnsupportedMethod;
+
+        var extra_headers: std.ArrayListUnmanaged(std.http.Header) = .empty;
+        defer extra_headers.deinit(allocator);
+        if (req.headers) |headers| {
+            for (headers) |header| {
+                try extra_headers.append(allocator, .{ .name = header[0], .value = header[1] });
+            }
+        }
+
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        defer aw.deinit();
+
+        const result = try client.fetch(.{
+            .location = .{ .url = req.url },
+            .method = method,
+            .payload = req.body,
+            .extra_headers = extra_headers.items,
+            .response_writer = &aw.writer,
+        });
+
+        return .{
+            .status = @intFromEnum(result.status),
+            .body = try allocator.dupe(u8, aw.writer.buffer[0..aw.writer.end]),
+        };
+    }
+
+    fn dbPath(allocator: std.mem.Allocator, credentials_path: []const u8) ![]u8 {
+        const dir = std.fs.path.dirname(credentials_path) orelse ".";
+        return std.fs.path.join(allocator, &.{ dir, "matrix.db" });
+    }
+
+    fn extractServerName(user_id: []const u8) []const u8 {
+        const colon = std.mem.indexOfScalar(u8, user_id, ':') orelse return user_id;
+        if (colon + 1 >= user_id.len) return user_id;
+        return user_id[colon + 1 ..];
     }
 
     pub fn sendContextRequest(self: *UnsealChannel, target_user_id: []const u8, reason: ?[]const u8) !void {
@@ -557,8 +651,7 @@ fn lookupTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !c
     if (std.mem.indexOf(u8, req.url, "/chatbot/v1/agents") != null) {
         return .{
             .status = 200,
-            .body = try allocator.dupe(
-                u8,
+            .body = try allocator.dupe(u8,
                 \\[{"id":1,"bot_name":"noise","localpart":"noise","server_name":"hs.example","display_name":"Noise"},
                 \\ {"id":2,"bot_name":"cloud-bot","localpart":"cloud-bot","server_name":"hs.example","display_name":"Cloud Agent"}]
             ),

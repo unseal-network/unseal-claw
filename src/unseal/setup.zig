@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const matrix_client_mod = @import("../matrix/client.zig");
+const credentials_mod = @import("credentials.zig");
 const device_verification_mod = @import("crypto/device_verification.zig");
 const unseal_verification_mod = @import("verification_ui.zig");
 const olm_mod = @import("../crypto/olm.zig");
@@ -22,28 +23,7 @@ pub const TransportFn = matrix_client_mod.TransportFn;
 pub const HttpRequest = matrix_client_mod.HttpRequest;
 pub const HttpResponse = matrix_client_mod.HttpResponse;
 
-// ---------------------------------------------------------------------------
-// Credentials
-// ---------------------------------------------------------------------------
-
-/// Loaded/saved credentials.
-pub const Credentials = struct {
-    homeserver: []u8,
-    access_token: []u8,
-    device_id: []u8,
-    user_id: []u8,
-    /// Long-lived MAS device session token used to exchange for fresh access_tokens.
-    /// Optional — not present in older credentials files.
-    device_session_token: ?[]u8 = null,
-
-    pub fn deinit(self: *Credentials, allocator: std.mem.Allocator) void {
-        allocator.free(self.homeserver);
-        allocator.free(self.access_token);
-        allocator.free(self.device_id);
-        allocator.free(self.user_id);
-        if (self.device_session_token) |dst| allocator.free(dst);
-    }
-};
+pub const Credentials = credentials_mod.Credentials;
 
 // ---------------------------------------------------------------------------
 // Client registration (persisted)
