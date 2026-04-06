@@ -1,7 +1,335 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
-const yc = @import("nullclaw");
+const build_options = if (builtin.is_test)
+    struct {
+        pub const enable_channel_signal = true;
+        pub const enable_channel_matrix = true;
+        pub const enable_channel_max = true;
+        pub const enable_channel_telegram = true;
+    }
+else
+    @import("build_options");
+const yc = if (builtin.is_test)
+    struct {
+        pub const control_plane = struct {};
+
+        pub const version = struct {
+            pub const string = "0.0.0-test";
+        };
+
+        pub const config = struct {
+            pub const config_types = struct {
+                pub const MemoryConfig = struct {
+                    search: struct { enabled: bool = false } = .{},
+                    qmd: struct { enabled: bool = false } = .{},
+                    lifecycle: struct {
+                        hygiene_enabled: bool = false,
+                        snapshot_on_hygiene: bool = false,
+                        auto_hydrate: bool = false,
+                    } = .{},
+                    response_cache: struct { enabled: bool = false } = .{},
+                    backend: []const u8 = "markdown",
+                };
+            };
+
+            pub const ProviderEntry = struct {
+                name: []const u8 = "",
+                api_key: []const u8 = "",
+            };
+
+            pub const TelegramConfig = struct {
+                account_id: []const u8 = "",
+                bot_token: []const u8 = "",
+                group_allow_from: []const []const u8 = &.{},
+                group_policy: []const u8 = "default",
+            };
+
+            pub const ExternalChannelConfig = struct {
+                account_id: []const u8 = "",
+                runtime_name: []const u8 = "",
+                transport: struct {
+                    command: []const u8 = "",
+                } = .{},
+            };
+
+            pub const MaixCamConfig = struct {
+                account_id: []const u8 = "",
+                name: []const u8 = "maixcam",
+            };
+
+            pub const SignalConfig = struct {
+                account_id: []const u8 = "",
+                http_url: []const u8 = "",
+                allow_from: []const []const u8 = &.{},
+                group_allow_from: []const []const u8 = &.{},
+                ignore_attachments: bool = false,
+                ignore_stories: bool = false,
+            };
+
+            pub const MatrixConfig = struct {
+                account_id: []const u8 = "",
+            };
+
+            pub const MaxConfig = struct {
+                account_id: []const u8 = "",
+            };
+
+            pub const WebhookConfig = struct {
+                port: u16 = 0,
+            };
+
+            pub const ChannelsConfig = struct {
+                cli: bool = false,
+                webhook: ?WebhookConfig = null,
+                telegram: []const TelegramConfig = &.{},
+                external: []const ExternalChannelConfig = &.{},
+                maixcam: []const MaixCamConfig = &.{},
+                signal: []const SignalConfig = &.{},
+                matrix: []const MatrixConfig = &.{},
+                max: []const MaxConfig = &.{},
+
+                pub fn telegramPrimary(self: ChannelsConfig) ?TelegramConfig {
+                    if (self.telegram.len == 0) return null;
+                    return self.telegram[0];
+                }
+
+                pub fn signalPrimary(self: ChannelsConfig) ?SignalConfig {
+                    if (self.signal.len == 0) return null;
+                    return self.signal[0];
+                }
+
+                pub fn matrixPrimary(self: ChannelsConfig) ?MatrixConfig {
+                    if (self.matrix.len == 0) return null;
+                    return self.matrix[0];
+                }
+
+                pub fn maxPrimary(self: ChannelsConfig) ?MaxConfig {
+                    if (self.max.len == 0) return null;
+                    return self.max[0];
+                }
+            };
+
+            pub const Config = struct {
+                workspace_dir: []const u8 = "",
+                config_path: []const u8 = "",
+                default_provider: []const u8 = "openrouter",
+                default_model: []const u8 = "",
+                allocator: std.mem.Allocator,
+                channels: ChannelsConfig = .{},
+                gateway: struct {
+                    host: []const u8 = "127.0.0.1",
+                    port: u16 = 8080,
+                } = .{},
+                providers: []const ProviderEntry = &.{},
+                http_request: struct {
+                    proxy: ?[]const u8 = null,
+                } = .{},
+                diagnostics: struct {
+                    api_error_max_chars: usize = 0,
+                } = .{},
+                autonomy: struct {
+                    level: []const u8 = "safe",
+                } = .{},
+                memory: config_types.MemoryConfig = .{},
+                reliability: struct {
+                    api_keys: []const []const u8 = &.{},
+                } = .{},
+
+                pub fn load(_: std.mem.Allocator) !Config {
+                    return error.ConfigUnavailable;
+                }
+
+                pub fn deinit(_: *Config) void {}
+
+                pub fn validate(_: *Config) !void {}
+
+                pub fn printValidationError(_: anytype) void {}
+
+                pub fn getProviderBaseUrl(_: *const Config, _: []const u8) ?[]const u8 {
+                    return null;
+                }
+            };
+        };
+
+        pub const channel_catalog = struct {
+            const Config = config.Config;
+
+            pub const ChannelId = enum {
+                cli,
+                telegram,
+                discord,
+                slack,
+                webhook,
+                imessage,
+                matrix,
+                mattermost,
+                whatsapp,
+                teams,
+                irc,
+                lark,
+                dingtalk,
+                wechat,
+                wecom,
+                signal,
+                email,
+                line,
+                qq,
+                onebot,
+                maixcam,
+                external,
+                nostr,
+                web,
+                max,
+                unseal,
+            };
+
+            pub const ListenerMode = enum {
+                none,
+                polling,
+                gateway_loop,
+                webhook_only,
+                send_only,
+            };
+
+            pub const ChannelMeta = struct {
+                id: ChannelId,
+                key: []const u8,
+                label: []const u8,
+                configured_message: []const u8,
+                listener_mode: ListenerMode,
+            };
+
+            pub const known_channels = [_]ChannelMeta{
+                .{ .id = .cli, .key = "cli", .label = "CLI", .configured_message = "CLI enabled", .listener_mode = .none },
+                .{ .id = .telegram, .key = "telegram", .label = "Telegram", .configured_message = "Telegram configured", .listener_mode = .polling },
+                .{ .id = .webhook, .key = "webhook", .label = "Webhook", .configured_message = "Webhook configured", .listener_mode = .none },
+                .{ .id = .signal, .key = "signal", .label = "Signal", .configured_message = "Signal configured", .listener_mode = .polling },
+                .{ .id = .maixcam, .key = "maixcam", .label = "MaixCam", .configured_message = "MaixCam configured", .listener_mode = .send_only },
+                .{ .id = .external, .key = "external", .label = "External", .configured_message = "External configured", .listener_mode = .gateway_loop },
+                .{ .id = .matrix, .key = "matrix", .label = "Matrix", .configured_message = "Matrix configured", .listener_mode = .polling },
+                .{ .id = .max, .key = "max", .label = "Max", .configured_message = "Max configured", .listener_mode = .polling },
+                .{ .id = .unseal, .key = "unseal", .label = "Unseal", .configured_message = "Unseal configured", .listener_mode = .polling },
+            };
+
+            pub fn isBuildEnabled(channel_id: ChannelId) bool {
+                return switch (channel_id) {
+                    .unseal => false,
+                    else => true,
+                };
+            }
+
+            pub fn configuredCount(cfg: *const Config, channel_id: ChannelId) usize {
+                return switch (channel_id) {
+                    .cli => if (cfg.channels.cli) 1 else 0,
+                    .telegram => cfg.channels.telegram.len,
+                    .webhook => if (cfg.channels.webhook != null) 1 else 0,
+                    .signal => cfg.channels.signal.len,
+                    .maixcam => cfg.channels.maixcam.len,
+                    .external => cfg.channels.external.len,
+                    .matrix => cfg.channels.matrix.len,
+                    .max => cfg.channels.max.len,
+                    else => 0,
+                };
+            }
+
+            pub fn isConfigured(cfg: *const Config, channel_id: ChannelId) bool {
+                return isBuildEnabled(channel_id) and configuredCount(cfg, channel_id) > 0;
+            }
+
+            pub fn statusText(cfg: *const Config, meta: ChannelMeta, buf: []u8) []const u8 {
+                _ = cfg;
+                _ = meta;
+                _ = buf;
+                return "configured";
+            }
+
+            pub fn findByKey(key: []const u8) ?ChannelMeta {
+                for (known_channels) |meta| {
+                    if (std.mem.eql(u8, meta.key, key)) return meta;
+                }
+                return null;
+            }
+        };
+
+        pub const channel_loop = struct {
+            pub fn hasStartupProviderCredentials(allocator: std.mem.Allocator, cfg: *const config.Config) bool {
+                _ = allocator;
+                if (std.mem.startsWith(u8, cfg.default_provider, "custom:http://")) return true;
+
+                if (std.mem.eql(u8, cfg.default_provider, "gemini")) {
+                    const token = std.posix.getenv("GEMINI_OAUTH_TOKEN");
+                    if (token) |value| return std.mem.trim(u8, value, &std.ascii.whitespace).len > 0;
+                }
+
+                for (cfg.providers) |provider| {
+                    if (std.mem.eql(u8, provider.name, cfg.default_provider)) {
+                        return std.mem.trim(u8, provider.api_key, &std.ascii.whitespace).len > 0;
+                    }
+                }
+
+                for (cfg.reliability.api_keys) |api_key| {
+                    if (std.mem.trim(u8, api_key, &std.ascii.whitespace).len > 0) return true;
+                }
+
+                return false;
+            }
+        };
+
+        pub const cron = struct {
+            pub const SessionTarget = enum {
+                isolated,
+                main,
+
+                pub fn parseStrict(raw: []const u8) !SessionTarget {
+                    if (std.mem.eql(u8, raw, "isolated")) return .isolated;
+                    if (std.mem.eql(u8, raw, "main")) return .main;
+                    return error.InvalidSessionTarget;
+                }
+            };
+
+            pub const DeliveryMode = enum {
+                never,
+                always,
+            };
+
+            pub const DeliveryConfig = struct {
+                mode: DeliveryMode = .never,
+                channel: ?[]const u8 = null,
+                account_id: ?[]const u8 = null,
+                to: ?[]const u8 = null,
+                channel_owned: bool = false,
+                account_id_owned: bool = false,
+                to_owned: bool = false,
+            };
+        };
+
+        pub const skills = struct {
+            pub const Skill = struct {
+                name: []const u8,
+                version: []const u8,
+                path: []const u8,
+                instructions: []const u8,
+            };
+        };
+
+        pub const memory = struct {
+            pub const RetrievalCandidate = struct {
+                keyword_rank: ?usize = null,
+                vector_score: ?f32 = null,
+                final_score: f32 = 0,
+                source: []const u8 = "",
+            };
+
+            pub const SessionInfo = struct {};
+            pub const DetailedMessageEntry = struct {};
+        };
+
+        pub const bus = struct {
+            pub const Bus = struct {};
+        };
+    }
+else
+    @import("nullclaw");
 const control_plane = yc.control_plane;
 
 pub fn panic(msg: []const u8, error_return_trace: ?*std.builtin.StackTrace, ret_addr: ?usize) noreturn {
