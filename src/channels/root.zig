@@ -295,19 +295,16 @@ pub const qq = @import("qq.zig");
 pub const maixcam = @import("maixcam.zig");
 pub const signal = @import("signal.zig");
 pub const external = @import("external.zig");
-pub const unseal = if (@import("build_options").enable_channel_unseal)
-    @import("unseal.zig")
-else
-    struct {
-        pub const UnsealChannel = struct {
-            pub fn initFromConfig(_: @import("std").mem.Allocator, _: anytype) @This() {
-                return .{};
-            }
-            pub fn channel(_: *@This()) Channel {
-                unreachable;
-            }
-        };
+pub const unseal = struct {
+    pub const UnsealChannel = struct {
+        pub fn initFromConfig(_: @import("std").mem.Allocator, _: anytype) @This() {
+            return .{};
+        }
+        pub fn channel(_: *@This()) Channel {
+            unreachable;
+        }
     };
+};
 pub const web = if (@import("build_options").enable_channel_web)
     @import("web.zig")
 else

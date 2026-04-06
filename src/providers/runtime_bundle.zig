@@ -6,7 +6,7 @@ const Provider = @import("root.zig").Provider;
 const reliable = @import("reliable.zig");
 const router = @import("router.zig");
 const api_key = @import("api_key.zig");
-const unseal_provider_queue = @import("../channels/unseal_provider_queue.zig");
+const unseal_provider_queue = @import("../unseal/provider_queue.zig");
 
 const HolderPlan = struct {
     name: []const u8,

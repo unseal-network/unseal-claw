@@ -54,10 +54,6 @@ pub const polling_descriptors = [_]PollingDescriptor{
         .channel_name = "max",
         .spawn = channel_loop.spawnMaxPolling,
     },
-    .{
-        .channel_name = "unseal",
-        .spawn = channel_loop.spawnUnsealPolling,
-    },
 };
 
 pub fn findPollingDescriptor(channel_name: []const u8) ?*const PollingDescriptor {
@@ -356,7 +352,6 @@ test "findPollingDescriptor returns known polling adapters" {
     try std.testing.expect(findPollingDescriptor("signal") != null);
     try std.testing.expect(findPollingDescriptor("matrix") != null);
     try std.testing.expect(findPollingDescriptor("max") != null);
-    try std.testing.expect(findPollingDescriptor("unseal") != null);
     try std.testing.expect(findPollingDescriptor("discord") == null);
 }
 
