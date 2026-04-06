@@ -596,6 +596,13 @@ fn readMenuChoice(buf: []u8) ![]const u8 {
         if (buf[pos] == '\n') break;
         pos += 1;
     }
+    if (pos == buf.len) {
+        var discard: [1]u8 = undefined;
+        while (true) {
+            const n = try stdin.read(&discard);
+            if (n == 0 or discard[0] == '\n') break;
+        }
+    }
     return std.mem.trim(u8, buf[0..pos], " \t\r\n");
 }
 
@@ -1377,6 +1384,14 @@ test "parseLoginMode accepts device code selection" {
 
 test "parseLoginMode accepts link url selection" {
     try std.testing.expectEqual(LoginMode.link_url, try parseLoginMode("2"));
+}
+
+test "parseLoginMode trims surrounding whitespace" {
+    try std.testing.expectEqual(LoginMode.link_url, try parseLoginMode(" 2 \n"));
+}
+
+test "parseLoginMode rejects blank input" {
+    try std.testing.expectError(error.InvalidLoginMode, parseLoginMode(" \t\n"));
 }
 
 test "parseLoginMode rejects invalid selection" {
