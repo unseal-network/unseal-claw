@@ -2544,3 +2544,34 @@ test "uploadDeviceKeys sends well-formed keys/upload request" {
     defer account.deinit(allocator);
     try dv.uploadDeviceKeys(mockKeysUpload, account);
 }
+
+test "parseSASParameters extracts values from Element Web start message" {
+    const allocator = std.testing.allocator;
+
+    // Sample start message from Element Web
+    const start_content =
+        \\{"from_device":"anpFGWJwjE",
+        \\"hashes":["sha256"],
+        \\"key_agreement_protocols":["curve25519-hkdf-sha256"],
+        \\"message_authentication_codes":["hkdf-hmac-sha256","hkdf-hmac-sha256.v2","org.matrix.msc3783.hkdf-hmac-sha256"],
+        \\"method":"m.sas.v1",
+        \\"short_authentication_string":["decimal","emoji"],
+        \\"transaction_id":"test-txn-id"}
+    ;
+
+    var dv = DeviceVerification.init(allocator, "https://example.com", "token", "DEV1", "@user:example.com");
+    defer dv.deinit();
+
+    const params = try dv.parseSASParameters(start_content);
+    defer {
+        allocator.free(params.hash);
+        allocator.free(params.key_agreement_protocol);
+        allocator.free(params.message_authentication_code);
+        allocator.free(params.short_authentication_string);
+    }
+
+    try std.testing.expectEqualStrings("sha256", params.hash);
+    try std.testing.expectEqualStrings("curve25519-hkdf-sha256", params.key_agreement_protocol);
+    try std.testing.expectEqualStrings("hkdf-hmac-sha256.v2", params.message_authentication_code);
+    try std.testing.expectEqualStrings("emoji", params.short_authentication_string);
+}
