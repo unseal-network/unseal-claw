@@ -34,8 +34,8 @@ to a file that does not yet exist.
 Before the terminal sign-in flow begins, the channel registers a new OAuth client or reuses a cached one:
 
 1. Check `UNSEAL_CLIENT_ID` environment variable - use if set
-2. Load cached `client.json` - use if found
-3. Register a new client via `POST {mas_endpoint}/oauth2/registration`:
+2. Load cached `unseal_client.json` - use if found
+3. Otherwise, register a new client using the MAS `auth_metadata.registration_endpoint` value:
 
 ```json
 {
@@ -60,10 +60,9 @@ On success (201), the `client_id` is saved alongside the credentials for future 
 
 ### Step 2: Sign In and Wait
 
-1. `GET {homeserver}/_matrix/client/v3/auth_issuer` -> extract `issuer`
-2. `GET {issuer}/.well-known/openid-configuration` -> extract `device_authorization_endpoint`, `token_endpoint`
-3. `POST {device_authorization_endpoint}` with `client_id` -> get `device_code`, `user_code`, `verification_uri`, and optionally `verification_uri_complete`
-4. Render the step as either `Device Code` or `Link URL`:
+1. `GET {homeserver}/_matrix/client/unstable/org.matrix.msc2965/auth_metadata` -> extract `issuer`, `device_authorization_endpoint`, `token_endpoint`, and `registration_endpoint`
+2. `POST {device_authorization_endpoint}` with `client_id` -> get `device_code`, `user_code`, `verification_uri`, and optionally `verification_uri_complete`
+3. Render the step as either `Device Code` or `Link URL`:
 
    - `Device Code` shows the verification page and short code
    - `Link URL` uses `verification_uri_complete` when available, otherwise falls back to `verification_uri` and notes that manual code entry may still be required
