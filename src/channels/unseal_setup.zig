@@ -576,6 +576,24 @@ const LoginMode = enum {
     link_url,
 };
 
+fn parseLoginMode(input: []const u8) !LoginMode {
+    const trimmed = std.mem.trim(u8, input, " \t\r\n");
+    if (std.mem.eql(u8, trimmed, "1")) return .device_code;
+    if (std.mem.eql(u8, trimmed, "2")) return .link_url;
+    return error.InvalidLoginMode;
+}
+
+fn readMenuChoice(buf: []u8) ![]const u8 {
+    const stdin = std.fs.File.stdin();
+    var pos: usize = 0;
+    while (pos < buf.len) {
+        const n = try stdin.read(buf[pos .. pos + 1]);
+        if (n == 0 or buf[pos] == '\n') break;
+        pos += 1;
+    }
+    return std.mem.trim(u8, buf[0..pos], " \t\r\n");
+}
+
 fn writeStepHeader(out: *std.Io.Writer, title: []const u8) !void {
     try out.print("\nUnseal Login\n{s}\n\n", .{title});
 }
@@ -612,6 +630,30 @@ fn renderDeviceVerificationPlaceholder(out: *std.Io.Writer) !void {
     try out.writeAll("Setup currently stops after login completes.\n\n");
 }
 
+fn promptLoginMode() !LoginMode {
+    const stderr = std.fs.File.stderr();
+    var err_buf: [1024]u8 = undefined;
+    var err_writer = stderr.writer(&err_buf);
+    const out = &err_writer.interface;
+
+    var in_buf: [32]u8 = undefined;
+
+    while (true) {
+        try writeStepHeader(out, "Step 1 of 4: Choose Sign-In Mode");
+        try out.writeAll("[1] Device Code\n    Open the auth page and enter a short code\n\n");
+        try out.writeAll("[2] Link URL\n    Open a complete sign-in link directly\n\n");
+        try out.writeAll("Select a mode [1-2]: ");
+        try out.flush();
+
+        const line = try readMenuChoice(&in_buf);
+        if (line.len == 0) return error.EndOfStream;
+        return parseLoginMode(line) catch {
+            try out.writeAll("\nInvalid selection. Enter 1 or 2.\n");
+            continue;
+        };
+    }
+}
+
 /// Generate a random 10-character uppercase alphanumeric device ID.
 /// This is used as the device scope in the MAS device authorization grant
 /// (MSC2967: the token must carry `device:<device_id>` in its scope).
@@ -633,6 +675,8 @@ pub fn runDeviceAuth(
     homeserver_url: []const u8,
     client_id: []const u8,
 ) !Credentials {
+    const login_mode = try promptLoginMode();
+
     const mas = try discoverMas(allocator, transport, homeserver_url);
     defer mas.deinit(allocator);
 
@@ -681,7 +725,6 @@ pub fn runDeviceAuth(
     var stderr_buf: [4096]u8 = undefined;
     var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
     const stderr = &stderr_writer.interface;
-    const login_mode: LoginMode = if (verification_uri_complete) |_| .link_url else .device_code;
     try renderDeviceAuthStep(
         stderr,
         login_mode,
@@ -1322,6 +1365,18 @@ test "renderDeviceAuthStep falls back when verification_uri_complete is absent" 
     const rendered = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, rendered, "https://example.com/device") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "manual code entry may still be required") != null);
+}
+
+test "parseLoginMode accepts device code selection" {
+    try std.testing.expectEqual(LoginMode.device_code, try parseLoginMode("1"));
+}
+
+test "parseLoginMode accepts link url selection" {
+    try std.testing.expectEqual(LoginMode.link_url, try parseLoginMode("2"));
+}
+
+test "parseLoginMode rejects invalid selection" {
+    try std.testing.expectError(error.InvalidLoginMode, parseLoginMode("9"));
 }
 
 test "renderDeviceVerificationPlaceholder reserves step 4" {
