@@ -641,6 +641,12 @@ fn renderDeviceVerificationPlaceholder(out: *std.Io.Writer) !void {
     try out.writeAll("Setup currently stops after login completes.\n\n");
 }
 
+fn renderLoginCompleteStep(out: *std.Io.Writer) !void {
+    try writeStepHeader(out, "Step 3 of 4: Login Complete");
+    try out.writeAll("Authentication succeeded.\n");
+    try out.writeAll("Next: device verification.\n\n");
+}
+
 fn promptLoginModeFrom(reader: anytype, out: *std.Io.Writer, in_buf: []u8) !LoginMode {
     while (true) {
         try writeStepHeader(out, "Step 1 of 4: Choose Sign-In Mode");
@@ -853,6 +859,10 @@ pub fn runDeviceAuth(
     errdefer allocator.free(homeserver_owned);
     const user_id_owned = try allocator.dupe(u8, user_id);
     errdefer allocator.free(user_id_owned);
+
+    try renderLoginCompleteStep(stderr);
+    try renderDeviceVerificationPlaceholder(stderr);
+    try stderr.flush();
 
     // Transfer ownership of device_session_token — clear defer so it isn't freed here.
     const dst_owned = saved_device_session_token;
@@ -1435,6 +1445,17 @@ test "renderDeviceVerificationPlaceholder reserves step 4" {
     const rendered = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, rendered, "Step 4 of 4: Device Verification") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "reserved for a future update") != null);
+}
+
+test "renderLoginCompleteStep announces next verification stage" {
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+
+    try renderLoginCompleteStep(&aw.writer);
+
+    const rendered = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Step 3 of 4: Login Complete") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Next: device verification.") != null);
 }
 
 test "verifyCrossSigning succeeds with mock transport" {
