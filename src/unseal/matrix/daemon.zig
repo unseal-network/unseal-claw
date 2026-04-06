@@ -127,6 +127,32 @@ const key_manager_mod = if (builtin.is_test) struct {
             return drained;
         }
 
+        pub fn queuePendingA2D(
+            self: *KeyManager,
+            sender_key: []const u8,
+            session_id: []const u8,
+            sender: []const u8,
+            sender_device: []const u8,
+            content_json: []const u8,
+        ) !void {
+            try self.pending_a2d.append(std.testing.allocator, .{
+                .sender_key = try std.testing.allocator.dupe(u8, sender_key),
+                .session_id = try std.testing.allocator.dupe(u8, session_id),
+                .sender = try std.testing.allocator.dupe(u8, sender),
+                .sender_device = try std.testing.allocator.dupe(u8, sender_device),
+                .content_json = try std.testing.allocator.dupe(u8, content_json),
+            });
+        }
+
+        pub fn freeRetriedPendingA2D(
+            self: *KeyManager,
+            events: []PendingA2DEvent,
+        ) void {
+            _ = self;
+            for (events) |event| event.deinit(std.testing.allocator);
+            std.testing.allocator.free(events);
+        }
+
         pub fn megolmDecryptA2D(
             self: *KeyManager,
             allocator: std.mem.Allocator,
@@ -219,7 +245,7 @@ const OlmInnerEvent = struct {
     }
 };
 
-const PendingDispatch = union(enum) {
+pub const PendingDispatch = union(enum) {
     a2d: struct {
         sender: []u8,
         sender_device: []u8,
@@ -230,7 +256,7 @@ const PendingDispatch = union(enum) {
         content_json: []u8,
     },
 
-    fn deinit(self: PendingDispatch, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: PendingDispatch, allocator: std.mem.Allocator) void {
         switch (self) {
             .a2d => |event| {
                 allocator.free(event.sender);
@@ -244,6 +270,55 @@ const PendingDispatch = union(enum) {
         }
     }
 };
+
+pub fn queuePendingMegolmA2D(
+    comptime KeyManagerType: type,
+    key_manager: *KeyManagerType,
+    sender_key: []const u8,
+    session_id: []const u8,
+    sender: []const u8,
+    sender_device: []const u8,
+    ciphertext: []const u8,
+) !void {
+    try key_manager.queuePendingA2D(
+        sender_key,
+        session_id,
+        sender,
+        sender_device,
+        ciphertext,
+    );
+}
+
+pub fn retryPendingA2DDispatches(
+    comptime KeyManagerType: type,
+    allocator: std.mem.Allocator,
+    key_manager: *KeyManagerType,
+    pending_dispatches: *std.ArrayListUnmanaged(PendingDispatch),
+    sender_key: []const u8,
+    session_id: []const u8,
+) !void {
+    const pending = key_manager.retryPendingA2D(sender_key, session_id) catch return;
+    defer key_manager.freeRetriedPendingA2D(pending);
+
+    for (pending) |pending_event| {
+        const plaintext = key_manager.megolmDecryptA2D(
+            allocator,
+            pending_event.sender_device,
+            pending_event.session_id,
+            pending_event.sender_key,
+            pending_event.content_json,
+        ) catch continue orelse continue;
+        defer allocator.free(plaintext);
+
+        try appendA2DDispatch(
+            allocator,
+            pending_dispatches,
+            pending_event.sender,
+            pending_event.sender_device,
+            plaintext,
+        );
+    }
+}
 
 pub const MatrixDaemon = struct {
     allocator: std.mem.Allocator,
@@ -347,7 +422,7 @@ pub const MatrixDaemon = struct {
         return drained;
     }
 
-    fn processToDevice(
+    pub fn processToDevice(
         self: *MatrixDaemon,
         allocator: std.mem.Allocator,
         events: []const client_mod.ToDeviceEvent,
@@ -406,29 +481,14 @@ pub const MatrixDaemon = struct {
                     ) catch continue;
                     defer key_info.deinit(allocator);
 
-                    const pending = self.key_manager.retryPendingA2D(key_info.sender_key, key_info.session_id) catch continue;
-                    defer {
-                        for (pending) |pending_event| pending_event.deinit(allocator);
-                        allocator.free(pending);
-                    }
-
-                    for (pending) |pending_event| {
-                        const plaintext = self.key_manager.megolmDecryptA2D(
-                            allocator,
-                            pending_event.sender_device,
-                            pending_event.session_id,
-                            pending_event.sender_key,
-                            pending_event.content_json,
-                        ) catch continue orelse continue;
-                        defer allocator.free(plaintext);
-                        try appendA2DDispatch(
-                            allocator,
-                            pending_dispatches,
-                            pending_event.sender,
-                            pending_event.sender_device,
-                            plaintext,
-                        );
-                    }
+                    try retryPendingA2DDispatches(
+                        key_manager_mod.KeyManager,
+                        allocator,
+                        self.key_manager,
+                        pending_dispatches,
+                        key_info.sender_key,
+                        key_info.session_id,
+                    );
                     continue;
                 }
 
@@ -495,13 +555,15 @@ pub const MatrixDaemon = struct {
                         sender_key.?,
                         ciphertext.?,
                     ) catch null orelse {
-                        try self.key_manager.pending_a2d.append(self.allocator, .{
-                            .sender_key = try self.allocator.dupe(u8, sender_key.?),
-                            .session_id = try self.allocator.dupe(u8, session_id.?),
-                            .sender = try self.allocator.dupe(u8, event.sender),
-                            .sender_device = try self.allocator.dupe(u8, sender_device.?),
-                            .content_json = try self.allocator.dupe(u8, ciphertext.?),
-                        });
+                        try queuePendingMegolmA2D(
+                            key_manager_mod.KeyManager,
+                            self.key_manager,
+                            sender_key.?,
+                            session_id.?,
+                            event.sender,
+                            sender_device.?,
+                            ciphertext.?,
+                        );
                         try self.store.insertToDeviceEvent(event.event_type, null, event.sender, event.content_json, null);
                         continue;
                     };

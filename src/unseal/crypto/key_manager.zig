@@ -340,6 +340,31 @@ pub const KeyManager = struct {
         return drained;
     }
 
+    pub fn queuePendingA2D(
+        self: *KeyManager,
+        sender_key: []const u8,
+        session_id: []const u8,
+        sender: []const u8,
+        sender_device: []const u8,
+        content_json: []const u8,
+    ) !void {
+        try self.pending_a2d.append(self.allocator, .{
+            .sender_key = try self.allocator.dupe(u8, sender_key),
+            .session_id = try self.allocator.dupe(u8, session_id),
+            .sender = try self.allocator.dupe(u8, sender),
+            .sender_device = try self.allocator.dupe(u8, sender_device),
+            .content_json = try self.allocator.dupe(u8, content_json),
+        });
+    }
+
+    pub fn freeRetriedPendingA2D(
+        self: *KeyManager,
+        events: []PendingA2DEvent,
+    ) void {
+        for (events) |event| event.deinit(self.allocator);
+        self.allocator.free(events);
+    }
+
     pub fn megolmDecryptA2D(
         self: *KeyManager,
         allocator: std.mem.Allocator,
@@ -720,6 +745,29 @@ test "KeyManager.retryPendingA2D drains matching events in queue order" {
     try std.testing.expectEqualStrings("{\"seq\":2}", drained[1].content_json);
     try std.testing.expectEqual(@as(usize, 1), km.pending_a2d.items.len);
     try std.testing.expectEqualStrings("SIDX", km.pending_a2d.items[0].session_id);
+}
+
+test "KeyManager.queuePendingA2D uses key manager allocator ownership" {
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, ":memory:");
+    defer store.close();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example.com",
+        "tok",
+        "MYDEV",
+        mockNoOpTransport,
+    );
+    defer client.deinit();
+
+    var km = try KeyManager.init(std.testing.allocator, &store, &client, "MYDEV", "unseal.network");
+    defer km.deinit();
+
+    try km.queuePendingA2D("KEY1", "SID1", "@a:hs", "DEV1", "{\"seq\":1}");
+
+    try std.testing.expectEqual(@as(usize, 1), km.pending_a2d.items.len);
+    try std.testing.expectEqualStrings("KEY1", km.pending_a2d.items[0].sender_key);
+    try std.testing.expectEqualStrings("SID1", km.pending_a2d.items[0].session_id);
 }
 
 test "KeyManager.persistToStore and loadFromStore keep restored sessions clean" {
