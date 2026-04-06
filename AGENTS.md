@@ -165,6 +165,17 @@ src/
 
 When uncertain, classify as higher risk.
 
+### 5.1 Unseal Runtime Boundary
+
+When changing `src/unseal/**`, `src/channels/unseal*.zig`, or shared runtime
+files for `unseal` integration, read `docs/harness/unseal-runtime-boundary.md`
+first. It defines:
+
+- ownership boundaries between `unseal` and the shared execution kernel
+- rebase-sensitive shared files
+- approved integration seams
+- forbidden patterns that increase merge pressure or create a second runtime
+
 ## 6) Agent Workflow (Required)
 
 1. **Read before write** — inspect existing module, vtable wiring, and adjacent tests before editing.

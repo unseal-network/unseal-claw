@@ -1,25 +1,41 @@
-# Change: Add Matrix Full Client (Sync Daemon, Crypto, CLI, Tools)
+# Change: Complete Headless Matrix Client Capabilities
 
 ## Why
 
-NullClaw pairs with unseal.network via Matrix to-device messages, but the current implementation is a partial client: it runs a manual sync loop in UnsealChannel with no SQLite persistence, no Megolm room encryption, no OTK replenishment, and no CLI for reading history or sending room messages. Growing agent-to-agent and agent-to-room workflows require a complete Matrix client with persistent state, full E2E crypto, and discoverable CLI commands.
+NullClaw already has substantial Matrix and unseal integration work, but the product goal is stricter than "a Matrix-capable runtime that mostly works." The target is a headless Matrix client that behaves like a standard Matrix client in the areas that matter most to unseal: `/sync`, device and session lifecycle, to-device secure messaging, encrypted room messaging, durable runtime state, and agent-facing Matrix operations.
+
+The current migration also means file layout and implementation details are in flux. This change therefore focuses on product capabilities and acceptance criteria rather than current source layout. Existing logic should be reused where valid, but completion is measured by externally visible Matrix behavior, not by whether a previous branch once implemented a similar function.
 
 ## What Changes
 
-- **ADDED** `src/matrix/store.zig` — SQLite persistence layer for all Matrix state (sync token, rooms, events, Olm/Megolm sessions, device keys)
-- **ADDED** `src/matrix/sync.zig` — full sync response parser including rooms, to-device, device_lists, and OTK counts
-- **ADDED** `src/matrix/daemon.zig` — unified sync daemon with vtable-based event handler registry; replaces the ad-hoc loop in UnsealChannel
-- **ADDED** `src/matrix/api_unseal.zig` — stub for keepsecret.io custom Matrix API endpoints
-- **ADDED** `src/crypto/key_manager.zig` — OTK replenishment, Olm/Megolm key lifecycle, A2D virtual room ID generation, pending A2D retry queue
-- **ADDED** `src/tools/unseal_send.zig` — three agent tools: `unseal_send_to_device`, `unseal_send_room_message`, `unseal_list_devices`
-- **MODIFIED** `src/matrix/client.zig` — extended with room send, messages, members, joined rooms, keys/upload/query/claim, whoami
-- **MODIFIED** `src/channels/unseal.zig` — **BREAKING**: sync loop removed; UnsealChannel becomes an EventHandler registered with MatrixDaemon
-- **MODIFIED** `src/main.zig` — default path starts MatrixDaemon; new CLI subcommands: `rooms`, `send`, `history`, `members`
+- Reframe the Matrix full-client change around product capability domains instead of implementation files
+- Define completion criteria for a headless Matrix client with standard-client-level E2EE correctness
+- Make `/sync` the runtime source of truth for device state, room state, to-device delivery, and encryption lifecycle
+- Require both message receive and message send correctness:
+  - to-device receive and send
+  - encrypted room receive and send
+- Require durable runtime storage sufficient for restart recovery and event history access
+- Keep unseal as a business layer on top of the Matrix client, not as the owner of Matrix correctness
+
+## Capability Domains
+
+1. Sync Runtime
+2. Device and Session Lifecycle
+3. To-Device Secure Messaging
+4. Encrypted Room Messaging
+5. Matrix Runtime Storage
+6. Headless Client Operations
+7. Unseal Integration on Top of Matrix
 
 ## Impact
 
-- Affected specs: `matrix-client` (new), `unseal-channel` (modified)
-- Affected code: `src/matrix/`, `src/crypto/`, `src/tools/`, `src/channels/unseal.zig`, `src/main.zig`
-- Breaking change: UnsealChannel no longer owns the sync loop. Any code calling `syncOnce` directly must be updated to use `MatrixDaemon`.
-- New runtime dependency: `~/.nullclaw/matrix.db` (SQLite file, created automatically on first run)
-- Binary size impact: estimated +40–60 KB for store + daemon code; well within 678 KB target
+- Affected specs: `matrix-client`, `unseal-channel`
+- Affected behavior: Matrix runtime correctness, encrypted messaging correctness, headless client usability, unseal-to-Matrix integration
+- Primary acceptance focus:
+  - standard Matrix `/sync` behavior
+  - standard Matrix E2EE behavior after device verification is already complete
+  - recoverable runtime state across restarts
+- Explicit non-goals for this change:
+  - SAS / emoji verification UX
+  - UI client features
+  - media, edits, reactions, receipts, and other secondary Matrix features unless they are required by the core headless client baseline

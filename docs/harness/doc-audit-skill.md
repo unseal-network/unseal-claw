@@ -60,6 +60,7 @@ but whether the *described pattern* is what the code actually does:
 | `docs/harness/golden-principles.md` | Do the counter-examples still compile and match actual struct/function names? (e.g. `ApprovalTable`, `ProviderConfigQueue`, `UnsealChannel`, `getPersonalDevices()`) |
 | `docs/harness/architecture-constraints.md` | Is the module dependency graph accurate? Is the file size status table correct? Are security invariant descriptions accurate? |
 | `docs/harness/future-ci-rules.md` | Do the `rg` hints and function/file references still match actual code? |
+| `docs/harness/unseal-runtime-boundary.md` | Do the ownership rules, approved seams, and forbidden-pattern examples still match current runtime composition and shared-file usage? |
 
 ---
 
@@ -138,6 +139,7 @@ Output a summary table:
 | docs/harness/golden-principles.md        | N | N | N | 0 |
 | docs/harness/architecture-constraints.md | N | N | N | 0 |
 | docs/harness/future-ci-rules.md          | N | N | N | 0 |
+| docs/harness/unseal-runtime-boundary.md  | N | N | N | 0 |
 ```
 
 "Skipped" = claim you could not verify (source file did not exist, or claim

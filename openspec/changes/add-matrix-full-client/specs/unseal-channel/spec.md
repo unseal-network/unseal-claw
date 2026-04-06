@@ -1,30 +1,41 @@
 ## MODIFIED Requirements
 
-### Requirement: UnsealChannel Sync and Dispatch
-UnsealChannel SHALL no longer own a Matrix sync loop. Instead, it SHALL register itself as an `EventHandler` vtable with a `MatrixDaemon` instance. The daemon runs the sync loop and calls `UnsealChannel.handleA2D` or `UnsealChannel.handleD2D` synchronously for each dispatched event. The existing A2D content routing logic (task.execute, context.assign, etc.) and D2D approval-table routing are preserved unchanged inside these handler methods.
+### Requirement: Unseal Uses Matrix as the Foundation
+Unseal SHALL operate as an application layer on top of the completed headless Matrix client rather than as the owner of Matrix runtime correctness.
 
-#### Scenario: UnsealChannel registers as daemon handler on start
-- **WHEN** `vtableStart` is called
-- **THEN** `UnsealChannel.eventHandler()` is called and the returned `EventHandler` vtable is registered with the `MatrixDaemon` via `daemon.registerHandler`; no direct call to `/sync` is made by UnsealChannel itself
+#### Scenario: Matrix runtime remains authoritative
+- **WHEN** unseal receives or sends agent-related traffic
+- **THEN** sync, encryption, session lifecycle, and persistence are handled by the Matrix client foundation rather than by an unseal-specific replacement flow
 
-#### Scenario: A2D task.execute dispatched to agent
-- **WHEN** the MatrixDaemon calls `handleA2D` with a content_json containing `msgtype=task.execute`
-- **THEN** the existing `dispatchA2DContent` logic extracts the prompt and calls the registered `dispatch_fn`
+### Requirement: Agent Discovery Uses the Agents API
+Unseal SHALL discover cloud agents through the agents API and target them by Matrix identity.
 
-#### Scenario: context.assign updates provider queue
-- **WHEN** the MatrixDaemon calls `handleA2D` with a content_json containing `msgtype=context.assign`
-- **THEN** the existing `handleContextAssign` logic parses the credentials and pushes them to `provider_queue`
+#### Scenario: Local search selects an agent by agents API result
+- **WHEN** the local client searches available cloud agents
+- **THEN** it selects an agent from the agents API result set and derives the target Matrix identity from that result
 
-#### Scenario: D2D auth response updates approval table
-- **WHEN** the MatrixDaemon calls `handleD2D` with an auth response content_json
-- **THEN** `approval_table.handleAuthResponse` is called with the content_json
+#### Scenario: Configuration request targets selected agent identity
+- **WHEN** the local client requests configuration from a selected cloud agent
+- **THEN** it sends the request to that agent’s Matrix `user_id` rather than broadcasting to unrelated local identities
 
-#### Scenario: vtableSend uses Megolm A2D encryption
-- **WHEN** `vtableSend` is called to send a reply
-- **THEN** `key_manager.megolmEncryptA2D` is used to encrypt the content; if `is_new_session=true`, `key_manager.olmEncryptToDevice` sends the room key via `m.room.encrypted` to-device before sending the `io.unseal.a2d` event
+### Requirement: Cloud-Agent-Initiated Contact Can Trigger Targeted Configuration Request
+Unseal SHALL support configuration acquisition when a cloud agent contacts the local agent first.
 
-## REMOVED Requirements
+#### Scenario: Cloud agent initiates contact
+- **WHEN** a cloud agent sends task-related traffic to the local client before usable provider configuration is available locally
+- **THEN** the local client can request configuration back from that same cloud agent identity
 
-### Requirement: UnsealChannel Sync Loop Ownership
-**Reason**: The sync loop is now owned by `MatrixDaemon`. UnsealChannel becomes a pure handler. The `syncOnce` method, internal `olmDecrypt`, and `parseOlmInnerEvent` are removed from UnsealChannel as their logic has been moved to `KeyManager` and `MatrixDaemon`.
-**Migration**: Code that previously called `UnsealChannel.syncOnce` must instead call `MatrixDaemon.run()` and register an `EventHandler`.
+### Requirement: Unseal Message Routing Is Preserved on Top of Matrix Delivery
+Unseal SHALL preserve its business-level A2D and D2D routing semantics while relying on Matrix delivery and encryption as the transport substrate.
+
+#### Scenario: context.assign updates provider configuration state
+- **WHEN** a configuration assignment payload is received through the Matrix-backed A2D path
+- **THEN** the provider-configuration state is updated for runtime use
+
+#### Scenario: task.execute reaches the local runtime
+- **WHEN** a task-execution payload is received through the Matrix-backed A2D path
+- **THEN** it is dispatched to the local runtime handler without bypassing Matrix transport correctness
+
+#### Scenario: Approval traffic uses Matrix-backed D2D delivery
+- **WHEN** approval-related D2D payloads are exchanged
+- **THEN** they preserve their existing approval semantics while using the Matrix client as the delivery foundation
