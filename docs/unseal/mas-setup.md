@@ -75,21 +75,21 @@ Step 2 of 4: Sign In With Link URL
 Open:
 https://auth.unseal.network/activate?code=WDJB-MJHT
 
+Note: manual code entry may still be required on the website.
+
 Waiting for authentication...
 Complete sign-in in your browser to continue.
-
-Note: manual code entry may still be required on the website.
 ```
 
 5. Poll `POST {token_endpoint}` every `interval` seconds (default 5s)
 6. On success: receive `access_token`
-7. `GET /_matrix/client/v3/account/whoami` -> extract `user_id`, `device_id`
+7. `GET /_matrix/client/v3/account/whoami` -> extract `user_id`
 
 ---
 
 ### Step 3: Login Complete
 
-The terminal shows a login-complete step after MAS authentication succeeds:
+After token exchange and `whoami`, the terminal shows a login-complete step:
 
 ```text
 Unseal Login
@@ -99,7 +99,7 @@ Authentication succeeded.
 Next: device verification.
 ```
 
-The setup continues after this screen with token exchange, `whoami`, cross-signing key upload, and credential persistence.
+The setup continues after this screen with cross-signing key upload and credential persistence.
 
 ---
 
