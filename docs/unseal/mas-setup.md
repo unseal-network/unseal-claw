@@ -12,7 +12,7 @@
 1. Registers an OAuth 2.0 client via RFC 7591 dynamic registration (or reuses a cached one)
 2. Guides the user through a four-step terminal sign-in flow for MAS device authorization
 3. Persists Matrix credentials to the configured `credentials_path`
-4. Uploads device signing keys, performs device verification checks, and later completes MSC4153 cross-signing key upload (mandatory from April 2026)
+4. Uploads device signing keys, performs device verification checks, and may later attempt MSC4153 cross-signing key upload (mandatory from April 2026)
 
 The setup runs automatically when `UnsealChannel` starts and `credentials_path` points
 to a file that does not yet exist.
@@ -98,7 +98,7 @@ Authentication succeeded.
 Next: device verification.
 ```
 
-`runDeviceAuth` returns credentials after this screen, and the broader setup then persists them, uploads device keys, runs device verification checks, and only later uploads cross-signing keys.
+`runDeviceAuth` returns credentials after this screen, and the broader setup then persists them, uploads device keys, runs device verification checks, and may later attempt cross-signing upload on a best-effort basis.
 
 ---
 
@@ -123,7 +123,7 @@ Once `runDeviceAuth` returns, the setup continues with persistence and post-logi
 1. Write credentials to `credentials_path`
 2. Upload device signing keys
 3. Run or check device verification
-4. Upload cross-signing keys later in the setup flow
+4. Optionally attempt cross-signing upload later in the setup flow
 
 Three Ed25519 key pairs are generated:
 - **Master key (MSK)**
@@ -158,7 +158,7 @@ Writes to `credentials_path` (from `UnsealConfig`):
 }
 ```
 
-File permissions: `0600`.
+The file is treated as sensitive and should be stored with restrictive permissions appropriate to the host environment.
 
 ---
 
@@ -180,7 +180,7 @@ automatically.
 
 ### 5.1 Credential Storage
 
-- Credentials file is stored with `0600` permissions
+- Credentials file should be stored with restrictive permissions appropriate to the host environment
 - `access_token` is a bearer token; protect it accordingly
 
 ### 5.2 Cross-Signing Key Storage
