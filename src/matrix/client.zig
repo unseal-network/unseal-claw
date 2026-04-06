@@ -499,12 +499,14 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
         if (to_device.object.get("events")) |events_val| {
             for (events_val.array.items) |ev| {
                 const event_obj = ev.object;
-                const ev_type = try allocator.dupe(u8, event_obj.get("type").?.string);
+                const type_val = event_obj.get("type") orelse continue;
+                const sender_val = event_obj.get("sender") orelse continue;
+                const content_val = event_obj.get("content") orelse continue;
+                const ev_type = try allocator.dupe(u8, type_val.string);
                 errdefer allocator.free(ev_type);
-                const sender = try allocator.dupe(u8, event_obj.get("sender").?.string);
+                const sender = try allocator.dupe(u8, sender_val.string);
                 errdefer allocator.free(sender);
-                const content = event_obj.get("content").?;
-                const content_json = try std.json.Stringify.valueAlloc(allocator, content, .{});
+                const content_json = try std.json.Stringify.valueAlloc(allocator, content_val, .{});
                 errdefer allocator.free(content_json);
                 try events.append(allocator, ToDeviceEvent{
                     .event_type = ev_type,
@@ -540,13 +542,16 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
                         for (tl_events.array.items) |tev| {
                             const tev_obj = tev.object;
                             const eid_val = tev_obj.get("event_id") orelse continue;
+                            const sender_val = tev_obj.get("sender") orelse continue;
+                            const type_val = tev_obj.get("type") orelse continue;
+                            const content_val = tev_obj.get("content");
                             const event_id = try allocator.dupe(u8, eid_val.string);
                             errdefer allocator.free(event_id);
-                            const sndr = try allocator.dupe(u8, (tev_obj.get("sender") orelse continue).string);
+                            const sndr = try allocator.dupe(u8, sender_val.string);
                             errdefer allocator.free(sndr);
-                            const et = try allocator.dupe(u8, (tev_obj.get("type") orelse continue).string);
+                            const et = try allocator.dupe(u8, type_val.string);
                             errdefer allocator.free(et);
-                            const cj = if (tev_obj.get("content")) |c|
+                            const cj = if (content_val) |c|
                                 try std.json.Stringify.valueAlloc(allocator, c, .{})
                             else
                                 try allocator.dupe(u8, "{}");
@@ -576,12 +581,14 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
                     if (st.object.get("events")) |st_events| {
                         for (st_events.array.items) |sev| {
                             const sev_obj = sev.object;
-                            const set = try allocator.dupe(u8, (sev_obj.get("type") orelse continue).string);
+                            const type_val = sev_obj.get("type") orelse continue;
+                            const state_key_val = sev_obj.get("state_key");
+                            const content_val = sev_obj.get("content");
+                            const set = try allocator.dupe(u8, type_val.string);
                             errdefer allocator.free(set);
-                            const sk_val = sev_obj.get("state_key");
-                            const ssk = try allocator.dupe(u8, if (sk_val) |v| v.string else "");
+                            const ssk = try allocator.dupe(u8, if (state_key_val) |v| v.string else "");
                             errdefer allocator.free(ssk);
-                            const scj = if (sev_obj.get("content")) |c|
+                            const scj = if (content_val) |c|
                                 try std.json.Stringify.valueAlloc(allocator, c, .{})
                             else
                                 try allocator.dupe(u8, "{}");
@@ -656,13 +663,16 @@ fn parseRoomMessages(allocator: std.mem.Allocator, body: []const u8) !RoomMessag
         for (arr.array.items) |ev| {
             const evo = ev.object;
             const eid_v = evo.get("event_id") orelse continue;
+            const sender_val = evo.get("sender") orelse continue;
+            const type_val = evo.get("type") orelse continue;
+            const content_val = evo.get("content");
             const event_id = try allocator.dupe(u8, eid_v.string);
             errdefer allocator.free(event_id);
-            const sndr = try allocator.dupe(u8, (evo.get("sender") orelse continue).string);
+            const sndr = try allocator.dupe(u8, sender_val.string);
             errdefer allocator.free(sndr);
-            const et = try allocator.dupe(u8, (evo.get("type") orelse continue).string);
+            const et = try allocator.dupe(u8, type_val.string);
             errdefer allocator.free(et);
-            const cj = if (evo.get("content")) |c|
+            const cj = if (content_val) |c|
                 try std.json.Stringify.valueAlloc(allocator, c, .{})
             else
                 try allocator.dupe(u8, "{}");
@@ -695,12 +705,14 @@ fn parseRoomMembers(allocator: std.mem.Allocator, body: []const u8) ![]RoomMembe
     if (parsed.value.object.get("chunk")) |arr| {
         for (arr.array.items) |ev| {
             const evo = ev.object;
-            const uid = try allocator.dupe(u8, (evo.get("state_key") orelse continue).string);
+            const state_key_val = evo.get("state_key") orelse continue;
+            const content_val = evo.get("content") orelse continue;
+            const membership_val = content_val.object.get("membership") orelse continue;
+            const uid = try allocator.dupe(u8, state_key_val.string);
             errdefer allocator.free(uid);
-            const content = evo.get("content") orelse continue;
-            const membership = try allocator.dupe(u8, (content.object.get("membership") orelse continue).string);
+            const membership = try allocator.dupe(u8, membership_val.string);
             errdefer allocator.free(membership);
-            const display_name: ?[]u8 = if (content.object.get("displayname")) |dn|
+            const display_name: ?[]u8 = if (content_val.object.get("displayname")) |dn|
                 try allocator.dupe(u8, dn.string)
             else
                 null;
@@ -740,11 +752,41 @@ fn mockSendTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!Ht
 }
 
 fn mockSendRoomEventTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
-    if (std.mem.indexOf(u8, req.url, "rooms/") == null) return error.UnexpectedUrl;
+    if (std.mem.indexOf(u8, req.url, "rooms/!test:hs/send/m.room.message/txn1") == null)
+        return error.UnexpectedUrl;
     if (!std.mem.eql(u8, req.method, "PUT")) return error.UnexpectedMethod;
+    if (req.headers == null or req.headers.?.len == 0) return error.MissingHeaders;
+    if (!std.mem.eql(u8, req.headers.?[0][0], "Content-Type")) return error.UnexpectedHeaderName;
+    if (!std.mem.eql(u8, req.headers.?[0][1], "application/json")) return error.UnexpectedHeaderValue;
     return HttpResponse{
         .status = 200,
-        .body = try allocator.dupe(u8, "{\"event_id\":\"$test_event_id\"}"),
+        .body = try allocator.dupe(u8, "{\"event_id\":\"$abc\"}"),
+    };
+}
+
+fn mockUploadKeysTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    if (std.mem.indexOf(u8, req.url, "keys/upload") == null) return error.UnexpectedUrl;
+    if (!std.mem.eql(u8, req.method, "POST")) return error.UnexpectedMethod;
+    if (req.body == null) return error.MissingBody;
+    if (std.mem.indexOf(u8, req.body.?, "\"device_keys\"") == null) return error.MissingDeviceKeys;
+    if (std.mem.indexOf(u8, req.body.?, "\"one_time_keys\"") == null) return error.MissingOneTimeKeys;
+    if (req.headers == null or req.headers.?.len == 0) return error.MissingHeaders;
+    if (!std.mem.eql(u8, req.headers.?[0][1], "application/json")) return error.UnexpectedHeaderValue;
+    return HttpResponse{
+        .status = 200,
+        .body = try allocator.dupe(u8, "{}"),
+    };
+}
+
+fn mockQueryKeysTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    if (std.mem.indexOf(u8, req.url, "keys/query") == null) return error.UnexpectedUrl;
+    if (!std.mem.eql(u8, req.method, "POST")) return error.UnexpectedMethod;
+    return HttpResponse{
+        .status = 200,
+        .body = try allocator.dupe(
+            u8,
+            "{\"device_keys\":{\"@alice:hs\":{\"DEV\":{\"user_id\":\"@alice:hs\"}}}}",
+        ),
     };
 }
 
@@ -768,10 +810,12 @@ fn mockJsonPostTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerro
 }
 
 fn mockWhoamiTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
-    _ = req;
+    if (!std.mem.eql(u8, req.method, "GET")) return error.UnexpectedMethod;
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/account/whoami") == null)
+        return error.UnexpectedUrl;
     return HttpResponse{
         .status = 200,
-        .body = try allocator.dupe(u8, "{\"user_id\":\"@alice:hs\",\"device_id\":\"DEVX\"}"),
+        .body = try allocator.dupe(u8, "{\"user_id\":\"@alice:hs\"}"),
     };
 }
 
@@ -824,7 +868,23 @@ test "MatrixClient.sendRoomEvent returns event_id" {
     defer client.deinit();
     const eid = try client.sendRoomEvent("!test:hs", "m.room.message", "{}", "txn1");
     defer alloc.free(eid);
-    try std.testing.expectEqualStrings("$test_event_id", eid);
+    try std.testing.expectEqualStrings("$abc", eid);
+}
+
+test "MatrixClient.uploadKeys sends POST to keys/upload" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockUploadKeysTransport);
+    defer client.deinit();
+    try client.uploadKeys("{\"alg\":\"ed25519\"}", "{\"signed_curve25519\":{\"DEV\":\"abc\"}}");
+}
+
+test "MatrixClient.queryKeys returns raw response body" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockQueryKeysTransport);
+    defer client.deinit();
+    const body = try client.queryKeys("{\"@alice:hs\":{}}");
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"@alice:hs\"") != null);
 }
 
 test "MatrixClient.uploadKeys sends JSON content-type header" {
@@ -863,7 +923,7 @@ test "MatrixClient.whoami returns user_id" {
     const result = try client.whoami();
     defer result.deinit(alloc);
     try std.testing.expectEqualStrings("@alice:hs", result.user_id);
-    try std.testing.expectEqualStrings("DEVX", result.device_id.?);
+    try std.testing.expect(result.device_id == null);
 }
 
 test "MatrixClient.sync parses joined_rooms and device_lists_changed" {

@@ -9,6 +9,7 @@ test "DeviceVerification init" {
         "token123",
         "DEVICE123",
         "@user:example.com",
+        false,
     );
 
     try std.testing.expectEqual(.check_status, dv.state);
@@ -22,6 +23,7 @@ test "DeviceVerification generateQRData returns properly formatted string" {
         "token123",
         "DEVICE123",
         "@user:example.com",
+        false,
     );
 
     const qr_data = try dv.generateQRData();

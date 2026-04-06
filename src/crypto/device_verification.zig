@@ -1,4 +1,8 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const device_verification_messages = @import("device_verification_messages.zig");
+const device_verification_session = @import("device_verification_session.zig");
+const device_verification_debug = @import("device_verification_debug.zig");
 const matrix_client_mod = @import("../matrix/client.zig");
 const olm_mod = @import("olm.zig");
 
@@ -92,11 +96,19 @@ pub const DeviceVerification = struct {
     homeserver: []const u8,
     device_id: []const u8,
     user_id: []const u8,
+    debug_verify: bool = false,
     /// Our Ed25519 identity public key (base64, no padding).
     /// Set by uploadDeviceKeys(); used by sendVerificationMac().
     ed25519_pubkey: ?[]const u8 = null,
 
-    pub fn init(allocator: std.mem.Allocator, homeserver: []const u8, access_token: []const u8, device_id: []const u8, user_id: []const u8) DeviceVerification {
+    pub fn init(
+        allocator: std.mem.Allocator,
+        homeserver: []const u8,
+        access_token: []const u8,
+        device_id: []const u8,
+        user_id: []const u8,
+        debug_verify: bool,
+    ) DeviceVerification {
         return .{
             .allocator = allocator,
             .state = .check_status,
@@ -104,6 +116,7 @@ pub const DeviceVerification = struct {
             .homeserver = homeserver,
             .device_id = device_id,
             .user_id = user_id,
+            .debug_verify = debug_verify,
             .ed25519_pubkey = null,
         };
     }
@@ -111,6 +124,10 @@ pub const DeviceVerification = struct {
     pub fn deinit(self: *DeviceVerification) void {
         if (self.ed25519_pubkey) |k| self.allocator.free(k);
         self.ed25519_pubkey = null;
+    }
+
+    fn debugCheckpoint(self: *DeviceVerification, comptime fmt: []const u8, args: anytype) void {
+        device_verification_debug.logVerificationCheckpoint(self.debug_verify, fmt, args);
     }
 
     pub fn checkStatus(self: *DeviceVerification, transport: matrix_client_mod.TransportFn) !bool {
@@ -497,6 +514,11 @@ pub const DeviceVerification = struct {
 
             for (events.array.items) |ev| {
                 const ev_type = ev.object.get("type") orelse continue;
+                if (std.mem.eql(u8, ev_type.string, "m.key.verification.cancel")) {
+                    const content = ev.object.get("content") orelse continue;
+                    const ev_txn = content.object.get("transaction_id") orelse continue;
+                    if (std.mem.eql(u8, ev_txn.string, txn_id)) return error.VerificationCancelled;
+                }
                 if (!std.mem.eql(u8, ev_type.string, event_type)) continue;
 
                 const content = ev.object.get("content") orelse continue;
@@ -516,70 +538,6 @@ pub const DeviceVerification = struct {
     /// Returns the matched event type and its content JSON (caller owns content).
     /// Returns null on timeout.
     const WaitResult = struct { event_type: []const u8, content: []u8 };
-
-    /// Parsed SAS parameters from m.key.verification.start
-    const SASParameters = struct {
-        hash: []const u8,  // e.g., "sha256"
-        key_agreement_protocol: []const u8,  // e.g., "curve25519-hkdf-sha256"
-        message_authentication_code: []const u8,  // e.g., "hkdf-hmac-sha256.v2"
-        short_authentication_string: []const u8,  // comma-separated, e.g., "emoji" or "decimal,emoji"
-    };
-
-    /// Parse SAS parameters from m.key.verification.start content JSON.
-    /// Returns heap-allocated strings that caller must free.
-    fn parseSASParameters(self: *DeviceVerification, start_content: []const u8) !SASParameters {
-        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, start_content, .{});
-        defer parsed.deinit();
-
-        const root = parsed.value.object;
-
-        // Extract hashes[0]
-        const hashes = root.get("hashes") orelse return error.MissingHashes;
-        const hash = try self.allocator.dupe(u8, hashes.array.items[0].string);
-
-        // Extract key_agreement_protocols[0]
-        const protocols = root.get("key_agreement_protocols") orelse return error.MissingKeyAgreementProtocols;
-        const key_agreement_protocol = try self.allocator.dupe(u8, protocols.array.items[0].string);
-
-        // Extract message_authentication_codes - find first one we support
-        const macs = root.get("message_authentication_codes") orelse return error.MissingMACs;
-        var message_authentication_code: ?[]const u8 = null;
-        const supported_macs = [_][]const u8{"hkdf-hmac-sha256.v2", "hkdf-hmac-sha256", "org.matrix.msc3783.hkdf-hmac-sha256"};
-        for (supported_macs) |supported| {
-            for (macs.array.items) |mac| {
-                if (std.mem.eql(u8, mac.string, supported)) {
-                    message_authentication_code = try self.allocator.dupe(u8, supported);
-                    break;
-                }
-            }
-            if (message_authentication_code != null) break;
-        }
-        if (message_authentication_code == null) return error.NoSupportedMAC;
-
-        // Extract short_authentication_string - prefer "emoji" if available
-        const sas = root.get("short_authentication_string") orelse return error.MissingSAS;
-        var short_authentication_string: []const u8 = "emoji";
-        var has_emoji = false;
-        for (sas.array.items) |s| {
-            if (std.mem.eql(u8, s.string, "emoji")) {
-                has_emoji = true;
-                break;
-            }
-        }
-        if (!has_emoji) {
-            // Fall back to first available
-            short_authentication_string = try self.allocator.dupe(u8, sas.array.items[0].string);
-        } else {
-            short_authentication_string = try self.allocator.dupe(u8, "emoji");
-        }
-
-        return SASParameters{
-            .hash = hash,
-            .key_agreement_protocol = key_agreement_protocol,
-            .message_authentication_code = message_authentication_code.?,
-            .short_authentication_string = short_authentication_string,
-        };
-    }
 
     fn pollSyncForEitherEvent(
         self: *DeviceVerification,
@@ -644,6 +602,11 @@ pub const DeviceVerification = struct {
 
             for (events.array.items) |ev| {
                 const ev_type = ev.object.get("type") orelse continue;
+                if (std.mem.eql(u8, ev_type.string, "m.key.verification.cancel")) {
+                    const content = ev.object.get("content") orelse continue;
+                    const ev_txn = content.object.get("transaction_id") orelse continue;
+                    if (std.mem.eql(u8, ev_txn.string, txn_id)) return error.VerificationCancelled;
+                }
                 const matches_a = std.mem.eql(u8, ev_type.string, event_type_a);
                 const matches_b = std.mem.eql(u8, ev_type.string, event_type_b);
                 if (!matches_a and !matches_b) continue;
@@ -882,6 +845,13 @@ pub const DeviceVerification = struct {
         }
         const target_device = verified_devices[device_idx];
 
+        var session = device_verification_session.VerificationSession.init(
+            self.allocator,
+            self.user_id,
+            self.device_id,
+        );
+        defer session.deinit();
+
         // Step 3: Send m.key.verification.request
         const txn_id = try self.generateTransactionId();
         defer self.allocator.free(txn_id);
@@ -920,35 +890,33 @@ pub const DeviceVerification = struct {
 
         if (std.mem.eql(u8, wait_result.?.event_type, "m.key.verification.start")) {
             // RESPONDER path: they sent start, we respond with accept.
-            return try self.handleEmojiResponder(transport, target_device, txn_id, wait_result.?.content, w);
+            return try self.handleEmojiResponder(transport, target_device, wait_result.?.content, &session, w);
         }
 
+        try device_verification_messages.validateReadyMethods(self.allocator, wait_result.?.content);
+
         // INITIATOR path (received ready): Step 5 — generate key pair, send start.
+        self.debugCheckpoint("role=initiator target_device={s}", .{target_device});
+        try session.noteRequestSent(txn_id, target_device);
+        try session.noteReadyReceived(txn_id, target_device);
         var sas_kp = olm_mod.SasKeyPair.generate();
 
-        // Build the canonical start event content (used in commitment verification).
-        // Field order per Matrix canonical JSON spec (alphabetical):
-        //   from_device, hashes, key_agreement_protocols, message_authentication_codes,
-        //   method, short_authentication_string, transaction_id
-        const start_content = try std.fmt.allocPrint(
-            self.allocator,
-            "{{\"from_device\":\"{s}\"," ++
-                "\"hashes\":[\"sha-256\"]," ++
-                "\"key_agreement_protocols\":[\"curve25519-hkdf-sha256\"]," ++
-                "\"message_authentication_codes\":[\"hkdf-hmac-sha256.v2\"]," ++
-                "\"method\":\"m.sas.v1\"," ++
-                "\"short_authentication_string\":[\"emoji\"]," ++
-                "\"transaction_id\":\"{s}\"}}",
-            .{ self.device_id, txn_id },
-        );
+        const session_txn_id = try session.getTransactionId();
+        const start_content = try device_verification_messages.buildCanonicalStartContent(self.allocator, .{
+            .from_device = self.device_id,
+            .transaction_id = session_txn_id,
+        });
         defer self.allocator.free(start_content);
 
-        try self.sendVerificationStart(transport, target_device, txn_id, start_content);
+        try session.noteStartSent(session_txn_id);
+        try session.captureCanonicalStartContent(session_txn_id, start_content);
+
+        try self.sendVerificationStart(transport, target_device, session_txn_id, start_content);
         try w.print("Verification started! Waiting for the other device to respond...\n", .{});
         try w.flush();
 
         // Step 6: Wait for m.key.verification.accept (contains commitment)
-        const accept_content = try self.waitForEvent(transport, "m.key.verification.accept", txn_id, 120_000);
+        const accept_content = try self.waitForEvent(transport, "m.key.verification.accept", session_txn_id, 120_000);
         if (accept_content == null) {
             try w.print("Timed out waiting for accept.\n", .{});
             try w.flush();
@@ -961,14 +929,29 @@ pub const DeviceVerification = struct {
         const commitment = try self.extractStringField(accept_content.?, "commitment");
         defer self.allocator.free(commitment);
 
+        var accepted = try device_verification_messages.parseAcceptedParameters(
+            self.allocator,
+            accept_content.?,
+        );
+        defer accepted.deinit(self.allocator);
+        try session.captureNegotiatedParameters(
+            session_txn_id,
+            accepted.message_authentication_code,
+            accepted.short_authentication_string,
+        );
+        self.debugCheckpoint(
+            "negotiated hash={s} ka={s} mac={s} sas={s}",
+            .{ accepted.hash, accepted.key_agreement_protocol, accepted.message_authentication_code, accepted.short_authentication_string },
+        );
+
         // Step 7: Send our ephemeral pubkey via m.key.verification.key
         const our_pubkey_b64 = try sas_kp.publicKeyBase64(self.allocator);
         defer self.allocator.free(our_pubkey_b64);
 
-        try self.sendVerificationKey(transport, target_device, txn_id, our_pubkey_b64);
+        try self.sendVerificationKey(transport, target_device, session_txn_id, our_pubkey_b64);
 
         // Step 8: Wait for their m.key.verification.key (their ephemeral pubkey)
-        const key_content = try self.waitForEvent(transport, "m.key.verification.key", txn_id, 120_000);
+        const key_content = try self.waitForEvent(transport, "m.key.verification.key", session_txn_id, 120_000);
         if (key_content == null) {
             try w.print("Timed out waiting for the other device's key.\n", .{});
             try w.flush();
@@ -980,57 +963,126 @@ pub const DeviceVerification = struct {
         const their_pubkey_b64 = try self.extractStringField(key_content.?, "key");
         defer self.allocator.free(their_pubkey_b64);
 
-        // Step 9: Verify commitment: SHA-256(their_pubkey_b64 || start_content) == base64(commitment)
-        const commitment_ok = try self.verifyCommitment(commitment, their_pubkey_b64, start_content);
+        // Step 9: Verify commitment against the canonical start content we captured once.
+        const commitment_ok = try self.verifySessionCommitment(&session, commitment, their_pubkey_b64);
         if (!commitment_ok) {
+            self.debugCheckpoint("commitment=failed", .{});
             try w.print("Commitment mismatch! Aborting verification.\n", .{});
             try w.flush();
             self.state = .failed;
             return .{ .success = false, .method_used = .emoji };
         }
+        self.debugCheckpoint("commitment=verified", .{});
 
-        // Step 10: ECDH + HKDF → derive 7 emoji (we are initiator)
-        const emoji = try self.deriveSasEmoji(
-            &sas_kp,
+        const shared_secret = try sas_kp.ecdh(their_pubkey_b64);
+        try session.noteKeysExchanged(session_txn_id);
+        const emoji = try device_verification_messages.deriveEmoji(self.allocator, .{
+            .shared_secret = shared_secret[0..],
+            .initiator_user_id = self.user_id,
+            .initiator_device_id = self.device_id,
+            .initiator_pubkey_b64 = our_pubkey_b64,
+            .responder_user_id = self.user_id,
+            .responder_device_id = target_device,
+            .responder_pubkey_b64 = their_pubkey_b64,
+            .transaction_id = session_txn_id,
+        });
+        self.debugCheckpoint("sas=derived method={s}", .{try session.getNegotiatedShortAuthenticationString()});
+        try self.displayNegotiatedSAS(
+            try session.getNegotiatedShortAuthenticationString(),
+            &shared_secret,
             our_pubkey_b64,
             their_pubkey_b64,
             self.user_id,
             self.device_id,
             self.user_id,
             target_device,
-            txn_id,
+            session_txn_id,
+            emoji,
         );
-        try self.displayEmojiSAS(emoji);
 
         // Step 11: Ask user to confirm emoji match
         const confirmed = try self.promptUserConfirmation();
         if (!confirmed) {
-            try self.sendVerificationCancel(transport, target_device, txn_id, "m.user", "User rejected emoji");
+            try self.sendVerificationCancel(transport, target_device, session_txn_id, "m.user", "User rejected emoji");
             try w.print("Emoji mismatch — verification cancelled.\n", .{});
             try w.flush();
+            try session.noteCancelled(session_txn_id);
             self.state = .failed;
             return .{ .success = false, .method_used = .emoji };
         }
+        try session.noteSasConfirmedLocal(session_txn_id);
 
         // Step 12: Send m.key.verification.mac
-        try self.sendVerificationMac(transport, target_device, txn_id, &sas_kp, their_pubkey_b64, self.user_id, self.device_id, self.user_id, target_device);
+        self.debugCheckpoint("mac=send", .{});
+        try self.sendVerificationMac(
+            transport,
+            target_device,
+            session_txn_id,
+            try session.getNegotiatedMacMethod(),
+            &sas_kp,
+            their_pubkey_b64,
+            self.user_id,
+            self.device_id,
+            self.user_id,
+            target_device,
+        );
 
         // Step 13: Wait for their m.key.verification.mac (and optionally verify it)
-        const their_mac_content = try self.waitForEvent(transport, "m.key.verification.mac", txn_id, 120_000);
-        if (their_mac_content == null) {
+        const mac_wait_result = self.waitForMacEvent(transport, session_txn_id, 120_000) catch |err| {
+            try session.noteFailed(session_txn_id);
+            return err;
+        };
+        if (mac_wait_result == null) {
             try w.print("Timed out waiting for MAC from the other device.\n", .{});
             try w.flush();
+            try session.noteFailed(session_txn_id);
             self.state = .failed;
             return .{ .success = false, .method_used = .emoji };
         }
-        self.allocator.free(their_mac_content.?);
+        const their_mac_content = mac_wait_result.?.mac_content;
+        defer self.allocator.free(their_mac_content);
+        try device_verification_messages.validateReceivedMacContent(
+            self.allocator,
+            their_mac_content,
+            session_txn_id,
+        );
+        const mac_verified = try self.verifyReceivedMac(
+            transport,
+            their_mac_content,
+            try session.getNegotiatedMacMethod(),
+            &sas_kp,
+            their_pubkey_b64,
+            self.user_id,
+            target_device,
+            self.user_id,
+            self.device_id,
+            self.user_id,
+            target_device,
+            session_txn_id,
+        );
+        if (!mac_verified) {
+            try session.noteFailed(session_txn_id);
+            self.state = .failed;
+            return error.MacVerificationFailed;
+        }
+        try session.noteMacExchanged(session_txn_id);
+        self.debugCheckpoint("mac=received", .{});
 
         // Step 14: Send m.key.verification.done
-        try self.sendVerificationDone(transport, target_device, txn_id);
+        try self.sendVerificationDone(transport, target_device, session_txn_id);
 
         // Step 15: Wait for their m.key.verification.done
-        const done_content = try self.waitForEvent(transport, "m.key.verification.done", txn_id, 60_000);
-        if (done_content) |dc| self.allocator.free(dc);
+        if (!mac_wait_result.?.peer_done_received) {
+            const done_content = try self.waitForEvent(transport, "m.key.verification.done", session_txn_id, 60_000);
+            if (done_content) |dc| {
+                self.allocator.free(dc);
+            } else {
+                try session.noteFailed(session_txn_id);
+                self.state = .failed;
+                return error.MissingDoneEvent;
+            }
+        }
+        try session.noteDone(session_txn_id);
 
         try w.print("Verification complete!\n", .{});
         try w.flush();
@@ -1044,40 +1096,59 @@ pub const DeviceVerification = struct {
         self: *DeviceVerification,
         transport: matrix_client_mod.TransportFn,
         target_device: []const u8,
-        txn_id: []const u8,
         start_content: []const u8,
+        session: *device_verification_session.VerificationSession,
         w: anytype,
     ) !VerificationResult {
-        // Extract the initiator's transaction_id from start_content.
-        // For SAS verification, both sides must use the initiator's transaction_id.
         const start_txn_id = try self.extractStringField(start_content, "transaction_id");
         defer self.allocator.free(start_txn_id);
 
-        // txn_id is kept for API compatibility but we use start_txn_id instead.
-        _ = txn_id;
+        const start_device_id = try self.extractStringField(start_content, "from_device");
+        defer self.allocator.free(start_device_id);
+
+        if (!std.mem.eql(u8, start_device_id, target_device)) return error.DeviceIdMismatch;
+
+        self.debugCheckpoint("role=responder target_device={s}", .{target_device});
+        try session.noteStartReceived(start_txn_id, start_device_id);
+
+        const canonical_start_content = try device_verification_messages.canonicalizeStartContent(
+            self.allocator,
+            start_content,
+        );
+        defer self.allocator.free(canonical_start_content);
+        try session.captureCanonicalStartContent(start_txn_id, canonical_start_content);
 
         // Generate our ephemeral SAS key pair.
         var sas_kp = olm_mod.SasKeyPair.generate();
         const our_pubkey_b64 = try sas_kp.publicKeyBase64(self.allocator);
         defer self.allocator.free(our_pubkey_b64);
 
-        // Compute commitment = base64(SHA-256(our_pubkey_b64 || start_content)).
-        const commit_input = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ our_pubkey_b64, start_content });
-        defer self.allocator.free(commit_input);
-        var commit_hash: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(commit_input, &commit_hash, .{});
-        const enc = std.base64.standard_no_pad.Encoder;
-        const commitment_b64 = try self.allocator.alloc(u8, enc.calcSize(commit_hash.len));
-        defer self.allocator.free(commitment_b64);
-        _ = enc.encode(commitment_b64, &commit_hash);
+        const session_txn_id = try session.getTransactionId();
+        const stored_canonical_start_content = try session.getCanonicalStartContent();
 
-        // Parse SAS parameters from start_content and send m.key.verification.accept.
-        const params = try self.parseSASParameters(start_content);
-        defer self.allocator.free(params.hash);
-        defer self.allocator.free(params.key_agreement_protocol);
-        defer self.allocator.free(params.message_authentication_code);
-        defer self.allocator.free(params.short_authentication_string);
-        try self.sendVerificationAccept(transport, target_device, start_txn_id, commitment_b64, params);
+        const commitment_b64 = try device_verification_messages.calculateCommitment(
+            self.allocator,
+            our_pubkey_b64,
+            stored_canonical_start_content,
+        );
+        defer self.allocator.free(commitment_b64);
+
+        var params = try device_verification_messages.parseAndSelectStartParameters(
+            self.allocator,
+            stored_canonical_start_content,
+        );
+        defer params.deinit(self.allocator);
+        try session.captureNegotiatedParameters(
+            session_txn_id,
+            params.message_authentication_code,
+            params.short_authentication_string,
+        );
+        self.debugCheckpoint(
+            "negotiated hash={s} ka={s} mac={s} sas={s}",
+            .{ params.hash, params.key_agreement_protocol, params.message_authentication_code, params.short_authentication_string },
+        );
+        self.debugCheckpoint("commitment=sent", .{});
+        try self.sendVerificationAccept(transport, target_device, session_txn_id, commitment_b64, params);
         try w.print("Sent accept. Waiting for their key...\n", .{});
         try w.flush();
 
@@ -1085,10 +1156,10 @@ pub const DeviceVerification = struct {
         // Per Matrix SAS spec both sides send their key after accept; Element (the
         // initiator/start-sender) waits for our key before sending theirs, so we MUST
         // send first or the exchange deadlocks.
-        try self.sendVerificationKey(transport, target_device, start_txn_id, our_pubkey_b64);
+        try self.sendVerificationKey(transport, target_device, session_txn_id, our_pubkey_b64);
 
         // Wait for their m.key.verification.key (their ephemeral pubkey).
-        const their_key_content = try self.waitForEvent(transport, "m.key.verification.key", start_txn_id, 120_000);
+        const their_key_content = try self.waitForEvent(transport, "m.key.verification.key", session_txn_id, 120_000);
         if (their_key_content == null) {
             try w.print("Timed out waiting for the other device's key.\n", .{});
             try w.flush();
@@ -1099,48 +1170,115 @@ pub const DeviceVerification = struct {
         const their_pubkey_b64 = try self.extractStringField(their_key_content.?, "key");
         defer self.allocator.free(their_pubkey_b64);
 
-        // Derive emoji. They are the initiator, we are the responder.
-        const emoji = try self.deriveSasEmoji(
-            &sas_kp,
-            their_pubkey_b64, // initiator pubkey
-            our_pubkey_b64, // responder pubkey
-            self.user_id, // initiator user (same user, different device)
-            target_device, // initiator device
-            self.user_id, // responder user
-            self.device_id, // responder device
-            start_txn_id,
+        const shared_secret = try sas_kp.ecdh(their_pubkey_b64);
+        try session.noteKeysExchanged(session_txn_id);
+        const emoji = try device_verification_messages.deriveEmoji(self.allocator, .{
+            .shared_secret = shared_secret[0..],
+            .initiator_user_id = self.user_id,
+            .initiator_device_id = target_device,
+            .initiator_pubkey_b64 = their_pubkey_b64,
+            .responder_user_id = self.user_id,
+            .responder_device_id = self.device_id,
+            .responder_pubkey_b64 = our_pubkey_b64,
+            .transaction_id = session_txn_id,
+        });
+        self.debugCheckpoint("sas=derived method={s}", .{try session.getNegotiatedShortAuthenticationString()});
+        try self.displayNegotiatedSAS(
+            try session.getNegotiatedShortAuthenticationString(),
+            &shared_secret,
+            their_pubkey_b64,
+            our_pubkey_b64,
+            self.user_id,
+            target_device,
+            self.user_id,
+            self.device_id,
+            session_txn_id,
+            emoji,
         );
-        try self.displayEmojiSAS(emoji);
 
         // Ask user to confirm emoji match.
         const confirmed = try self.promptUserConfirmation();
         if (!confirmed) {
-            try self.sendVerificationCancel(transport, target_device, start_txn_id, "m.user", "User rejected emoji");
+            try self.sendVerificationCancel(transport, target_device, session_txn_id, "m.user", "User rejected emoji");
             try w.print("Emoji mismatch — verification cancelled.\n", .{});
             try w.flush();
+            try session.noteCancelled(session_txn_id);
             self.state = .failed;
             return .{ .success = false, .method_used = .emoji };
         }
+        try session.noteSasConfirmedLocal(session_txn_id);
 
         // Send MAC (they are initiator, we are responder).
-        try self.sendVerificationMac(transport, target_device, start_txn_id, &sas_kp, their_pubkey_b64, self.user_id, target_device, self.user_id, self.device_id);
+        self.debugCheckpoint("mac=send", .{});
+        try self.sendVerificationMac(
+            transport,
+            target_device,
+            session_txn_id,
+            try session.getNegotiatedMacMethod(),
+            &sas_kp,
+            their_pubkey_b64,
+            self.user_id,
+            target_device,
+            self.user_id,
+            self.device_id,
+        );
 
         // Wait for their MAC.
-        const their_mac = try self.waitForEvent(transport, "m.key.verification.mac", start_txn_id, 120_000);
-        if (their_mac == null) {
+        const mac_wait_result = self.waitForMacEvent(transport, session_txn_id, 120_000) catch |err| {
+            try session.noteFailed(session_txn_id);
+            return err;
+        };
+        if (mac_wait_result == null) {
             try w.print("Timed out waiting for MAC from the other device.\n", .{});
             try w.flush();
+            try session.noteFailed(session_txn_id);
             self.state = .failed;
             return .{ .success = false, .method_used = .emoji };
         }
-        self.allocator.free(their_mac.?);
+        const their_mac = mac_wait_result.?.mac_content;
+        defer self.allocator.free(their_mac);
+        try device_verification_messages.validateReceivedMacContent(
+            self.allocator,
+            their_mac,
+            session_txn_id,
+        );
+        const mac_verified = try self.verifyReceivedMac(
+            transport,
+            their_mac,
+            try session.getNegotiatedMacMethod(),
+            &sas_kp,
+            their_pubkey_b64,
+            self.user_id,
+            target_device,
+            self.user_id,
+            target_device,
+            self.user_id,
+            self.device_id,
+            session_txn_id,
+        );
+        if (!mac_verified) {
+            try session.noteFailed(session_txn_id);
+            self.state = .failed;
+            return error.MacVerificationFailed;
+        }
+        try session.noteMacExchanged(session_txn_id);
+        self.debugCheckpoint("mac=received", .{});
 
         // Send done.
-        try self.sendVerificationDone(transport, target_device, start_txn_id);
+        try self.sendVerificationDone(transport, target_device, session_txn_id);
 
         // Wait for their done.
-        const done = try self.waitForEvent(transport, "m.key.verification.done", start_txn_id, 60_000);
-        if (done) |d| self.allocator.free(d);
+        if (!mac_wait_result.?.peer_done_received) {
+            const done = try self.waitForEvent(transport, "m.key.verification.done", session_txn_id, 60_000);
+            if (done) |d| {
+                self.allocator.free(d);
+            } else {
+                try session.noteFailed(session_txn_id);
+                self.state = .failed;
+                return error.MissingDoneEvent;
+            }
+        }
+        try session.noteDone(session_txn_id);
 
         try w.print("Verification complete!\n", .{});
         try w.flush();
@@ -1200,7 +1338,7 @@ pub const DeviceVerification = struct {
         target_device_id: []const u8,
         txn_id: []const u8,
         commitment_b64: []const u8,
-        params: SASParameters,
+        params: device_verification_messages.NegotiatedParameters,
     ) !void {
         const url = try std.fmt.allocPrint(
             self.allocator,
@@ -1307,6 +1445,7 @@ pub const DeviceVerification = struct {
         transport: matrix_client_mod.TransportFn,
         target_device_id: []const u8,
         txn_id: []const u8,
+        mac_method: []const u8,
         sas_kp: *olm_mod.SasKeyPair,
         their_pubkey_b64: []const u8,
         initiator_user_id: []const u8,
@@ -1333,8 +1472,7 @@ pub const DeviceVerification = struct {
         const per_key_mac_key = try self.deriveHkdfKey(sas_kp, their_pubkey_b64, txn_id, mac_info_key);
         defer self.allocator.free(per_key_mac_key);
 
-        // MAC message is the base64-encoded Ed25519 public key (spec: hkdf-hmac-sha256.v2).
-        const key_mac_b64 = try self.hmacSha256Base64(per_key_mac_key, our_ed25519_pubkey);
+        const key_mac_b64 = try self.calculateVerificationMac(mac_method, per_key_mac_key, our_ed25519_pubkey);
         defer self.allocator.free(key_mac_b64);
 
         // --- KEY_IDS MAC ---
@@ -1351,7 +1489,7 @@ pub const DeviceVerification = struct {
         defer self.allocator.free(key_ids_mac_key);
 
         // Single key: message is just the key_id (no sorting needed for one entry).
-        const keys_mac = try self.hmacSha256Base64(key_ids_mac_key, key_id);
+        const keys_mac = try self.calculateVerificationMac(mac_method, key_ids_mac_key, key_id);
         defer self.allocator.free(keys_mac);
 
         const url = try std.fmt.allocPrint(
@@ -1496,121 +1634,18 @@ pub const DeviceVerification = struct {
     // SAS crypto helpers
     // ─────────────────────────────────────────────────────────────────────────
 
-    /// Verify the commitment sent in m.key.verification.accept.
-    /// commitment = base64(SHA-256(their_pubkey_b64 || canonical_start_content))
-    fn verifyCommitment(
+    fn verifySessionCommitment(
         self: *DeviceVerification,
+        session: *const device_verification_session.VerificationSession,
         commitment_b64: []const u8,
-        their_pubkey_b64: []const u8,
-        start_content: []const u8,
-    ) !bool {
-        // Build the input: their_pubkey_b64 concatenated with the canonical start content.
-        const input = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ their_pubkey_b64, start_content });
-        defer self.allocator.free(input);
-
-        var hash: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(input, &hash, .{});
-
-        // Encode expected commitment.
-        const enc = std.base64.standard_no_pad.Encoder;
-        const expected_len = enc.calcSize(hash.len);
-        const expected = try self.allocator.alloc(u8, expected_len);
-        defer self.allocator.free(expected);
-        _ = enc.encode(expected, &hash);
-
-        return std.mem.eql(u8, expected, commitment_b64);
-    }
-
-    /// Derive the SAS emoji from ECDH shared secret + HKDF.
-    /// Per Matrix spec (key agreement: curve25519-hkdf-sha256, SAS: emoji):
-    ///   shared_secret = X25519(our_secret, their_pub)
-    ///   info = "MATRIX_KEY_VERIFICATION_SAS|" + initiator_user_id + "|" +
-    ///          initiator_device_id + "|" + initiator_pubkey + "|" +
-    ///          other_user_id + "|" + other_device_id + "|" +
-    ///          other_pubkey + "|" + txn_id
-    ///   sas_bytes = HKDF-SHA256(shared_secret, salt=0x00*32, info, length=6)
-    ///   emoji[i]  = SAS_EMOJI[(sas_bytes[0..5][i] >> (i*6 % 8)) & 0x3F]  (42 bits)
-    ///
-    /// Parameters follow the spec ordering:
-    ///   initiator_pubkey = the pubkey of whoever sent m.key.verification.start
-    ///   responder_pubkey = the pubkey of whoever sent m.key.verification.accept
-    fn deriveSasEmoji(
-        self: *DeviceVerification,
-        sas_kp: *olm_mod.SasKeyPair,
-        initiator_pubkey_b64: []const u8,
         responder_pubkey_b64: []const u8,
-        initiator_user_id: []const u8,
-        initiator_device_id: []const u8,
-        responder_user_id: []const u8,
-        responder_device_id: []const u8,
-        txn_id: []const u8,
-    ) ![7][]const u8 {
-        // ECDH — the other party's pubkey is whichever one is not ours.
-        const their_pubkey_b64 = if (std.mem.eql(u8, initiator_pubkey_b64, responder_pubkey_b64))
-            initiator_pubkey_b64 // degenerate; shouldn't happen
-        else blk: {
-            const our_pub = try sas_kp.publicKeyBase64(self.allocator);
-            defer self.allocator.free(our_pub);
-            if (std.mem.eql(u8, our_pub, initiator_pubkey_b64))
-                break :blk responder_pubkey_b64
-            else
-                break :blk initiator_pubkey_b64;
-        };
-        const shared_secret = try sas_kp.ecdh(their_pubkey_b64);
-
-        // HKDF info string per Matrix spec:
-        // "MATRIX_KEY_VERIFICATION_SAS|{initiator_user}|{initiator_device}|{initiator_pubkey}|
-        //  {responder_user}|{responder_device}|{responder_pubkey}|{txn_id}"
-        const info = try std.fmt.allocPrint(
+    ) !bool {
+        return device_verification_messages.verifyCommitment(
             self.allocator,
-            "MATRIX_KEY_VERIFICATION_SAS|{s}|{s}|{s}|{s}|{s}|{s}|{s}",
-            .{
-                initiator_user_id,
-                initiator_device_id,
-                initiator_pubkey_b64,
-                responder_user_id,
-                responder_device_id,
-                responder_pubkey_b64,
-                txn_id,
-            },
+            commitment_b64,
+            responder_pubkey_b64,
+            try session.getCanonicalStartContent(),
         );
-        defer self.allocator.free(info);
-
-        // HKDF-SHA256: extract + expand.
-        // Salt = 32 zero bytes (per spec).
-        const salt = [_]u8{0} ** 32;
-        var prk: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        std.crypto.auth.hmac.sha2.HmacSha256.create(&prk, &shared_secret, &salt);
-
-        // Expand to 6 bytes (42 bits needed for 7 × 6-bit emoji indices).
-        // T(1) = HMAC-SHA256(PRK, info || 0x01)
-        var t1_input = try self.allocator.alloc(u8, info.len + 1);
-        defer self.allocator.free(t1_input);
-        @memcpy(t1_input[0..info.len], info);
-        t1_input[info.len] = 0x01;
-
-        var okm: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        std.crypto.auth.hmac.sha2.HmacSha256.create(&okm, t1_input, &prk);
-
-        // Extract 42 bits (7 × 6-bit emoji indices) from okm[0..5].
-        // Bit layout per Matrix spec: treat the 6 bytes as a big-endian 48-bit integer,
-        // then take 6-bit groups from the MSB.
-        const sas_bytes = okm[0..6];
-        // Pack 6 bytes into a u48 (big-endian).
-        var bits: u64 = 0;
-        for (sas_bytes) |b| {
-            bits = (bits << 8) | b;
-        }
-        // Extract 7 × 6-bit groups from the top 42 bits.
-        var emoji: [7][]const u8 = undefined;
-        var i: usize = 6;
-        while (true) {
-            const idx: u6 = @truncate((bits >> @intCast(i * 6)) & 0x3F);
-            emoji[6 - i] = SAS_EMOJI[idx];
-            if (i == 0) break;
-            i -= 1;
-        }
-        return emoji;
     }
 
     /// Derive a per-field HKDF key and compute HMAC-SHA256(key, message).
@@ -1657,6 +1692,132 @@ pub const DeviceVerification = struct {
         return buf;
     }
 
+    fn calculateVerificationMac(
+        self: *DeviceVerification,
+        mac_method: []const u8,
+        key_bytes: []const u8,
+        message: []const u8,
+    ) ![]u8 {
+        var mac: [std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, message, key_bytes);
+        return device_verification_messages.encodeMacForMethod(self.allocator, mac_method, &mac);
+    }
+
+    fn queryDeviceEd25519Key(
+        self: *DeviceVerification,
+        transport: matrix_client_mod.TransportFn,
+        user_id: []const u8,
+        device_id: []const u8,
+    ) ![]u8 {
+        const url = try std.fmt.allocPrint(
+            self.allocator,
+            "{s}/_matrix/client/v3/keys/query",
+            .{self.homeserver},
+        );
+        defer self.allocator.free(url);
+
+        const request_body = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"device_keys\":{{\"{s}\":[\"{s}\"]}}}}",
+            .{ user_id, device_id },
+        );
+        defer self.allocator.free(request_body);
+
+        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
+        defer self.allocator.free(auth_header);
+        var headers = [_][2][]const u8{
+            .{ "Content-Type", "application/json" },
+            .{ "Authorization", auth_header },
+        };
+
+        const resp = try transport(self.allocator, .{
+            .method = "POST",
+            .url = url,
+            .body = request_body,
+            .headers = &headers,
+        });
+        defer self.allocator.free(resp.body);
+        if (resp.status != 200) return error.DeviceKeysQueryFailed;
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{});
+        defer parsed.deinit();
+
+        const device_keys = (parsed.value.object.get("device_keys") orelse return error.MissingDeviceKeys).object;
+        const user_devices = (device_keys.get(user_id) orelse return error.MissingUserDeviceKeys).object;
+        const device_entry = (user_devices.get(device_id) orelse return error.MissingDeviceKeyEntry).object;
+        const keys = (device_entry.get("keys") orelse return error.MissingDeviceKeyMap).object;
+        const key_field = try std.fmt.allocPrint(self.allocator, "ed25519:{s}", .{device_id});
+        defer self.allocator.free(key_field);
+        const ed25519 = (keys.get(key_field) orelse return error.MissingEd25519Key).string;
+        return try self.allocator.dupe(u8, ed25519);
+    }
+
+    fn verifyReceivedMac(
+        self: *DeviceVerification,
+        transport: matrix_client_mod.TransportFn,
+        mac_content: []const u8,
+        mac_method: []const u8,
+        sas_kp: *olm_mod.SasKeyPair,
+        their_pubkey_b64: []const u8,
+        their_user_id: []const u8,
+        their_device_id: []const u8,
+        initiator_user_id: []const u8,
+        initiator_device_id: []const u8,
+        responder_user_id: []const u8,
+        responder_device_id: []const u8,
+        txn_id: []const u8,
+    ) !bool {
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, mac_content, .{});
+        defer parsed.deinit();
+
+        const root = parsed.value.object;
+        const keys_mac = (root.get("keys") orelse return error.InvalidMacPayload).string;
+        const mac_map = (root.get("mac") orelse return error.InvalidMacPayload).object;
+
+        const remote_key_id = try std.fmt.allocPrint(self.allocator, "ed25519:{s}", .{their_device_id});
+        defer self.allocator.free(remote_key_id);
+
+        const remote_key_mac = switch (mac_map.get(remote_key_id) orelse return error.InvalidMacPayload) {
+            .string => |value| value,
+            else => return error.InvalidMacPayload,
+        };
+
+        const remote_ed25519 = try self.queryDeviceEd25519Key(
+            transport,
+            their_user_id,
+            their_device_id,
+        );
+        defer self.allocator.free(remote_ed25519);
+
+        const mac_info_key = try std.fmt.allocPrint(
+            self.allocator,
+            "MATRIX_KEY_VERIFICATION_MAC{s}{s}{s}{s}{s}{s}",
+            .{ initiator_user_id, initiator_device_id, responder_user_id, responder_device_id, txn_id, remote_key_id },
+        );
+        defer self.allocator.free(mac_info_key);
+
+        const per_key_mac_key = try self.deriveHkdfKey(sas_kp, their_pubkey_b64, txn_id, mac_info_key);
+        defer self.allocator.free(per_key_mac_key);
+
+        const expected_remote_key_mac = try self.calculateVerificationMac(mac_method, per_key_mac_key, remote_ed25519);
+        defer self.allocator.free(expected_remote_key_mac);
+        if (!std.mem.eql(u8, expected_remote_key_mac, remote_key_mac)) return false;
+
+        const mac_info_key_ids = try std.fmt.allocPrint(
+            self.allocator,
+            "MATRIX_KEY_VERIFICATION_MAC{s}{s}{s}{s}{s}KEY_IDS",
+            .{ initiator_user_id, initiator_device_id, responder_user_id, responder_device_id, txn_id },
+        );
+        defer self.allocator.free(mac_info_key_ids);
+
+        const key_ids_mac_key = try self.deriveHkdfKey(sas_kp, their_pubkey_b64, txn_id, mac_info_key_ids);
+        defer self.allocator.free(key_ids_mac_key);
+
+        const expected_keys_mac = try self.calculateVerificationMac(mac_method, key_ids_mac_key, remote_key_id);
+        defer self.allocator.free(expected_keys_mac);
+        return std.mem.eql(u8, expected_keys_mac, keys_mac);
+    }
+
     /// Extract a string field from a JSON object string.
     /// Returns an owned copy of the value. Returns error if not found.
     fn extractStringField(self: *DeviceVerification, json: []const u8, field: []const u8) ![]u8 {
@@ -1677,6 +1838,99 @@ pub const DeviceVerification = struct {
         return self.pollSyncForToDevice(transport, event_type, txn_id, timeout_ms);
     }
 
+    const MacWaitResult = struct {
+        mac_content: []u8,
+        peer_done_received: bool,
+    };
+
+    fn waitForMacEvent(
+        self: *DeviceVerification,
+        transport: matrix_client_mod.TransportFn,
+        txn_id: []const u8,
+        timeout_ms: u64,
+    ) !?MacWaitResult {
+        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
+        defer self.allocator.free(auth_header);
+        var headers = [_][2][]const u8{.{ "Authorization", auth_header }};
+
+        const deadline_ms: u64 = @intCast(std.time.milliTimestamp() + @as(i64, @intCast(timeout_ms)));
+        var since: ?[]u8 = null;
+        defer if (since) |s| self.allocator.free(s);
+
+        while (@as(u64, @intCast(std.time.milliTimestamp())) < deadline_ms) {
+            const url = if (since) |s|
+                try std.fmt.allocPrint(self.allocator, "{s}/_matrix/client/v3/sync?timeout=5000&since={s}", .{ self.homeserver, s })
+            else
+                try std.fmt.allocPrint(self.allocator, "{s}/_matrix/client/v3/sync?timeout=5000", .{self.homeserver});
+            defer self.allocator.free(url);
+
+            const resp = transport(self.allocator, .{
+                .method = "GET",
+                .url = url,
+                .headers = &headers,
+            }) catch |err| {
+                std.log.warn("waitForMacEvent: sync failed: {}", .{err});
+                std.Thread.sleep(2 * std.time.ns_per_s);
+                continue;
+            };
+            defer self.allocator.free(resp.body);
+
+            if (resp.status != 200) {
+                std.log.warn("waitForMacEvent: sync returned {d}", .{resp.status});
+                std.Thread.sleep(2 * std.time.ns_per_s);
+                continue;
+            }
+
+            const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{}) catch {
+                std.Thread.sleep(2 * std.time.ns_per_s);
+                continue;
+            };
+            defer parsed.deinit();
+
+            if (parsed.value.object.get("next_batch")) |nb| {
+                if (since) |s| self.allocator.free(s);
+                since = try self.allocator.dupe(u8, nb.string);
+            }
+
+            const to_device = parsed.value.object.get("to_device") orelse continue;
+            const events = to_device.object.get("events") orelse continue;
+
+            var mac_content: ?[]u8 = null;
+            var peer_done_received = false;
+
+            for (events.array.items) |ev| {
+                const ev_type = ev.object.get("type") orelse continue;
+                const content = ev.object.get("content") orelse continue;
+                const ev_txn = content.object.get("transaction_id") orelse continue;
+                if (!std.mem.eql(u8, ev_txn.string, txn_id)) continue;
+
+                if (std.mem.eql(u8, ev_type.string, "m.key.verification.cancel")) {
+                    if (mac_content) |owned| self.allocator.free(owned);
+                    return error.VerificationCancelled;
+                }
+                if (std.mem.eql(u8, ev_type.string, "m.key.verification.done")) {
+                    if (mac_content == null) return error.VerificationDoneBeforeMac;
+                    peer_done_received = true;
+                    continue;
+                }
+                if (!std.mem.eql(u8, ev_type.string, "m.key.verification.mac")) continue;
+
+                if (mac_content == null) {
+                    mac_content = try std.json.Stringify.valueAlloc(self.allocator, content, .{});
+                }
+            }
+
+            if (mac_content) |owned| {
+                return .{
+                    .mac_content = owned,
+                    .peer_done_received = peer_done_received,
+                };
+            }
+        }
+
+        return null;
+    }
+
     fn displayQRCode(_: *DeviceVerification, qr_data: []const u8) !void {
         var stdout_buf: [1024]u8 = undefined;
         var bw = std.fs.File.stdout().writer(&stdout_buf);
@@ -1693,6 +1947,49 @@ pub const DeviceVerification = struct {
         try w.print("\n", .{});
         try w.print("Scan this QR code with your Element/Matrix client\n", .{});
         try w.print("Data: {s}\n", .{qr_data});
+        try w.flush();
+    }
+
+    fn displayNegotiatedSAS(
+        self: *DeviceVerification,
+        short_authentication_string: []const u8,
+        shared_secret: *const [32]u8,
+        initiator_pubkey_b64: []const u8,
+        responder_pubkey_b64: []const u8,
+        initiator_user_id: []const u8,
+        initiator_device_id: []const u8,
+        responder_user_id: []const u8,
+        responder_device_id: []const u8,
+        txn_id: []const u8,
+        emoji: [7][]const u8,
+    ) !void {
+        if (std.mem.eql(u8, short_authentication_string, "emoji")) {
+            return self.displayEmojiSAS(emoji);
+        }
+        if (!std.mem.eql(u8, short_authentication_string, "decimal")) {
+            return error.NoSupportedShortAuthenticationString;
+        }
+
+        const decimal = try device_verification_messages.deriveDecimal(self.allocator, .{
+            .shared_secret = shared_secret[0..],
+            .initiator_user_id = initiator_user_id,
+            .initiator_device_id = initiator_device_id,
+            .initiator_pubkey_b64 = initiator_pubkey_b64,
+            .responder_user_id = responder_user_id,
+            .responder_device_id = responder_device_id,
+            .responder_pubkey_b64 = responder_pubkey_b64,
+            .transaction_id = txn_id,
+        });
+
+        var stdout_buf: [512]u8 = undefined;
+        var bw = std.fs.File.stdout().writer(&stdout_buf);
+        const w = &bw.interface;
+        try w.print("\n", .{});
+        try w.print("=== VERIFY THESE NUMBERS MATCH ON YOUR OTHER DEVICE ===\n", .{});
+        try w.print("\n", .{});
+        try w.print("  {d}  {d}  {d}\n", .{ decimal.first, decimal.second, decimal.third });
+        try w.print("\n", .{});
+        try w.print("Do the numbers match? [y/n]: ", .{});
         try w.flush();
     }
 
@@ -2412,6 +2709,8 @@ pub const DeviceVerification = struct {
     }
 
     fn promptUserConfirmation(_: *DeviceVerification) !bool {
+        if (builtin.is_test) return true;
+
         var buf: [8]u8 = undefined;
         const stdin = std.fs.File.stdin();
         var pos: usize = 0;
@@ -2482,6 +2781,7 @@ test "checkStatus returns false when device has only self-signature" {
         "tok",
         "OUR_DEV",
         "@alice:example.com",
+        false,
     );
     const result = try dv.checkStatus(mockKeysQuery);
     try std.testing.expect(!result);
@@ -2496,6 +2796,7 @@ test "checkStatus returns true when device has cross-signing signature" {
         "tok",
         "OTHER_DEV",
         "@alice:example.com",
+        false,
     );
     const result = try dv.checkStatus(mockKeysQuery);
     try std.testing.expect(result);
@@ -2510,6 +2811,7 @@ test "checkStatus returns false when device is absent from keys/query" {
         "tok",
         "ABSENT_DEV",
         "@alice:example.com",
+        false,
     );
     const result = try dv.checkStatus(mockKeysQuery);
     try std.testing.expect(!result);
@@ -2546,6 +2848,7 @@ test "uploadDeviceKeys sends well-formed keys/upload request" {
         "tok",
         "TESTDEV",
         "@alice:example.com",
+        false,
     );
     defer dv.deinit();
     const account = try olm_mod.OlmAccount.init(allocator);
@@ -2553,30 +2856,571 @@ test "uploadDeviceKeys sends well-formed keys/upload request" {
     try dv.uploadDeviceKeys(mockKeysUpload, account);
 }
 
-test "parseSASParameters extracts values from Element Web start message" {
+const CapturedSend = struct {
+    url: []u8,
+    body: []u8,
+};
+
+fn extractEventContentFieldForTest(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    field: []const u8,
+) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+
+    const messages = (parsed.value.object.get("messages") orelse return error.MissingMessages).object;
+    var user_iter = messages.iterator();
+    const user_entry = user_iter.next() orelse return error.MissingMessages;
+    const devices = user_entry.value_ptr.object;
+    var device_iter = devices.iterator();
+    const device_entry = device_iter.next() orelse return error.MissingMessages;
+    const content = device_entry.value_ptr.object;
+    const value = switch (content.get(field) orelse return error.MissingField) {
+        .string => |string| string,
+        else => return error.InvalidJsonType,
+    };
+    return try allocator.dupe(u8, value);
+}
+
+fn buildVerificationMacContentForTest(
+    allocator: std.mem.Allocator,
+    sender_sas_kp: *olm_mod.SasKeyPair,
+    their_pubkey_b64: []const u8,
+    mac_method: []const u8,
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+    sender_ed25519: []const u8,
+    other_user_id: []const u8,
+    other_device_id: []const u8,
+    txn_id: []const u8,
+) ![]u8 {
+    var dv = DeviceVerification.init(
+        allocator,
+        "https://example.com",
+        "token",
+        sender_device_id,
+        sender_user_id,
+        false,
+    );
+    defer dv.deinit();
+
+    const key_id = try std.fmt.allocPrint(allocator, "ed25519:{s}", .{sender_device_id});
+    defer allocator.free(key_id);
+
+    const mac_info_key = try std.fmt.allocPrint(
+        allocator,
+        "MATRIX_KEY_VERIFICATION_MAC{s}{s}{s}{s}{s}{s}",
+        .{ sender_user_id, sender_device_id, other_user_id, other_device_id, txn_id, key_id },
+    );
+    defer allocator.free(mac_info_key);
+
+    const per_key_mac_key = try dv.deriveHkdfKey(sender_sas_kp, their_pubkey_b64, txn_id, mac_info_key);
+    defer allocator.free(per_key_mac_key);
+
+    const key_mac_b64 = try dv.calculateVerificationMac(mac_method, per_key_mac_key, sender_ed25519);
+    defer allocator.free(key_mac_b64);
+
+    const mac_info_key_ids = try std.fmt.allocPrint(
+        allocator,
+        "MATRIX_KEY_VERIFICATION_MAC{s}{s}{s}{s}{s}KEY_IDS",
+        .{ sender_user_id, sender_device_id, other_user_id, other_device_id, txn_id },
+    );
+    defer allocator.free(mac_info_key_ids);
+
+    const key_ids_mac_key = try dv.deriveHkdfKey(sender_sas_kp, their_pubkey_b64, txn_id, mac_info_key_ids);
+    defer allocator.free(key_ids_mac_key);
+
+    const keys_mac = try dv.calculateVerificationMac(mac_method, key_ids_mac_key, key_id);
+    defer allocator.free(keys_mac);
+
+    return try std.fmt.allocPrint(
+        allocator,
+        "{{\"keys\":\"{s}\",\"mac\":{{\"{s}\":\"{s}\"}},\"transaction_id\":\"{s}\"}}",
+        .{ keys_mac, key_id, key_mac_b64, txn_id },
+    );
+}
+
+const ResponderTransportState = struct {
+    allocator: std.mem.Allocator,
+    expected_txn_id: []const u8,
+    initiator_sas: *olm_mod.SasKeyPair,
+    initiator_pubkey_b64: []const u8,
+    initiator_ed25519: []const u8,
+    responder_pubkey_b64: ?[]u8 = null,
+    combine_mac_and_done: bool = false,
+    sync_step: usize = 0,
+    sends: std.ArrayListUnmanaged(CapturedSend) = .empty,
+
+    fn deinit(self: *ResponderTransportState) void {
+        if (self.responder_pubkey_b64) |value| self.allocator.free(value);
+        for (self.sends.items) |send| {
+            self.allocator.free(send.url);
+            self.allocator.free(send.body);
+        }
+        self.sends.deinit(self.allocator);
+    }
+};
+
+var responder_transport_state: ?*ResponderTransportState = null;
+
+fn responderTransportMock(
+    allocator: std.mem.Allocator,
+    req: matrix_client_mod.HttpRequest,
+) anyerror!matrix_client_mod.HttpResponse {
+    const state = responder_transport_state orelse return error.MissingResponderTransportState;
+
+    if (std.mem.eql(u8, req.method, "POST") and std.mem.indexOf(u8, req.url, "keys/query") != null) {
+        const body = try std.fmt.allocPrint(
+            allocator,
+            "{{\"device_keys\":{{\"@user:example.com\":{{\"OTHER_DEV\":{{\"keys\":{{\"ed25519:OTHER_DEV\":\"{s}\"}}}}}}}}}}",
+            .{state.initiator_ed25519},
+        );
+        return .{
+            .status = 200,
+            .body = body,
+        };
+    }
+
+    if (std.mem.eql(u8, req.method, "PUT")) {
+        try state.sends.append(state.allocator, .{
+            .url = try state.allocator.dupe(u8, req.url),
+            .body = try state.allocator.dupe(u8, req.body.?),
+        });
+        if (std.mem.indexOf(u8, req.url, "m.key.verification.key") != null) {
+            if (state.responder_pubkey_b64) |old| state.allocator.free(old);
+            state.responder_pubkey_b64 = try extractEventContentFieldForTest(state.allocator, req.body.?, "key");
+        }
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{}"),
+        };
+    }
+
+    if (std.mem.eql(u8, req.method, "GET")) {
+        const body = switch (state.sync_step) {
+            0 => try std.fmt.allocPrint(
+                allocator,
+                "{{\"next_batch\":\"step-0\",\"to_device\":{{\"events\":[{{\"type\":\"m.key.verification.key\",\"content\":{{\"key\":\"{s}\",\"transaction_id\":\"{s}\"}}}}]}}}}",
+                .{ state.initiator_pubkey_b64, state.expected_txn_id },
+            ),
+            1 => blk: {
+                const responder_pubkey_b64 = state.responder_pubkey_b64 orelse return error.MissingResponderPubkey;
+                const mac_content = try buildVerificationMacContentForTest(
+                    allocator,
+                    state.initiator_sas,
+                    responder_pubkey_b64,
+                    "hkdf-hmac-sha256.v2",
+                    "@user:example.com",
+                    "OTHER_DEV",
+                    state.initiator_ed25519,
+                    "@user:example.com",
+                    "OUR_DEV",
+                    state.expected_txn_id,
+                );
+                defer allocator.free(mac_content);
+
+                if (state.combine_mac_and_done) {
+                    break :blk try std.fmt.allocPrint(
+                        allocator,
+                        "{{\"next_batch\":\"step-1\",\"to_device\":{{\"events\":[{{\"type\":\"m.key.verification.mac\",\"content\":{s}}},{{\"type\":\"m.key.verification.done\",\"content\":{{\"transaction_id\":\"{s}\"}}}}]}}}}",
+                        .{ mac_content, state.expected_txn_id },
+                    );
+                }
+
+                break :blk try std.fmt.allocPrint(
+                    allocator,
+                    "{{\"next_batch\":\"step-1\",\"to_device\":{{\"events\":[{{\"type\":\"m.key.verification.mac\",\"content\":{s}}}]}}}}",
+                    .{mac_content},
+                );
+            },
+            else => try std.fmt.allocPrint(
+                allocator,
+                "{{\"next_batch\":\"step-2\",\"to_device\":{{\"events\":[{{\"type\":\"m.key.verification.done\",\"content\":{{\"transaction_id\":\"{s}\"}}}}]}}}}",
+                .{state.expected_txn_id},
+            ),
+        };
+        state.sync_step += 1;
+        return .{
+            .status = 200,
+            .body = body,
+        };
+    }
+
+    return .{
+        .status = 404,
+        .body = try allocator.dupe(u8, "not found"),
+    };
+}
+
+const CancelTransportState = struct {
+    allocator: std.mem.Allocator,
+    txn_id: []const u8,
+};
+
+var cancel_transport_state: ?*CancelTransportState = null;
+
+fn cancelTransportMock(
+    allocator: std.mem.Allocator,
+    req: matrix_client_mod.HttpRequest,
+) anyerror!matrix_client_mod.HttpResponse {
+    _ = req;
+    const state = cancel_transport_state orelse return error.MissingCancelTransportState;
+    const body = try std.fmt.allocPrint(
+        allocator,
+        "{{\"next_batch\":\"cancel-step\",\"to_device\":{{\"events\":[{{\"type\":\"m.key.verification.cancel\",\"content\":{{\"code\":\"m.user\",\"reason\":\"User cancelled\",\"transaction_id\":\"{s}\"}}}}]}}}}",
+        .{state.txn_id},
+    );
+    return .{
+        .status = 200,
+        .body = body,
+    };
+}
+
+const BadMacResponderTransportState = struct {
+    allocator: std.mem.Allocator,
+    expected_txn_id: []const u8,
+    initiator_pubkey_b64: []const u8,
+    sync_step: usize = 0,
+    sends: std.ArrayListUnmanaged(CapturedSend) = .empty,
+
+    fn deinit(self: *BadMacResponderTransportState) void {
+        for (self.sends.items) |send| {
+            self.allocator.free(send.url);
+            self.allocator.free(send.body);
+        }
+        self.sends.deinit(self.allocator);
+    }
+};
+
+var bad_mac_responder_transport_state: ?*BadMacResponderTransportState = null;
+
+fn badMacResponderTransportMock(
+    allocator: std.mem.Allocator,
+    req: matrix_client_mod.HttpRequest,
+) anyerror!matrix_client_mod.HttpResponse {
+    const state = bad_mac_responder_transport_state orelse return error.MissingResponderTransportState;
+
+    if (std.mem.eql(u8, req.method, "PUT")) {
+        try state.sends.append(state.allocator, .{
+            .url = try state.allocator.dupe(u8, req.url),
+            .body = try state.allocator.dupe(u8, req.body.?),
+        });
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{}"),
+        };
+    }
+
+    if (std.mem.eql(u8, req.method, "GET")) {
+        const body = switch (state.sync_step) {
+            0 => try std.fmt.allocPrint(
+                allocator,
+                "{{\"next_batch\":\"step-0\",\"to_device\":{{\"events\":[{{\"type\":\"m.key.verification.key\",\"content\":{{\"key\":\"{s}\",\"transaction_id\":\"{s}\"}}}}]}}}}",
+                .{ state.initiator_pubkey_b64, state.expected_txn_id },
+            ),
+            1 => try std.fmt.allocPrint(
+                allocator,
+                "{{\"next_batch\":\"step-1\",\"to_device\":{{\"events\":[{{\"type\":\"m.key.verification.mac\",\"content\":{{\"transaction_id\":\"{s}\"}}}}]}}}}",
+                .{state.expected_txn_id},
+            ),
+            else => try std.fmt.allocPrint(
+                allocator,
+                "{{\"next_batch\":\"step-2\",\"to_device\":{{\"events\":[{{\"type\":\"m.key.verification.done\",\"content\":{{\"transaction_id\":\"{s}\"}}}}]}}}}",
+                .{state.expected_txn_id},
+            ),
+        };
+        state.sync_step += 1;
+        return .{
+            .status = 200,
+            .body = body,
+        };
+    }
+
+    return .{
+        .status = 404,
+        .body = try allocator.dupe(u8, "not found"),
+    };
+}
+
+test "responder path uses initiator transaction id across accept key mac and done" {
     const allocator = std.testing.allocator;
 
-    // Sample start message from Element Web
+    var dv = DeviceVerification.init(
+        allocator,
+        "https://example.com",
+        "token",
+        "OUR_DEV",
+        "@user:example.com",
+        false,
+    );
+    defer dv.deinit();
+    dv.ed25519_pubkey = try allocator.dupe(u8, "our-ed25519-pubkey");
+
+    var initiator_sas = olm_mod.SasKeyPair.generate();
+    const initiator_pubkey_b64 = try initiator_sas.publicKeyBase64(allocator);
+    defer allocator.free(initiator_pubkey_b64);
+
+    var transport_state = ResponderTransportState{
+        .allocator = allocator,
+        .expected_txn_id = "initiator-txn",
+        .initiator_sas = &initiator_sas,
+        .initiator_pubkey_b64 = initiator_pubkey_b64,
+        .initiator_ed25519 = "remote-ed25519-pubkey",
+    };
+    defer transport_state.deinit();
+
+    responder_transport_state = &transport_state;
+    defer responder_transport_state = null;
+
+    const start_content = try device_verification_messages.buildCanonicalStartContent(allocator, .{
+        .from_device = "OTHER_DEV",
+        .transaction_id = transport_state.expected_txn_id,
+    });
+    defer allocator.free(start_content);
+
+    var session = device_verification_session.VerificationSession.init(
+        allocator,
+        dv.user_id,
+        dv.device_id,
+    );
+    defer session.deinit();
+
+    var stdout_buf: [512]u8 = undefined;
+    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    const result = try dv.handleEmojiResponder(
+        responderTransportMock,
+        "OTHER_DEV",
+        start_content,
+        &session,
+        &bw.interface,
+    );
+
+    try std.testing.expect(result.success);
+    try std.testing.expectEqual(@as(?VerificationMethod, .emoji), result.method_used);
+    try std.testing.expectEqual(@as(usize, 4), transport_state.sends.items.len);
+
+    for (transport_state.sends.items) |send| {
+        try std.testing.expect(std.mem.indexOf(u8, send.url, "initiator-txn") != null);
+        try std.testing.expect(std.mem.indexOf(u8, send.body, "\"transaction_id\":\"initiator-txn\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, send.url, "request-txn") == null);
+        try std.testing.expect(std.mem.indexOf(u8, send.body, "\"transaction_id\":\"request-txn\"") == null);
+    }
+}
+
+test "responder path accepts mac and done in the same sync batch" {
+    const allocator = std.testing.allocator;
+
+    var dv = DeviceVerification.init(
+        allocator,
+        "https://example.com",
+        "token",
+        "OUR_DEV",
+        "@user:example.com",
+        false,
+    );
+    defer dv.deinit();
+    dv.ed25519_pubkey = try allocator.dupe(u8, "our-ed25519-pubkey");
+
+    var initiator_sas = olm_mod.SasKeyPair.generate();
+    const initiator_pubkey_b64 = try initiator_sas.publicKeyBase64(allocator);
+    defer allocator.free(initiator_pubkey_b64);
+
+    var transport_state = ResponderTransportState{
+        .allocator = allocator,
+        .expected_txn_id = "initiator-txn",
+        .initiator_sas = &initiator_sas,
+        .initiator_pubkey_b64 = initiator_pubkey_b64,
+        .initiator_ed25519 = "remote-ed25519-pubkey",
+        .combine_mac_and_done = true,
+    };
+    defer transport_state.deinit();
+
+    responder_transport_state = &transport_state;
+    defer responder_transport_state = null;
+
+    const start_content = try device_verification_messages.buildCanonicalStartContent(allocator, .{
+        .from_device = "OTHER_DEV",
+        .transaction_id = transport_state.expected_txn_id,
+    });
+    defer allocator.free(start_content);
+
+    var session = device_verification_session.VerificationSession.init(
+        allocator,
+        dv.user_id,
+        dv.device_id,
+    );
+    defer session.deinit();
+
+    var stdout_buf: [512]u8 = undefined;
+    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    const result = try dv.handleEmojiResponder(
+        responderTransportMock,
+        "OTHER_DEV",
+        start_content,
+        &session,
+        &bw.interface,
+    );
+
+    try std.testing.expect(result.success);
+    try std.testing.expectEqual(device_verification_session.SessionState.done, session.state);
+    try std.testing.expectEqual(@as(usize, 4), transport_state.sends.items.len);
+}
+
+test "waitForEvent returns cancellation instead of timing out" {
+    const allocator = std.testing.allocator;
+
+    var dv = DeviceVerification.init(
+        allocator,
+        "https://example.com",
+        "token",
+        "OUR_DEV",
+        "@user:example.com",
+        false,
+    );
+    defer dv.deinit();
+
+    var transport_state = CancelTransportState{
+        .allocator = allocator,
+        .txn_id = "cancel-txn",
+    };
+    _ = transport_state.allocator;
+
+    cancel_transport_state = &transport_state;
+    defer cancel_transport_state = null;
+
+    try std.testing.expectError(
+        error.VerificationCancelled,
+        dv.waitForEvent(cancelTransportMock, "m.key.verification.mac", "cancel-txn", 10),
+    );
+}
+
+test "responder path rejects malformed mac payload before done" {
+    const allocator = std.testing.allocator;
+
+    var dv = DeviceVerification.init(
+        allocator,
+        "https://example.com",
+        "token",
+        "OUR_DEV",
+        "@user:example.com",
+        false,
+    );
+    defer dv.deinit();
+    dv.ed25519_pubkey = try allocator.dupe(u8, "our-ed25519-pubkey");
+
+    var initiator_sas = olm_mod.SasKeyPair.generate();
+    const initiator_pubkey_b64 = try initiator_sas.publicKeyBase64(allocator);
+    defer allocator.free(initiator_pubkey_b64);
+
+    var transport_state = BadMacResponderTransportState{
+        .allocator = allocator,
+        .expected_txn_id = "initiator-txn",
+        .initiator_pubkey_b64 = initiator_pubkey_b64,
+    };
+    defer transport_state.deinit();
+
+    bad_mac_responder_transport_state = &transport_state;
+    defer bad_mac_responder_transport_state = null;
+
+    const start_content = try device_verification_messages.buildCanonicalStartContent(allocator, .{
+        .from_device = "OTHER_DEV",
+        .transaction_id = transport_state.expected_txn_id,
+    });
+    defer allocator.free(start_content);
+
+    var session = device_verification_session.VerificationSession.init(
+        allocator,
+        dv.user_id,
+        dv.device_id,
+    );
+    defer session.deinit();
+
+    var stdout_buf: [512]u8 = undefined;
+    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    try std.testing.expectError(
+        error.InvalidMacPayload,
+        dv.handleEmojiResponder(
+            badMacResponderTransportMock,
+            "OTHER_DEV",
+            start_content,
+            &session,
+            &bw.interface,
+        ),
+    );
+
+    try std.testing.expectEqual(@as(usize, 3), transport_state.sends.items.len);
+}
+
+test "canonical start content is reused for commitment verification" {
+    const allocator = std.testing.allocator;
+
+    var dv = DeviceVerification.init(
+        allocator,
+        "https://example.com",
+        "token",
+        "OUR_DEV",
+        "@user:example.com",
+        false,
+    );
+    defer dv.deinit();
+
+    var session = device_verification_session.VerificationSession.init(
+        allocator,
+        dv.user_id,
+        dv.device_id,
+    );
+    defer session.deinit();
+
+    try session.noteRequestSent("txn-init", "OTHER_DEV");
+    try session.noteReadyReceived("txn-init", "OTHER_DEV");
+    try session.noteStartSent("txn-init");
+
+    const canonical_start_content = try device_verification_messages.buildCanonicalStartContent(allocator, .{
+        .from_device = dv.device_id,
+        .transaction_id = "txn-init",
+    });
+    defer allocator.free(canonical_start_content);
+    try session.captureCanonicalStartContent("txn-init", canonical_start_content);
+
+    var responder_sas = olm_mod.SasKeyPair.generate();
+    const responder_pubkey_b64 = try responder_sas.publicKeyBase64(allocator);
+    defer allocator.free(responder_pubkey_b64);
+
+    const commitment = try device_verification_messages.calculateCommitment(
+        allocator,
+        responder_pubkey_b64,
+        canonical_start_content,
+    );
+    defer allocator.free(commitment);
+
+    try std.testing.expect(try dv.verifySessionCommitment(&session, commitment, responder_pubkey_b64));
+
+    const reordered_start_content =
+        "{\"from_device\":\"OUR_DEV\",\"hashes\":[\"sha256\"],\"key_agreement_protocols\":[\"curve25519-hkdf-sha256\"],\"message_authentication_codes\":[\"hkdf-hmac-sha256.v2\",\"hkdf-hmac-sha256\"],\"method\":\"m.sas.v1\",\"short_authentication_string\":[\"emoji\",\"decimal\"],\"transaction_id\":\"txn-init\"}";
+    try std.testing.expect(!(try device_verification_messages.verifyCommitment(
+        allocator,
+        commitment,
+        responder_pubkey_b64,
+        reordered_start_content,
+    )));
+}
+
+test "start parameter negotiation selects supported hash protocol mac and sas" {
+    const allocator = std.testing.allocator;
+
     const start_content =
         \\{"from_device":"anpFGWJwjE",
-        \\"hashes":["sha256"],
-        \\"key_agreement_protocols":["curve25519-hkdf-sha256"],
-        \\"message_authentication_codes":["hkdf-hmac-sha256","hkdf-hmac-sha256.v2","org.matrix.msc3783.hkdf-hmac-sha256"],
+        \\"hashes":["sha512","sha256"],
+        \\"key_agreement_protocols":["curve448-hkdf-sha512","curve25519-hkdf-sha256"],
+        \\"message_authentication_codes":["unsupported","hkdf-hmac-sha256","hkdf-hmac-sha256.v2"],
         \\"method":"m.sas.v1",
         \\"short_authentication_string":["decimal","emoji"],
         \\"transaction_id":"test-txn-id"}
     ;
 
-    var dv = DeviceVerification.init(allocator, "https://example.com", "token", "DEV1", "@user:example.com");
-    defer dv.deinit();
-
-    const params = try dv.parseSASParameters(start_content);
-    defer {
-        allocator.free(params.hash);
-        allocator.free(params.key_agreement_protocol);
-        allocator.free(params.message_authentication_code);
-        allocator.free(params.short_authentication_string);
-    }
+    var params = try device_verification_messages.parseAndSelectStartParameters(allocator, start_content);
+    defer params.deinit(allocator);
 
     try std.testing.expectEqualStrings("sha256", params.hash);
     try std.testing.expectEqualStrings("curve25519-hkdf-sha256", params.key_agreement_protocol);

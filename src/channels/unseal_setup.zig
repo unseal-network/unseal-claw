@@ -64,6 +64,8 @@ pub const SetupConfig = struct {
     transport: TransportFn = stdTransport,
     /// Enable HTTP debug logging for all Matrix API requests.
     debug_http: bool = false,
+    /// Enable verification debug logging for the SAS flow.
+    debug_verify: bool = false,
 };
 
 // ---------------------------------------------------------------------------
@@ -1049,6 +1051,7 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
         creds.access_token,
         creds.device_id,
         creds.user_id,
+        cfg.debug_verify,
     );
     defer verification.deinit();
 
@@ -1105,6 +1108,7 @@ pub fn runVerificationIfNeeded(
     transport_fn: matrix_client_mod.TransportFn,
     creds: Credentials,
     credentials_path: []const u8,
+    debug_verify: bool,
 ) !void {
     const transport = matrix_client_mod.wrapTransport(transport_fn);
 
@@ -1121,6 +1125,7 @@ pub fn runVerificationIfNeeded(
         creds.access_token,
         creds.device_id,
         creds.user_id,
+        debug_verify,
     );
     defer verification.deinit();
 

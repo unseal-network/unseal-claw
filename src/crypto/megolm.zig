@@ -64,6 +64,35 @@ pub const MegolmOutboundSession = struct {
         return c.olm_outbound_group_session_message_index(self.ptr);
     }
 
+    pub fn pickle(self: MegolmOutboundSession, allocator: std.mem.Allocator, key: []const u8) ![]u8 {
+        const len = c.olm_pickle_outbound_group_session_length(self.ptr);
+        const buf = try allocator.alloc(u8, len);
+        errdefer allocator.free(buf);
+        const rc = c.olm_pickle_outbound_group_session(self.ptr, key.ptr, key.len, buf.ptr, len);
+        if (rc == c.olm_error()) return MegolmError.MegolmPickleFailed;
+        return buf;
+    }
+
+    pub fn fromPickle(
+        allocator: std.mem.Allocator,
+        pickled: []const u8,
+        key: []const u8,
+    ) !MegolmOutboundSession {
+        const size = c.olm_outbound_group_session_size();
+        const backing = try allocator.alloc(u8, size);
+        errdefer allocator.free(backing);
+        const ptr: *c.OlmOutboundGroupSession = @ptrCast(@alignCast(backing.ptr));
+        _ = c.olm_outbound_group_session(ptr);
+
+        // olm_unpickle_outbound_group_session mutates the pickled buffer — work on a copy.
+        const pickled_copy = try allocator.dupe(u8, pickled);
+        defer allocator.free(pickled_copy);
+
+        const rc = c.olm_unpickle_outbound_group_session(ptr, key.ptr, key.len, pickled_copy.ptr, pickled_copy.len);
+        if (rc == c.olm_error()) return MegolmError.MegolmUnpickleFailed;
+        return MegolmOutboundSession{ .ptr = ptr, .backing = backing };
+    }
+
     /// Encrypt plaintext. Returns allocated ciphertext.
     pub fn encrypt(self: MegolmOutboundSession, allocator: std.mem.Allocator, plaintext: []const u8) ![]u8 {
         const cipher_len = c.olm_group_encrypt_message_length(self.ptr, plaintext.len);
@@ -139,6 +168,35 @@ pub const MegolmInboundSession = struct {
         const rc = c.olm_inbound_group_session_id(self.ptr, buf.ptr, len);
         if (rc == c.olm_error()) return MegolmError.MegolmInitFailed;
         return buf;
+    }
+
+    pub fn pickle(self: MegolmInboundSession, allocator: std.mem.Allocator, key: []const u8) ![]u8 {
+        const len = c.olm_pickle_inbound_group_session_length(self.ptr);
+        const buf = try allocator.alloc(u8, len);
+        errdefer allocator.free(buf);
+        const rc = c.olm_pickle_inbound_group_session(self.ptr, key.ptr, key.len, buf.ptr, len);
+        if (rc == c.olm_error()) return MegolmError.MegolmPickleFailed;
+        return buf;
+    }
+
+    pub fn fromPickle(
+        allocator: std.mem.Allocator,
+        pickled: []const u8,
+        key: []const u8,
+    ) !MegolmInboundSession {
+        const size = c.olm_inbound_group_session_size();
+        const backing = try allocator.alloc(u8, size);
+        errdefer allocator.free(backing);
+        const ptr: *c.OlmInboundGroupSession = @ptrCast(@alignCast(backing.ptr));
+        _ = c.olm_inbound_group_session(ptr);
+
+        // olm_unpickle_inbound_group_session mutates the pickled buffer — work on a copy.
+        const pickled_copy = try allocator.dupe(u8, pickled);
+        defer allocator.free(pickled_copy);
+
+        const rc = c.olm_unpickle_inbound_group_session(ptr, key.ptr, key.len, pickled_copy.ptr, pickled_copy.len);
+        if (rc == c.olm_error()) return MegolmError.MegolmUnpickleFailed;
+        return MegolmInboundSession{ .ptr = ptr, .backing = backing };
     }
 };
 
@@ -269,4 +327,61 @@ test "MegolmOutboundSession: message index increments" {
 
     // Index should now be 2
     try std.testing.expectEqual(@as(u32, 2), outbound.getMessageIndex());
+}
+
+test "MegolmOutboundSession: pickle/fromPickle round-trip" {
+    const pickle_key = "test_pickling_key_32bytes_long!!";
+
+    const outbound = try MegolmOutboundSession.init(std.testing.allocator);
+    defer outbound.deinit(std.testing.allocator);
+
+    const pickled = try outbound.pickle(std.testing.allocator, pickle_key);
+    defer std.testing.allocator.free(pickled);
+
+    const restored = try MegolmOutboundSession.fromPickle(std.testing.allocator, pickled, pickle_key);
+    defer restored.deinit(std.testing.allocator);
+
+    const outbound_id = try outbound.getSessionId(std.testing.allocator);
+    defer std.testing.allocator.free(outbound_id);
+    const restored_id = try restored.getSessionId(std.testing.allocator);
+    defer std.testing.allocator.free(restored_id);
+    try std.testing.expectEqualStrings(outbound_id, restored_id);
+
+    const plaintext = "hello from pickled outbound session";
+    const ciphertext = try restored.encrypt(std.testing.allocator, plaintext);
+    defer std.testing.allocator.free(ciphertext);
+    try std.testing.expect(ciphertext.len > 0);
+}
+
+test "MegolmInboundSession: pickle/fromPickle round-trip" {
+    const pickle_key = "test_pickling_key_32bytes_long!!";
+
+    const outbound = try MegolmOutboundSession.init(std.testing.allocator);
+    defer outbound.deinit(std.testing.allocator);
+
+    const session_key = try outbound.getSessionKey(std.testing.allocator);
+    defer std.testing.allocator.free(session_key);
+
+    const inbound = try MegolmInboundSession.initFromKey(std.testing.allocator, session_key);
+    defer inbound.deinit(std.testing.allocator);
+
+    const pickled = try inbound.pickle(std.testing.allocator, pickle_key);
+    defer std.testing.allocator.free(pickled);
+
+    const restored = try MegolmInboundSession.fromPickle(std.testing.allocator, pickled, pickle_key);
+    defer restored.deinit(std.testing.allocator);
+
+    const outbound_id = try outbound.getSessionId(std.testing.allocator);
+    defer std.testing.allocator.free(outbound_id);
+    const restored_id = try restored.getSessionId(std.testing.allocator);
+    defer std.testing.allocator.free(restored_id);
+    try std.testing.expectEqualStrings(outbound_id, restored_id);
+
+    const plaintext = "hello from pickled inbound session";
+    const ciphertext = try outbound.encrypt(std.testing.allocator, plaintext);
+    defer std.testing.allocator.free(ciphertext);
+
+    const decrypted = try restored.decrypt(std.testing.allocator, ciphertext);
+    defer std.testing.allocator.free(decrypted);
+    try std.testing.expectEqualStrings(plaintext, decrypted);
 }
