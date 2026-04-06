@@ -547,57 +547,82 @@ pub fn build(b: *std.Build) void {
     else
         &.{.{ .name = "nullclaw", .module = lib_mod.? }};
 
-    const exe_root_module = b.createModule(.{
+    const nullclaw_root_module = b.createModule(.{
         .root_source_file = if (is_wasi) b.path("src/main_wasi.zig") else b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .imports = exe_imports,
     });
-    const exe = if (is_static)
+    const unseal_root_module = b.createModule(.{
+        .root_source_file = if (is_wasi) b.path("src/main_wasi.zig") else b.path("src/unseal/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = exe_imports,
+    });
+
+    const nullclaw_exe = if (is_static)
+        b.addExecutable(.{
+            .name = "nullclaw",
+            .root_module = nullclaw_root_module,
+            .linkage = .static,
+        })
+    else
+        b.addExecutable(.{
+            .name = "nullclaw",
+            .root_module = nullclaw_root_module,
+        });
+    const unseal_exe = if (is_static)
         b.addExecutable(.{
             .name = "unseal",
-            .root_module = exe_root_module,
+            .root_module = unseal_root_module,
             .linkage = .static,
         })
     else
         b.addExecutable(.{
             .name = "unseal",
-            .root_module = exe_root_module,
+            .root_module = unseal_root_module,
         });
-    exe.root_module.addImport("build_options", build_options_module);
+    nullclaw_exe.root_module.addImport("build_options", build_options_module);
+    unseal_exe.root_module.addImport("build_options", build_options_module);
 
-    // Link SQLite on the compile step (not the module)
     if (!is_wasi) {
         if (sqlite3) |lib| {
-            exe.linkLibrary(lib);
+            nullclaw_exe.linkLibrary(lib);
+            unseal_exe.linkLibrary(lib);
         }
         if (enable_postgres) {
-            exe.root_module.linkSystemLibrary("pq", .{});
+            nullclaw_exe.root_module.linkSystemLibrary("pq", .{});
+            unseal_exe.root_module.linkSystemLibrary("pq", .{});
         }
     }
-    exe.dead_strip_dylibs = true;
+    nullclaw_exe.dead_strip_dylibs = true;
+    unseal_exe.dead_strip_dylibs = true;
 
     if (optimize != .Debug) {
-        exe.root_module.strip = true;
-        exe.root_module.unwind_tables = .none;
-        exe.root_module.omit_frame_pointer = true;
+        nullclaw_exe.root_module.strip = true;
+        nullclaw_exe.root_module.unwind_tables = .none;
+        nullclaw_exe.root_module.omit_frame_pointer = true;
+        unseal_exe.root_module.strip = true;
+        unseal_exe.root_module.unwind_tables = .none;
+        unseal_exe.root_module.omit_frame_pointer = true;
     }
 
-    b.installArtifact(exe);
+    b.installArtifact(nullclaw_exe);
+    b.installArtifact(unseal_exe);
 
     // macOS host+target only: strip local symbols post-install.
     // Host `strip` cannot process ELF/PE during cross-builds.
     if (optimize != .Debug and builtin.os.tag == .macos and target.result.os.tag == .macos) {
         const strip_cmd = b.addSystemCommand(&.{"strip"});
         strip_cmd.addArgs(&.{"-x"});
-        strip_cmd.addFileArg(exe.getEmittedBin());
+        strip_cmd.addFileArg(unseal_exe.getEmittedBin());
         strip_cmd.step.dependOn(b.getInstallStep());
         b.default_step = &strip_cmd.step;
     }
 
     // ---------- run step ----------
     const run_step = b.step("run", "Run unseal");
-    const run_cmd = b.addRunArtifact(exe);
+    const run_cmd = b.addRunArtifact(unseal_exe);
     run_step.dependOn(&run_cmd.step);
     run_cmd.step.dependOn(b.getInstallStep());
     if (b.args) |args| {
@@ -619,9 +644,11 @@ pub fn build(b: *std.Build) void {
             lib_tests.root_module.addObjectFile(b.path("vendor/libolm/libolm.a"));
         }
 
-        const exe_tests = b.addTest(.{ .root_module = exe.root_module });
+        const exe_tests = b.addTest(.{ .root_module = nullclaw_exe.root_module });
+        const unseal_tests = b.addTest(.{ .root_module = unseal_exe.root_module });
         test_step.dependOn(&b.addRunArtifact(lib_tests).step);
         test_step.dependOn(&b.addRunArtifact(exe_tests).step);
+        test_step.dependOn(&b.addRunArtifact(unseal_tests).step);
 
         // ---------- tests directory ----------
         const tests_mod = b.createModule(.{
