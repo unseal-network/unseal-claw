@@ -16,7 +16,7 @@ The Unseal MAS first-login flow SHALL present the login process as a fixed four-
 
 #### Scenario: Successful login reserves the next verification step
 - **WHEN** the user completes MAS login successfully
-- **THEN** the CLI prints an explicit login-complete step and then a reserved device-verification step placeholder
+- **THEN** the CLI prints an explicit login-complete step and then a reserved device-verification UI placeholder without implying setup stops there
 
 #### Scenario: Link URL mode falls back gracefully
 - **WHEN** the login mode is `Link URL` and MAS does not provide `verification_uri_complete`

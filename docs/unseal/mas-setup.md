@@ -1,6 +1,6 @@
 # MAS Setup Flow
 
-> **Last updated**: 2026-04-04
+> **Last updated**: 2026-04-06
 > **Applies to:** nullclaw unseal channel (`src/channels/unseal_setup.zig`)
 
 ---
@@ -10,7 +10,7 @@
 `unseal_setup.zig` handles the one-time first-launch flow that:
 
 1. Registers an OAuth 2.0 client via RFC 7591 dynamic registration (or reuses a cached one)
-2. Authenticates with the Matrix Authentication Service via Device Authorization Grant (RFC 8628)
+2. Guides the user through a four-step terminal sign-in flow for MAS device authorization
 3. Completes MSC4153 cross-signing key upload (mandatory from April 2026)
 4. Persists Matrix credentials to the configured `credentials_path`
 
@@ -31,10 +31,10 @@ to a file that does not yet exist.
 
 ## 3. Setup Steps
 
-### Step 1: OAuth 2.0 Client Registration (RFC 7591)
+Before the terminal sign-in flow begins, the channel registers a new OAuth client or reuses a cached one:
 
-1. Check `UNSEAL_CLIENT_ID` environment variable — use if set
-2. Load cached `client.json` — use if found
+1. Check `UNSEAL_CLIENT_ID` environment variable - use if set
+2. Load cached `client.json` - use if found
 3. Register a new client via `POST {mas_endpoint}/oauth2/registration`:
 
 ```json
@@ -50,27 +50,74 @@ On success (201), the `client_id` is saved alongside the credentials for future 
 
 ---
 
-### Step 2: Authentication via MAS Device Authorization Grant (RFC 8628)
+### Step 1: Choose Sign-In Mode
 
-1. `GET {homeserver}/_matrix/client/v3/auth_issuer` → extract `issuer`
-2. `GET {issuer}/.well-known/openid-configuration` → extract `device_authorization_endpoint`, `token_endpoint`
-3. `POST {device_authorization_endpoint}` with `client_id` → get `device_code`, `user_code`, `verification_uri`
-4. Display URL and user code to stderr:
+1. The terminal prompts for a sign-in mode before any login instructions are printed.
+2. `Device Code` shows a short code and verification page.
+3. `Link URL` opens a full sign-in link when available.
 
-```
-=== Matrix Authentication ===
-Visit: https://auth.unseal.network/activate?code=WDJB-MJHT
-Enter code: WDJB-MJHT
+---
+
+### Step 2: Sign In and Wait
+
+1. `GET {homeserver}/_matrix/client/v3/auth_issuer` -> extract `issuer`
+2. `GET {issuer}/.well-known/openid-configuration` -> extract `device_authorization_endpoint`, `token_endpoint`
+3. `POST {device_authorization_endpoint}` with `client_id` -> get `device_code`, `user_code`, `verification_uri`, and optionally `verification_uri_complete`
+4. Render the step as either `Device Code` or `Link URL`:
+
+   - `Device Code` shows the verification page and short code
+   - `Link URL` uses `verification_uri_complete` when available, otherwise falls back to `verification_uri` and notes that manual code entry may still be required
+
+```text
+Unseal Login
+Step 2 of 4: Sign In With Link URL
+
+Open:
+https://auth.unseal.network/activate?code=WDJB-MJHT
+
 Waiting for authentication...
+Complete sign-in in your browser to continue.
+
+Note: manual code entry may still be required on the website.
 ```
 
 5. Poll `POST {token_endpoint}` every `interval` seconds (default 5s)
 6. On success: receive `access_token`
-7. `GET /_matrix/client/v3/account/whoami` → extract `user_id`, `device_id`
+7. `GET /_matrix/client/v3/account/whoami` -> extract `user_id`, `device_id`
 
 ---
 
-### Step 3: Cross-Signing Key Upload (MSC4153)
+### Step 3: Login Complete
+
+The terminal shows a login-complete step after MAS authentication succeeds:
+
+```text
+Unseal Login
+Step 3 of 4: Login Complete
+
+Authentication succeeded.
+Next: device verification.
+```
+
+The setup continues after this screen with token exchange, `whoami`, cross-signing key upload, and credential persistence.
+
+---
+
+### Step 4: Device Verification Placeholder
+
+This step reserves UI space for a future device verification flow. It does not claim that setup stops here.
+
+```text
+Unseal Login
+Step 4 of 4: Device Verification
+
+This step is reserved for a future device verification UI.
+Credentials continue through persistence and follow-on checks after login completes.
+```
+
+---
+
+### After the Login UI
 
 Three Ed25519 key pairs are generated:
 - **Master key (MSK)**
@@ -79,7 +126,7 @@ Three Ed25519 key pairs are generated:
 
 Public keys are encoded as unpadded base64 and uploaded:
 
-```
+```text
 POST /_matrix/client/v3/keys/device_signing/upload
 {
   "master_key": { "ed25519:{pubkey}": { "key": "{pubkey}" } },
@@ -92,7 +139,7 @@ Cross-signing private keys are not persisted after upload.
 
 ---
 
-### Step 4: Persist Credentials
+### Persist Credentials
 
 Writes to `credentials_path` (from `UnsealConfig`):
 
