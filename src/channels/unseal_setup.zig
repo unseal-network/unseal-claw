@@ -1454,6 +1454,23 @@ test "promptLoginMode retries blank input until valid selection" {
     try std.testing.expect(std.mem.indexOf(u8, rendered, "Invalid selection. Enter 1 or 2.") != null);
 }
 
+test "promptLoginMode renders step 1 menu and returns selected mode" {
+    var input = std.io.fixedBufferStream("1\n");
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+
+    var in_buf: [32]u8 = undefined;
+    const mode = try promptLoginModeFrom(input.reader(), &output.writer, &in_buf);
+    try std.testing.expectEqual(LoginMode.device_code, mode);
+
+    const rendered = output.written();
+    // Regression: Step 1 must show the menu title and both mode choices before returning a selection.
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Step 1 of 4: Choose Sign-In Mode") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "[1] Device Code") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "[2] Link URL") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Select a mode [1-2]:") != null);
+}
+
 test "readMenuChoiceFrom drains overlong input before the next read" {
     var input = std.io.fixedBufferStream("123456789\n2\n");
     var buf: [4]u8 = undefined;

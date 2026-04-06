@@ -65,19 +65,19 @@ On success (201), the `client_id` is saved alongside the credentials for future 
 3. Render the step as either `Device Code` or `Link URL`:
 
    - `Device Code` shows the verification page and short code
-   - `Link URL` uses `verification_uri_complete` when available, otherwise falls back to `verification_uri`, shows `user_code`, and notes that manual code entry may still be required
+   - `Link URL` uses `verification_uri_complete` when available, otherwise falls back to `verification_uri` and `user_code`, then notes that manual code entry may still be required
 
 ```text
 Unseal Login
 Step 2 of 4: Sign In With Link URL
 
 Open:
-https://auth.unseal.network/activate?code=WDJB-MJHT
-
-Note: manual code entry may still be required on the website.
+https://auth.unseal.network/activate
 
 Enter code:
-ABCD-1234
+WDJB-MJHT
+
+Note: manual code entry may still be required on the website.
 
 Waiting for authentication...
 Complete sign-in in your browser to continue.
