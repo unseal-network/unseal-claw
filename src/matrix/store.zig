@@ -92,6 +92,26 @@ pub const StoredEvent = struct {
     }
 };
 
+fn bindText(stmt: ?*c.sqlite3_stmt, idx: c_int, val: []const u8) !void {
+    const rc = c.sqlite3_bind_text(stmt, idx, val.ptr, @intCast(val.len), SQLITE_STATIC);
+    if (rc != c.SQLITE_OK) return error.BindFailed;
+}
+
+fn bindTextOrNull(stmt: ?*c.sqlite3_stmt, idx: c_int, val: ?[]const u8) !void {
+    if (val) |v| {
+        const rc = c.sqlite3_bind_text(stmt, idx, v.ptr, @intCast(v.len), SQLITE_STATIC);
+        if (rc != c.SQLITE_OK) return error.BindFailed;
+    } else {
+        const rc = c.sqlite3_bind_null(stmt, idx);
+        if (rc != c.SQLITE_OK) return error.BindFailed;
+    }
+}
+
+fn bindInt64(stmt: ?*c.sqlite3_stmt, idx: c_int, val: i64) !void {
+    const rc = c.sqlite3_bind_int64(stmt, idx, val);
+    if (rc != c.SQLITE_OK) return error.BindFailed;
+}
+
 pub const MatrixStore = struct {
     db: ?*c.sqlite3,
     allocator: std.mem.Allocator,
@@ -242,7 +262,7 @@ pub const MatrixStore = struct {
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, token.ptr, @intCast(token.len), SQLITE_STATIC);
+        try bindText(stmt, 1, token);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -263,18 +283,10 @@ pub const MatrixStore = struct {
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, room_id.ptr, @intCast(room_id.len), SQLITE_STATIC);
-        if (name) |n| {
-            _ = c.sqlite3_bind_text(stmt, 2, n.ptr, @intCast(n.len), SQLITE_STATIC);
-        } else {
-            _ = c.sqlite3_bind_null(stmt, 2);
-        }
-        if (encryption_algorithm) |ea| {
-            _ = c.sqlite3_bind_text(stmt, 3, ea.ptr, @intCast(ea.len), SQLITE_STATIC);
-        } else {
-            _ = c.sqlite3_bind_null(stmt, 3);
-        }
-        _ = c.sqlite3_bind_int64(stmt, 4, std.time.milliTimestamp());
+        try bindText(stmt, 1, room_id);
+        try bindTextOrNull(stmt, 2, name);
+        try bindTextOrNull(stmt, 3, encryption_algorithm);
+        try bindInt64(stmt, 4, std.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -297,17 +309,13 @@ pub const MatrixStore = struct {
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, event_id.ptr, @intCast(event_id.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 2, room_id.ptr, @intCast(room_id.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 3, sender.ptr, @intCast(sender.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 4, event_type.ptr, @intCast(event_type.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 5, content_json.ptr, @intCast(content_json.len), SQLITE_STATIC);
-        if (decrypted_json) |d| {
-            _ = c.sqlite3_bind_text(stmt, 6, d.ptr, @intCast(d.len), SQLITE_STATIC);
-        } else {
-            _ = c.sqlite3_bind_null(stmt, 6);
-        }
-        _ = c.sqlite3_bind_int64(stmt, 7, ts);
+        try bindText(stmt, 1, event_id);
+        try bindText(stmt, 2, room_id);
+        try bindText(stmt, 3, sender);
+        try bindText(stmt, 4, event_type);
+        try bindText(stmt, 5, content_json);
+        try bindTextOrNull(stmt, 6, decrypted_json);
+        try bindInt64(stmt, 7, ts);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -328,20 +336,12 @@ pub const MatrixStore = struct {
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, event_type.ptr, @intCast(event_type.len), SQLITE_STATIC);
-        if (inner_type) |it| {
-            _ = c.sqlite3_bind_text(stmt, 2, it.ptr, @intCast(it.len), SQLITE_STATIC);
-        } else {
-            _ = c.sqlite3_bind_null(stmt, 2);
-        }
-        _ = c.sqlite3_bind_text(stmt, 3, sender.ptr, @intCast(sender.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 4, content_json.ptr, @intCast(content_json.len), SQLITE_STATIC);
-        if (decrypted_json) |d| {
-            _ = c.sqlite3_bind_text(stmt, 5, d.ptr, @intCast(d.len), SQLITE_STATIC);
-        } else {
-            _ = c.sqlite3_bind_null(stmt, 5);
-        }
-        _ = c.sqlite3_bind_int64(stmt, 6, std.time.milliTimestamp());
+        try bindText(stmt, 1, event_type);
+        try bindTextOrNull(stmt, 2, inner_type);
+        try bindText(stmt, 3, sender);
+        try bindText(stmt, 4, content_json);
+        try bindTextOrNull(stmt, 5, decrypted_json);
+        try bindInt64(stmt, 6, std.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -360,8 +360,8 @@ pub const MatrixStore = struct {
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, room_id.ptr, @intCast(room_id.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_int64(stmt, 2, @as(i64, @intCast(limit)));
+        try bindText(stmt, 1, room_id);
+        try bindInt64(stmt, 2, @as(i64, @intCast(limit)));
         var events: std.ArrayListUnmanaged(StoredEvent) = .empty;
         errdefer {
             for (events.items) |*ev| ev.deinit(allocator);
@@ -421,10 +421,10 @@ pub const MatrixStore = struct {
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, pickle.ptr, @intCast(pickle.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 2, identity_key.ptr, @intCast(identity_key.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 3, signing_key.ptr, @intCast(signing_key.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_int64(stmt, 4, std.time.milliTimestamp());
+        try bindText(stmt, 1, pickle);
+        try bindText(stmt, 2, identity_key);
+        try bindText(stmt, 3, signing_key);
+        try bindInt64(stmt, 4, std.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -465,10 +465,10 @@ pub const MatrixStore = struct {
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 2, sender_key.ptr, @intCast(sender_key.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 3, pickle.ptr, @intCast(pickle.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_int64(stmt, 4, std.time.milliTimestamp());
+        try bindText(stmt, 1, session_id);
+        try bindText(stmt, 2, sender_key);
+        try bindText(stmt, 3, pickle);
+        try bindInt64(stmt, 4, std.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -479,7 +479,7 @@ pub const MatrixStore = struct {
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+        try bindText(stmt, 1, session_id);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_ROW) return null;
         const sid_ptr = c.sqlite3_column_text(stmt, 0);
@@ -489,6 +489,7 @@ pub const MatrixStore = struct {
         const p_ptr = c.sqlite3_column_text(stmt, 1);
         const p_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
         const pickle = try allocator.dupe(u8, p_ptr[0..p_len]);
+        errdefer allocator.free(pickle);
         return OlmSessionRow{ .session_id = sid, .pickle = pickle };
     }
 
@@ -510,13 +511,13 @@ pub const MatrixStore = struct {
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 2, room_id.ptr, @intCast(room_id.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 3, sender_key.ptr, @intCast(sender_key.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 4, signing_key.ptr, @intCast(signing_key.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 5, pickle.ptr, @intCast(pickle.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_int64(stmt, 6, @as(i64, @intCast(first_known_index)));
-        _ = c.sqlite3_bind_int64(stmt, 7, if (is_a2d) 1 else 0);
+        try bindText(stmt, 1, session_id);
+        try bindText(stmt, 2, room_id);
+        try bindText(stmt, 3, sender_key);
+        try bindText(stmt, 4, signing_key);
+        try bindText(stmt, 5, pickle);
+        try bindInt64(stmt, 6, @as(i64, @intCast(first_known_index)));
+        try bindInt64(stmt, 7, if (is_a2d) 1 else 0);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -527,16 +528,16 @@ pub const MatrixStore = struct {
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+        try bindText(stmt, 1, session_id);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_ROW) return null;
         const p_ptr = c.sqlite3_column_text(stmt, 0);
         const p_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
         const pickle = try allocator.dupe(u8, p_ptr[0..p_len]);
         errdefer allocator.free(pickle);
-        const sk_ptr = c.sqlite3_column_text(stmt, 1);
-        const sk_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
-        const sender_key = try allocator.dupe(u8, sk_ptr[0..sk_len]);
+        const sndr_ptr = c.sqlite3_column_text(stmt, 1);
+        const sndr_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+        const sender_key = try allocator.dupe(u8, sndr_ptr[0..sndr_len]);
         errdefer allocator.free(sender_key);
         const sig_ptr = c.sqlite3_column_text(stmt, 2);
         const sig_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
@@ -565,14 +566,14 @@ pub const MatrixStore = struct {
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, room_id.ptr, @intCast(room_id.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 2, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 3, pickle.ptr, @intCast(pickle.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_int64(stmt, 4, @as(i64, @intCast(message_index)));
-        _ = c.sqlite3_bind_int64(stmt, 5, created_at);
-        _ = c.sqlite3_bind_int64(stmt, 6, if (is_a2d) 1 else 0);
-        _ = c.sqlite3_bind_int64(stmt, 7, @as(i64, @intCast(rotation_messages)));
-        _ = c.sqlite3_bind_int64(stmt, 8, rotation_ms);
+        try bindText(stmt, 1, room_id);
+        try bindText(stmt, 2, session_id);
+        try bindText(stmt, 3, pickle);
+        try bindInt64(stmt, 4, @as(i64, @intCast(message_index)));
+        try bindInt64(stmt, 5, created_at);
+        try bindInt64(stmt, 6, if (is_a2d) 1 else 0);
+        try bindInt64(stmt, 7, @as(i64, @intCast(rotation_messages)));
+        try bindInt64(stmt, 8, rotation_ms);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -585,7 +586,7 @@ pub const MatrixStore = struct {
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, room_id.ptr, @intCast(room_id.len), SQLITE_STATIC);
+        try bindText(stmt, 1, room_id);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_ROW) return null;
         const sid_ptr = c.sqlite3_column_text(stmt, 0);
@@ -628,12 +629,12 @@ pub const MatrixStore = struct {
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, user_id.ptr, @intCast(user_id.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 2, device_id.ptr, @intCast(device_id.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 3, identity_key.ptr, @intCast(identity_key.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 4, signing_key.ptr, @intCast(signing_key.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 5, keys_json.ptr, @intCast(keys_json.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_int64(stmt, 6, if (verified) 1 else 0);
+        try bindText(stmt, 1, user_id);
+        try bindText(stmt, 2, device_id);
+        try bindText(stmt, 3, identity_key);
+        try bindText(stmt, 4, signing_key);
+        try bindText(stmt, 5, keys_json);
+        try bindInt64(stmt, 6, if (verified) 1 else 0);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -645,8 +646,8 @@ pub const MatrixStore = struct {
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, user_id.ptr, @intCast(user_id.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 2, device_id.ptr, @intCast(device_id.len), SQLITE_STATIC);
+        try bindText(stmt, 1, user_id);
+        try bindText(stmt, 2, device_id);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_ROW) return null;
         const ik_ptr = c.sqlite3_column_text(stmt, 0);
