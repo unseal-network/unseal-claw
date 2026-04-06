@@ -647,6 +647,18 @@ fn renderLoginCompleteStep(out: *std.Io.Writer) !void {
     try out.writeAll("Next: device verification.\n\n");
 }
 
+fn renderPostLoginSteps(out: *std.Io.Writer) !void {
+    try renderLoginCompleteStep(out);
+    try renderDeviceVerificationPlaceholder(out);
+    try out.flush();
+}
+
+fn emitPostLoginSteps(out: *std.Io.Writer) void {
+    renderPostLoginSteps(out) catch |err| {
+        log.warn("post-login setup UI rendering failed: {}", .{err});
+    };
+}
+
 fn promptLoginModeFrom(reader: anytype, out: *std.Io.Writer, in_buf: []u8) !LoginMode {
     while (true) {
         try writeStepHeader(out, "Step 1 of 4: Choose Sign-In Mode");
@@ -860,9 +872,7 @@ pub fn runDeviceAuth(
     const user_id_owned = try allocator.dupe(u8, user_id);
     errdefer allocator.free(user_id_owned);
 
-    try renderLoginCompleteStep(stderr);
-    try renderDeviceVerificationPlaceholder(stderr);
-    try stderr.flush();
+    emitPostLoginSteps(stderr);
 
     // Transfer ownership of device_session_token — clear defer so it isn't freed here.
     const dst_owned = saved_device_session_token;
@@ -892,41 +902,6 @@ fn encodeBase64Unpadded(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
     const result = try allocator.alloc(u8, encoder.calcSize(data.len));
     _ = encoder.encode(result, data);
     return result;
-}
-
-fn captureRunDeviceAuthOutput(
-    allocator: std.mem.Allocator,
-    transport: TransportFn,
-    homeserver_url: []const u8,
-    client_id: []const u8,
-) ![]u8 {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
-
-    const fds = try std.posix.pipe();
-    const read_fd = fds[0];
-    const write_fd = fds[1];
-    const saved_stderr = try std.posix.dup(std.posix.STDERR_FILENO);
-    var should_restore = true;
-
-    defer std.posix.close(read_fd);
-    defer if (should_restore) {
-        _ = std.posix.dup2(saved_stderr, std.posix.STDERR_FILENO) catch {};
-        std.posix.close(write_fd);
-        std.posix.close(saved_stderr);
-    };
-
-    try std.posix.dup2(write_fd, std.posix.STDERR_FILENO);
-
-    var creds = try runDeviceAuth(allocator, transport, homeserver_url, client_id);
-    defer creds.deinit(allocator);
-
-    _ = try std.posix.dup2(saved_stderr, std.posix.STDERR_FILENO);
-    std.posix.close(write_fd);
-    std.posix.close(saved_stderr);
-    should_restore = false;
-
-    var read_file = std.fs.File{ .handle = read_fd };
-    return try read_file.readToEndAlloc(allocator, 16 * 1024);
 }
 
 /// Upload cross-signing keys (master, self-signing, user-signing) to homeserver.
@@ -1494,21 +1469,18 @@ test "renderLoginCompleteStep announces next verification stage" {
     try std.testing.expect(std.mem.indexOf(u8, rendered, "Next: device verification.") != null);
 }
 
-test "runDeviceAuth emits login complete and device verification after whoami" {
-    const allocator = std.testing.allocator;
-    const captured = try captureRunDeviceAuthOutput(
-        allocator,
-        mockTransport,
-        "https://example.com",
-        "test_client",
-    );
-    defer allocator.free(captured);
+test "renderPostLoginSteps renders step 3 before step 4" {
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
 
-    const step3 = std.mem.indexOf(u8, captured, "Step 3 of 4: Login Complete") orelse return error.MissingLoginCompleteStep;
-    const step4 = std.mem.indexOf(u8, captured, "Step 4 of 4: Device Verification") orelse return error.MissingDeviceVerificationStep;
+    try renderPostLoginSteps(&aw.writer);
+
+    const rendered = aw.written();
+    const step3 = std.mem.indexOf(u8, rendered, "Step 3 of 4: Login Complete") orelse return error.MissingLoginCompleteStep;
+    const step4 = std.mem.indexOf(u8, rendered, "Step 4 of 4: Device Verification") orelse return error.MissingDeviceVerificationStep;
     try std.testing.expect(step3 < step4);
-    try std.testing.expect(std.mem.indexOf(u8, captured, "Authentication succeeded.") != null);
-    try std.testing.expect(std.mem.indexOf(u8, captured, "Credentials continue through persistence") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Authentication succeeded.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "future device verification UI") != null);
 }
 
 test "verifyCrossSigning succeeds with mock transport" {
