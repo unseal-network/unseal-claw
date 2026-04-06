@@ -571,6 +571,47 @@ pub fn discoverMas(
 // runDeviceAuth — MAS Device Authorization Grant
 // ---------------------------------------------------------------------------
 
+const LoginMode = enum {
+    device_code,
+    link_url,
+};
+
+fn writeStepHeader(out: *std.Io.Writer, title: []const u8) !void {
+    try out.print("\nUnseal Login\n{s}\n\n", .{title});
+}
+
+fn renderDeviceAuthStep(
+    out: *std.Io.Writer,
+    mode: LoginMode,
+    verification_uri: []const u8,
+    user_code: []const u8,
+    verification_uri_complete: ?[]const u8,
+) !void {
+    switch (mode) {
+        .device_code => {
+            try writeStepHeader(out, "Step 2 of 4: Sign In With Device Code");
+            try out.print("Open:\n{s}\n\n", .{verification_uri});
+            try out.print("Enter code:\n{s}\n\n", .{user_code});
+        },
+        .link_url => {
+            try writeStepHeader(out, "Step 2 of 4: Sign In With Link URL");
+            const target = verification_uri_complete orelse verification_uri;
+            try out.print("Open:\n{s}\n\n", .{target});
+            if (verification_uri_complete == null) {
+                try out.writeAll("Note: manual code entry may still be required on the website.\n\n");
+            }
+        },
+    }
+    try out.writeAll("Waiting for authentication...\n");
+    try out.writeAll("Complete sign-in in your browser to continue.\n\n");
+}
+
+fn renderDeviceVerificationPlaceholder(out: *std.Io.Writer) !void {
+    try writeStepHeader(out, "Step 4 of 4: Device Verification");
+    try out.writeAll("This step is reserved for a future update.\n");
+    try out.writeAll("Setup currently stops after login completes.\n\n");
+}
+
 /// Generate a random 10-character uppercase alphanumeric device ID.
 /// This is used as the device scope in the MAS device authorization grant
 /// (MSC2967: the token must carry `device:<device_id>` in its scope).
@@ -637,16 +678,17 @@ pub fn runDeviceAuth(
     else
         5;
 
-    // Print instructions to stderr
-    // Print instructions
-    std.debug.print("\n=== Matrix Authentication ===\n", .{});
-    if (verification_uri_complete) |vuc| {
-        std.debug.print("Click to authorize: {s}\n", .{vuc});
-    } else {
-        std.debug.print("Visit: {s}\n", .{verification_uri});
-        std.debug.print("Enter code: {s}\n", .{user_code});
-    }
-    std.debug.print("Waiting for authentication...\n\n", .{});
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+    const login_mode: LoginMode = if (verification_uri_complete) |_| .link_url else .device_code;
+    try renderDeviceAuthStep(
+        stderr,
+        login_mode,
+        verification_uri,
+        user_code,
+        verification_uri_complete,
+    );
     // Poll token endpoint
     const token_body = try std.fmt.allocPrint(
         allocator,
@@ -1225,6 +1267,70 @@ test "runDeviceAuth device_id is 10 uppercase alphanumeric chars" {
     for (creds.device_id) |ch| {
         try std.testing.expect((ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9'));
     }
+}
+
+test "renderDeviceAuthStep shows url and code for device_code mode" {
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+
+    try renderDeviceAuthStep(
+        &aw.writer,
+        .device_code,
+        "https://example.com/device",
+        "ABCD-1234",
+        "https://example.com/device?code=ABCD-1234",
+    );
+
+    const rendered = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Step 2 of 4: Sign In With Device Code") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Enter code:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "ABCD-1234") != null);
+}
+
+test "renderDeviceAuthStep shows complete link for link_url mode" {
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+
+    try renderDeviceAuthStep(
+        &aw.writer,
+        .link_url,
+        "https://example.com/device",
+        "ABCD-1234",
+        "https://example.com/device?code=ABCD-1234",
+    );
+
+    const rendered = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Step 2 of 4: Sign In With Link URL") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "https://example.com/device?code=ABCD-1234") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Enter code:") == null);
+}
+
+test "renderDeviceAuthStep falls back when verification_uri_complete is absent" {
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+
+    try renderDeviceAuthStep(
+        &aw.writer,
+        .link_url,
+        "https://example.com/device",
+        "ABCD-1234",
+        null,
+    );
+
+    const rendered = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "https://example.com/device") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "manual code entry may still be required") != null);
+}
+
+test "renderDeviceVerificationPlaceholder reserves step 4" {
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+
+    try renderDeviceVerificationPlaceholder(&aw.writer);
+
+    const rendered = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Step 4 of 4: Device Verification") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "reserved for a future update") != null);
 }
 
 test "verifyCrossSigning succeeds with mock transport" {
