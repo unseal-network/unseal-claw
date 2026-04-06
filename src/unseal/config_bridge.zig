@@ -62,7 +62,7 @@ test "buildUnsealConfigFromHome wires unseal channel and derived paths" {
     var cfg = try buildUnsealConfigFromHome(std.testing.allocator, "/home/alice", "https://example.com", "/home/alice/.config/nullclaw/credentials.json");
     defer cfg.deinit();
 
-    try std.testing.expectEqualStrings("/home/alice/.nullclaw", cfg.workspace_dir);
+    try std.testing.expectEqualStrings("/home/alice/.nullclaw/workspace", cfg.workspace_dir);
     try std.testing.expectEqualStrings("/home/alice/.nullclaw/config.json", cfg.config_path);
     try std.testing.expectEqual(@as(usize, 1), cfg.channels.unseal.len);
     try std.testing.expectEqualStrings("https://example.com", cfg.channels.unseal[0].homeserver);
