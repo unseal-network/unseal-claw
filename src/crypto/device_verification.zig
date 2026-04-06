@@ -1048,6 +1048,11 @@ pub const DeviceVerification = struct {
         start_content: []const u8,
         w: anytype,
     ) !VerificationResult {
+        // Extract the initiator's transaction_id from start_content.
+        // For SAS verification, both sides must use the initiator's transaction_id.
+        const start_txn_id = try self.extractStringField(start_content, "transaction_id");
+        defer self.allocator.free(start_txn_id);
+
         // Generate our ephemeral SAS key pair.
         var sas_kp = olm_mod.SasKeyPair.generate();
         const our_pubkey_b64 = try sas_kp.publicKeyBase64(self.allocator);
@@ -1069,7 +1074,7 @@ pub const DeviceVerification = struct {
         defer self.allocator.free(params.key_agreement_protocol);
         defer self.allocator.free(params.message_authentication_code);
         defer self.allocator.free(params.short_authentication_string);
-        try self.sendVerificationAccept(transport, target_device, txn_id, commitment_b64, params);
+        try self.sendVerificationAccept(transport, target_device, start_txn_id, commitment_b64, params);
         try w.print("Sent accept. Waiting for their key...\n", .{});
         try w.flush();
 
@@ -1077,7 +1082,7 @@ pub const DeviceVerification = struct {
         // Per Matrix SAS spec both sides send their key after accept; Element (the
         // initiator/start-sender) waits for our key before sending theirs, so we MUST
         // send first or the exchange deadlocks.
-        try self.sendVerificationKey(transport, target_device, txn_id, our_pubkey_b64);
+        try self.sendVerificationKey(transport, target_device, start_txn_id, our_pubkey_b64);
 
         // Wait for their m.key.verification.key (their ephemeral pubkey).
         const their_key_content = try self.waitForEvent(transport, "m.key.verification.key", txn_id, 120_000);
@@ -1100,14 +1105,14 @@ pub const DeviceVerification = struct {
             target_device, // initiator device
             self.user_id, // responder user
             self.device_id, // responder device
-            txn_id,
+            start_txn_id,
         );
         try self.displayEmojiSAS(emoji);
 
         // Ask user to confirm emoji match.
         const confirmed = try self.promptUserConfirmation();
         if (!confirmed) {
-            try self.sendVerificationCancel(transport, target_device, txn_id, "m.user", "User rejected emoji");
+            try self.sendVerificationCancel(transport, target_device, start_txn_id, "m.user", "User rejected emoji");
             try w.print("Emoji mismatch — verification cancelled.\n", .{});
             try w.flush();
             self.state = .failed;
@@ -1115,7 +1120,7 @@ pub const DeviceVerification = struct {
         }
 
         // Send MAC (they are initiator, we are responder).
-        try self.sendVerificationMac(transport, target_device, txn_id, &sas_kp, their_pubkey_b64, self.user_id, target_device, self.user_id, self.device_id);
+        try self.sendVerificationMac(transport, target_device, start_txn_id, &sas_kp, their_pubkey_b64, self.user_id, target_device, self.user_id, self.device_id);
 
         // Wait for their MAC.
         const their_mac = try self.waitForEvent(transport, "m.key.verification.mac", txn_id, 120_000);
@@ -1128,7 +1133,7 @@ pub const DeviceVerification = struct {
         self.allocator.free(their_mac.?);
 
         // Send done.
-        try self.sendVerificationDone(transport, target_device, txn_id);
+        try self.sendVerificationDone(transport, target_device, start_txn_id);
 
         // Wait for their done.
         const done = try self.waitForEvent(transport, "m.key.verification.done", txn_id, 60_000);
