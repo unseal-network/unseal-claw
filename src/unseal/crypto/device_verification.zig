@@ -3,8 +3,8 @@ const builtin = @import("builtin");
 const device_verification_messages = @import("device_verification_messages.zig");
 const device_verification_session = @import("device_verification_session.zig");
 const device_verification_debug = @import("device_verification_debug.zig");
-const matrix_client_mod = @import("../matrix/client.zig");
-const olm_mod = @import("olm.zig");
+const matrix_client_mod = @import("../../matrix/client.zig");
+const olm_mod = @import("../../crypto/olm.zig");
 
 // Matrix SAS emoji set (64 emojis for 6-bit values)
 // Each emoji represents 6 bits, so 7 emojis = 42 bits

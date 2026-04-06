@@ -13,7 +13,7 @@ pub const websocket = @import("websocket.zig");
 
 // Crypto utilities
 pub const crypto = struct {
-    pub const device_verification = @import("crypto/device_verification.zig");
+    pub const device_verification = @import("unseal/crypto/device_verification.zig");
     pub const megolm = @import("crypto/megolm.zig");
     pub const olm = @import("crypto/olm.zig");
     pub const sessions = @import("crypto/sessions.zig");
@@ -61,7 +61,7 @@ pub const bootstrap = @import("bootstrap/root.zig");
 pub const gateway = @import("gateway.zig");
 pub const channels = @import("channels/root.zig");
 pub const a2a = @import("a2a.zig");
-pub const unseal_setup = @import("channels/unseal_setup.zig");
+pub const unseal_setup = @import("unseal/setup.zig");
 
 // Phase 4: Extensions
 pub const security = @import("security/root.zig");

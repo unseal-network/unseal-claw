@@ -11,9 +11,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const matrix_client_mod = @import("../matrix/client.zig");
-const unseal_mod = @import("unseal.zig");
-const device_verification_mod = @import("../crypto/device_verification.zig");
-const unseal_verification_mod = @import("unseal_verification.zig");
+const device_verification_mod = @import("crypto/device_verification.zig");
+const unseal_verification_mod = @import("verification_ui.zig");
 const olm_mod = @import("../crypto/olm.zig");
 
 const log = std.log.scoped(.unseal_setup);
@@ -27,9 +26,24 @@ pub const HttpResponse = matrix_client_mod.HttpResponse;
 // Credentials
 // ---------------------------------------------------------------------------
 
-/// Loaded/saved credentials.  Reuses UnsealChannel.Credentials so that
-/// vtableStart can hand the result directly to MatrixClient.init.
-pub const Credentials = unseal_mod.Credentials;
+/// Loaded/saved credentials.
+pub const Credentials = struct {
+    homeserver: []u8,
+    access_token: []u8,
+    device_id: []u8,
+    user_id: []u8,
+    /// Long-lived MAS device session token used to exchange for fresh access_tokens.
+    /// Optional — not present in older credentials files.
+    device_session_token: ?[]u8 = null,
+
+    pub fn deinit(self: *Credentials, allocator: std.mem.Allocator) void {
+        allocator.free(self.homeserver);
+        allocator.free(self.access_token);
+        allocator.free(self.device_id);
+        allocator.free(self.user_id);
+        if (self.device_session_token) |dst| allocator.free(dst);
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Client registration (persisted)

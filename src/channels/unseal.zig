@@ -15,8 +15,8 @@ const olm_mod = @import("../crypto/olm.zig");
 const sessions_mod = @import("../crypto/sessions.zig");
 const approval_mod = @import("unseal_approval.zig");
 const provider_queue_mod = @import("unseal_provider_queue.zig");
-const unseal_setup = @import("unseal_setup.zig");
-const a2d_mod = @import("../protocol/a2d.zig");
+const unseal_setup = @import("../unseal/setup.zig");
+const a2d_mod = @import("../unseal/protocol/a2d.zig");
 const ConversationContext = @import("../agent/prompt.zig").ConversationContext;
 
 const log = std.log.scoped(.unseal);

@@ -20,7 +20,7 @@
 //! Thread safety: all public methods are mutex-protected.
 
 const std = @import("std");
-const d2d_mod = @import("../protocol/d2d.zig");
+const d2d_mod = @import("../unseal/protocol/d2d.zig");
 
 const log = std.log.scoped(.unseal_approval);
 

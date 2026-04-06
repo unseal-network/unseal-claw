@@ -214,13 +214,13 @@ test "same negotiated session inputs derive identical emoji for initiator and re
     defer msg_mod.freeEmojiList(allocator, responder_emoji);
 
     const expected_emoji = [_][]const u8{
-            "emoji_5",
-            "emoji_57",
-            "emoji_32",
-            "emoji_62",
-            "emoji_24",
-            "emoji_15",
-            "emoji_28",
+        "emoji_5",
+        "emoji_57",
+        "emoji_32",
+        "emoji_62",
+        "emoji_24",
+        "emoji_15",
+        "emoji_28",
     };
     try expectEmojiListsEqual(expected_emoji[0..], initiator_emoji);
     try expectEmojiListsEqual(initiator_emoji, responder_emoji);

@@ -1,5 +1,5 @@
 const std = @import("std");
-const device_verification_mod = @import("../crypto/device_verification.zig");
+const device_verification_mod = @import("crypto/device_verification.zig");
 
 fn readLine(buf: []u8) !?[]const u8 {
     const stdin = std.fs.File.stdin();

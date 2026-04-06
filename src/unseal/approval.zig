@@ -22,7 +22,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 
-const d2d_mod = if (builtin.is_test) test_d2d else @import("../protocol/d2d.zig");
+const d2d_mod = if (builtin.is_test) test_d2d else @import("protocol/d2d.zig");
 
 const log = std.log.scoped(.unseal_approval);
 
@@ -251,7 +251,7 @@ pub const ApprovalTable = struct {
             self.allocator.free(@constCast(removed.key));
             return true;
         }
-        log.warn("D2D auth response matched request_id={s} but pending entry was missing", .{ resp.request_id });
+        log.warn("D2D auth response matched request_id={s} but pending entry was missing", .{resp.request_id});
         return false;
     }
 
