@@ -1,0 +1,1455 @@
+//! MatrixDaemon — bounded Matrix sync loop with to-device decrypt and dispatch.
+
+const builtin = @import("builtin");
+const std = @import("std");
+const client_mod = @import("client.zig");
+const events_mod = @import("events.zig");
+const store_mod = @import("store.zig");
+const log = std.log.scoped(.matrix_daemon);
+const key_manager_mod = if (builtin.is_test) struct {
+    pub const PendingA2DEvent = struct {
+        sender_key: []u8,
+        session_id: []u8,
+        sender: []u8,
+        sender_device: []u8,
+        content_json: []u8,
+
+        pub fn deinit(self: PendingA2DEvent, allocator: std.mem.Allocator) void {
+            allocator.free(self.sender_key);
+            allocator.free(self.session_id);
+            allocator.free(self.sender);
+            allocator.free(self.sender_device);
+            allocator.free(self.content_json);
+        }
+    };
+
+    pub const StoredKeyInfo = struct {
+        room_id: []u8,
+        session_id: []u8,
+        sender_key: []u8,
+
+        pub fn deinit(self: StoredKeyInfo, allocator: std.mem.Allocator) void {
+            allocator.free(self.room_id);
+            allocator.free(self.session_id);
+            allocator.free(self.sender_key);
+        }
+    };
+
+    const PendingSpec = struct {
+        sender_key: []const u8,
+        session_id: []const u8,
+        sender: []const u8,
+        sender_device: []const u8,
+        content_json: []const u8,
+    };
+
+    pub const KeyManager = struct {
+        persist_calls: usize = 0,
+        replenish_calls: usize = 0,
+        olm_decrypt_calls: usize = 0,
+        store_room_key_calls: usize = 0,
+        retry_pending_calls: usize = 0,
+        megolm_decrypt_calls: usize = 0,
+        room_megolm_decrypt_calls: usize = 0,
+        persist_error: ?anyerror = null,
+        olm_plaintext: ?[]const u8 = null,
+        stored_key_info: ?struct {
+            room_id: []const u8,
+            session_id: []const u8,
+            sender_key: []const u8,
+        } = null,
+        retry_pending_specs: []const PendingSpec = &.{},
+        megolm_plaintext: ?[]const u8 = null,
+        room_megolm_plaintext: ?[]const u8 = null,
+        pending_a2d: std.ArrayListUnmanaged(PendingA2DEvent) = .empty,
+
+        pub fn persistToStore(self: *KeyManager) !void {
+            if (self.persist_error) |err| return err;
+            self.persist_calls += 1;
+        }
+
+        pub fn replenishOTK(self: *KeyManager, otk_counts: client_mod.OtkCounts) !void {
+            _ = otk_counts;
+            self.replenish_calls += 1;
+        }
+
+        pub fn olmDecryptToDevice(
+            self: *KeyManager,
+            allocator: std.mem.Allocator,
+            sender_key: []const u8,
+            ciphertext_json: []const u8,
+        ) ![]u8 {
+            _ = sender_key;
+            _ = ciphertext_json;
+            self.olm_decrypt_calls += 1;
+            return allocator.dupe(u8, self.olm_plaintext orelse return error.TestOlmPlaintextNotSet);
+        }
+
+        pub fn storeMegolmInboundFromRoomKey(
+            self: *KeyManager,
+            allocator: std.mem.Allocator,
+            sender_device_id: []const u8,
+            sender_key: []const u8,
+            room_key_content_json: []const u8,
+        ) !StoredKeyInfo {
+            _ = sender_device_id;
+            _ = sender_key;
+            _ = room_key_content_json;
+            self.store_room_key_calls += 1;
+            const info = self.stored_key_info orelse return error.TestStoredKeyInfoNotSet;
+            return .{
+                .room_id = try allocator.dupe(u8, info.room_id),
+                .session_id = try allocator.dupe(u8, info.session_id),
+                .sender_key = try allocator.dupe(u8, info.sender_key),
+            };
+        }
+
+        pub fn retryPendingA2D(
+            self: *KeyManager,
+            sender_key: []const u8,
+            session_id: []const u8,
+        ) ![]PendingA2DEvent {
+            _ = sender_key;
+            _ = session_id;
+            self.retry_pending_calls += 1;
+
+            const allocator = std.testing.allocator;
+            var drained = try allocator.alloc(PendingA2DEvent, self.retry_pending_specs.len);
+            for (self.retry_pending_specs, 0..) |event, i| {
+                drained[i] = .{
+                    .sender_key = try allocator.dupe(u8, event.sender_key),
+                    .session_id = try allocator.dupe(u8, event.session_id),
+                    .sender = try allocator.dupe(u8, event.sender),
+                    .sender_device = try allocator.dupe(u8, event.sender_device),
+                    .content_json = try allocator.dupe(u8, event.content_json),
+                };
+            }
+            return drained;
+        }
+
+        pub fn megolmDecryptA2D(
+            self: *KeyManager,
+            allocator: std.mem.Allocator,
+            sender_device_id: []const u8,
+            session_id: []const u8,
+            sender_key: []const u8,
+            ciphertext: []const u8,
+        ) !?[]u8 {
+            _ = sender_device_id;
+            _ = session_id;
+            _ = sender_key;
+            _ = ciphertext;
+            self.megolm_decrypt_calls += 1;
+            if (self.megolm_plaintext) |plaintext| {
+                return @as(?[]u8, try allocator.dupe(u8, plaintext));
+            }
+            return null;
+        }
+
+        pub fn megolmDecryptRoomEvent(
+            self: *KeyManager,
+            allocator: std.mem.Allocator,
+            room_id: []const u8,
+            session_id: []const u8,
+            sender_key: []const u8,
+            ciphertext: []const u8,
+        ) !?[]u8 {
+            _ = room_id;
+            _ = session_id;
+            _ = sender_key;
+            _ = ciphertext;
+            self.room_megolm_decrypt_calls += 1;
+            if (self.room_megolm_plaintext) |plaintext| {
+                return @as(?[]u8, try allocator.dupe(u8, plaintext));
+            }
+            return null;
+        }
+    };
+} else @import("key_manager_shim.zig");
+
+pub const EventHandler = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        handleA2DEvent: *const fn (
+            ptr: *anyopaque,
+            allocator: std.mem.Allocator,
+            sender: []const u8,
+            sender_device: []const u8,
+            content_json: []const u8,
+        ) anyerror!void,
+        handleD2DEvent: *const fn (
+            ptr: *anyopaque,
+            allocator: std.mem.Allocator,
+            sender: []const u8,
+            content_json: []const u8,
+        ) anyerror!void,
+    };
+
+    pub fn handleA2DEvent(
+        self: EventHandler,
+        allocator: std.mem.Allocator,
+        sender: []const u8,
+        sender_device: []const u8,
+        content_json: []const u8,
+    ) !void {
+        return self.vtable.handleA2DEvent(self.ptr, allocator, sender, sender_device, content_json);
+    }
+
+    pub fn handleD2DEvent(
+        self: EventHandler,
+        allocator: std.mem.Allocator,
+        sender: []const u8,
+        content_json: []const u8,
+    ) !void {
+        return self.vtable.handleD2DEvent(self.ptr, allocator, sender, content_json);
+    }
+};
+
+const OlmInnerEvent = struct {
+    event_type: []u8,
+    sender_device: ?[]u8,
+    content_json: []u8,
+
+    fn deinit(self: OlmInnerEvent, allocator: std.mem.Allocator) void {
+        allocator.free(self.event_type);
+        if (self.sender_device) |sender_device| allocator.free(sender_device);
+        allocator.free(self.content_json);
+    }
+};
+
+const PendingDispatch = union(enum) {
+    a2d: struct {
+        sender: []u8,
+        sender_device: []u8,
+        content_json: []u8,
+    },
+    d2d: struct {
+        sender: []u8,
+        content_json: []u8,
+    },
+
+    fn deinit(self: PendingDispatch, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .a2d => |event| {
+                allocator.free(event.sender);
+                allocator.free(event.sender_device);
+                allocator.free(event.content_json);
+            },
+            .d2d => |event| {
+                allocator.free(event.sender);
+                allocator.free(event.content_json);
+            },
+        }
+    }
+};
+
+pub const MatrixDaemon = struct {
+    allocator: std.mem.Allocator,
+    client: *client_mod.MatrixClient,
+    store: *store_mod.MatrixStore,
+    key_manager: *key_manager_mod.KeyManager,
+    handlers: std.ArrayListUnmanaged(EventHandler),
+    running: std.atomic.Value(bool),
+    device_list_change_batches: usize,
+    device_list_change_users: usize,
+    pending_device_key_refresh_users: std.ArrayListUnmanaged([]u8),
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        client: *client_mod.MatrixClient,
+        store: *store_mod.MatrixStore,
+        key_manager: *key_manager_mod.KeyManager,
+    ) MatrixDaemon {
+        return .{
+            .allocator = allocator,
+            .client = client,
+            .store = store,
+            .key_manager = key_manager,
+            .handlers = .empty,
+            .running = std.atomic.Value(bool).init(false),
+            .device_list_change_batches = 0,
+            .device_list_change_users = 0,
+            .pending_device_key_refresh_users = .empty,
+        };
+    }
+
+    pub fn deinit(self: *MatrixDaemon) void {
+        self.handlers.deinit(self.allocator);
+        for (self.pending_device_key_refresh_users.items) |user_id| self.allocator.free(user_id);
+        self.pending_device_key_refresh_users.deinit(self.allocator);
+    }
+
+    pub fn registerHandler(self: *MatrixDaemon, handler: EventHandler) !void {
+        try self.handlers.append(self.allocator, handler);
+    }
+
+    pub fn stop(self: *MatrixDaemon) void {
+        self.running.store(false, .release);
+    }
+
+    pub fn run(self: *MatrixDaemon) !void {
+        self.running.store(true, .release);
+        defer self.running.store(false, .release);
+
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+
+        while (self.running.load(.acquire)) {
+            defer _ = arena_state.reset(.retain_capacity);
+            try self.syncOnce(arena_state.allocator());
+        }
+    }
+
+    pub fn syncOnce(self: *MatrixDaemon, allocator: std.mem.Allocator) !void {
+        var pending_dispatches: std.ArrayListUnmanaged(PendingDispatch) = .empty;
+        defer {
+            for (pending_dispatches.items) |pending| pending.deinit(allocator);
+            pending_dispatches.deinit(allocator);
+        }
+
+        const since = try self.store.getSyncToken(allocator);
+        defer if (since) |token| allocator.free(token);
+
+        var sync_result = try self.client.sync(since, 30_000);
+        defer sync_result.deinit(self.client.allocator);
+
+        try self.collectToDeviceDispatches(allocator, sync_result.to_device_events, &pending_dispatches);
+        try self.processJoinedRooms(allocator, sync_result.joined_rooms);
+
+        if (sync_result.device_lists_changed.len > 0) {
+            self.device_list_change_batches += 1;
+            self.device_list_change_users += sync_result.device_lists_changed.len;
+            for (sync_result.device_lists_changed) |user_id| {
+                if (!self.hasPendingDeviceKeyRefreshUser(user_id)) {
+                    try self.pending_device_key_refresh_users.append(
+                        self.allocator,
+                        try self.allocator.dupe(u8, user_id),
+                    );
+                }
+            }
+        }
+
+        if (sync_result.otk_counts) |counts| {
+            self.key_manager.replenishOTK(counts) catch |err| {
+                log.warn("OTK replenish failed: {}", .{err});
+            };
+        }
+        try self.key_manager.persistToStore();
+        try self.dispatchPendingEvents(allocator, pending_dispatches.items);
+        try self.store.setSyncToken(sync_result.next_batch);
+    }
+
+    pub fn drainPendingDeviceKeyRefreshUsers(self: *MatrixDaemon) ![][]u8 {
+        const drained = try self.pending_device_key_refresh_users.toOwnedSlice(self.allocator);
+        self.pending_device_key_refresh_users = .empty;
+        return drained;
+    }
+
+    fn processToDevice(
+        self: *MatrixDaemon,
+        allocator: std.mem.Allocator,
+        events: []const client_mod.ToDeviceEvent,
+    ) !void {
+        var pending_dispatches: std.ArrayListUnmanaged(PendingDispatch) = .empty;
+        defer {
+            for (pending_dispatches.items) |pending| pending.deinit(allocator);
+            pending_dispatches.deinit(allocator);
+        }
+
+        try self.collectToDeviceDispatches(allocator, events, &pending_dispatches);
+        try self.dispatchPendingEvents(allocator, pending_dispatches.items);
+    }
+
+    fn collectToDeviceDispatches(
+        self: *MatrixDaemon,
+        allocator: std.mem.Allocator,
+        events: []const client_mod.ToDeviceEvent,
+        pending_dispatches: *std.ArrayListUnmanaged(PendingDispatch),
+    ) !void {
+        for (events) |event| {
+            if (std.mem.eql(u8, event.event_type, "m.room.encrypted")) {
+                const sender_key = extractOlmSenderKey(allocator, event.content_json) catch {
+                    try self.store.insertToDeviceEvent(event.event_type, null, event.sender, event.content_json, null);
+                    continue;
+                };
+                defer allocator.free(sender_key);
+
+                const decrypted = self.key_manager.olmDecryptToDevice(allocator, sender_key, event.content_json) catch {
+                    try self.store.insertToDeviceEvent(event.event_type, null, event.sender, event.content_json, null);
+                    continue;
+                };
+                defer allocator.free(decrypted);
+
+                const inner = parseOlmInnerEvent(allocator, decrypted) catch {
+                    try self.store.insertToDeviceEvent(event.event_type, null, event.sender, event.content_json, decrypted);
+                    continue;
+                };
+                defer inner.deinit(allocator);
+
+                try self.store.insertToDeviceEvent(
+                    event.event_type,
+                    inner.event_type,
+                    event.sender,
+                    event.content_json,
+                    decrypted,
+                );
+
+                if (std.mem.eql(u8, inner.event_type, "m.room_key")) {
+                    const sender_device = inner.sender_device orelse continue;
+                    var key_info = self.key_manager.storeMegolmInboundFromRoomKey(
+                        allocator,
+                        sender_device,
+                        sender_key,
+                        decrypted,
+                    ) catch continue;
+                    defer key_info.deinit(allocator);
+
+                    const pending = self.key_manager.retryPendingA2D(key_info.sender_key, key_info.session_id) catch continue;
+                    defer {
+                        for (pending) |pending_event| pending_event.deinit(allocator);
+                        allocator.free(pending);
+                    }
+
+                    for (pending) |pending_event| {
+                        const plaintext = self.key_manager.megolmDecryptA2D(
+                            allocator,
+                            pending_event.sender_device,
+                            pending_event.session_id,
+                            pending_event.sender_key,
+                            pending_event.content_json,
+                        ) catch continue orelse continue;
+                        defer allocator.free(plaintext);
+                        try appendA2DDispatch(
+                            allocator,
+                            pending_dispatches,
+                            pending_event.sender,
+                            pending_event.sender_device,
+                            plaintext,
+                        );
+                    }
+                    continue;
+                }
+
+                if (events_mod.isD2DEvent(inner.event_type)) {
+                    try appendD2DDispatch(allocator, pending_dispatches, event.sender, inner.content_json);
+                    continue;
+                }
+
+                if (events_mod.isA2DEvent(inner.event_type)) {
+                    try appendA2DDispatch(
+                        allocator,
+                        pending_dispatches,
+                        event.sender,
+                        inner.sender_device orelse "",
+                        inner.content_json,
+                    );
+                }
+                continue;
+            }
+
+            if (events_mod.isA2DEvent(event.event_type)) {
+                var parsed = std.json.parseFromSlice(std.json.Value, allocator, event.content_json, .{}) catch {
+                    try self.store.insertToDeviceEvent(event.event_type, null, event.sender, event.content_json, null);
+                    continue;
+                };
+                defer parsed.deinit();
+                const obj = switch (parsed.value) {
+                    .object => |value| value,
+                    else => {
+                        try self.store.insertToDeviceEvent(event.event_type, null, event.sender, event.content_json, null);
+                        continue;
+                    },
+                };
+                const algorithm = if (obj.get("algorithm")) |value| switch (value) {
+                    .string => |string| string,
+                    else => null,
+                } else null;
+                if (algorithm != null and std.mem.eql(u8, algorithm.?, "m.megolm.v1.aes-sha2")) {
+                    const sender_device = if (obj.get("device_id")) |value| switch (value) {
+                        .string => |string| string,
+                        else => null,
+                    } else null;
+                    const session_id = if (obj.get("session_id")) |value| switch (value) {
+                        .string => |string| string,
+                        else => null,
+                    } else null;
+                    const sender_key = if (obj.get("sender_key")) |value| switch (value) {
+                        .string => |string| string,
+                        else => null,
+                    } else null;
+                    const ciphertext = if (obj.get("ciphertext")) |value| switch (value) {
+                        .string => |string| string,
+                        else => null,
+                    } else null;
+                    if (sender_device == null or session_id == null or sender_key == null or ciphertext == null) {
+                        try self.store.insertToDeviceEvent(event.event_type, null, event.sender, event.content_json, null);
+                        continue;
+                    }
+
+                    const plaintext = self.key_manager.megolmDecryptA2D(
+                        allocator,
+                        sender_device.?,
+                        session_id.?,
+                        sender_key.?,
+                        ciphertext.?,
+                    ) catch null orelse {
+                        try self.key_manager.pending_a2d.append(self.allocator, .{
+                            .sender_key = try self.allocator.dupe(u8, sender_key.?),
+                            .session_id = try self.allocator.dupe(u8, session_id.?),
+                            .sender = try self.allocator.dupe(u8, event.sender),
+                            .sender_device = try self.allocator.dupe(u8, sender_device.?),
+                            .content_json = try self.allocator.dupe(u8, ciphertext.?),
+                        });
+                        try self.store.insertToDeviceEvent(event.event_type, null, event.sender, event.content_json, null);
+                        continue;
+                    };
+                    defer allocator.free(plaintext);
+
+                    try self.store.insertToDeviceEvent(event.event_type, null, event.sender, event.content_json, plaintext);
+                    try appendA2DDispatch(allocator, pending_dispatches, event.sender, sender_device.?, plaintext);
+                    continue;
+                }
+
+                try self.store.insertToDeviceEvent(event.event_type, null, event.sender, event.content_json, null);
+                try appendA2DDispatch(allocator, pending_dispatches, event.sender, "", event.content_json);
+                continue;
+            }
+
+            try self.store.insertToDeviceEvent(event.event_type, null, event.sender, event.content_json, null);
+            if (events_mod.isD2DEvent(event.event_type)) {
+                try appendD2DDispatch(allocator, pending_dispatches, event.sender, event.content_json);
+            }
+        }
+    }
+
+    fn processJoinedRooms(
+        self: *MatrixDaemon,
+        allocator: std.mem.Allocator,
+        joined_rooms: []const client_mod.JoinedRoom,
+    ) !void {
+        for (joined_rooms) |room| {
+            var room_name: ?[]const u8 = null;
+            var encryption_algorithm: ?[]const u8 = null;
+
+            for (room.state) |state_event| {
+                if (std.mem.eql(u8, state_event.event_type, "m.room.name") and room_name == null) {
+                    room_name = try extractRoomName(allocator, state_event.content_json);
+                }
+                if (std.mem.eql(u8, state_event.event_type, "m.room.encryption") and encryption_algorithm == null) {
+                    encryption_algorithm = try extractEncryptionAlgorithm(allocator, state_event.content_json);
+                }
+                if (std.mem.eql(u8, state_event.event_type, "m.room.member")) {
+                    var member = try parseRoomMemberContent(allocator, state_event.state_key, state_event.content_json);
+                    defer member.deinit(allocator);
+                    try self.store.upsertRoomMember(
+                        room.room_id,
+                        member.user_id,
+                        member.membership,
+                        member.display_name,
+                    );
+                }
+            }
+            defer if (room_name) |value| allocator.free(value);
+            defer if (encryption_algorithm) |value| allocator.free(value);
+
+            try self.store.upsertRoom(room.room_id, room_name, encryption_algorithm);
+
+            for (room.timeline) |event| {
+                var decrypted_json: ?[]u8 = null;
+                defer if (decrypted_json) |value| allocator.free(value);
+                if (std.mem.eql(u8, event.event_type, "m.room.encrypted")) {
+                    var parsed = std.json.parseFromSlice(std.json.Value, allocator, event.content_json, .{}) catch null;
+                    defer if (parsed) |*owned| owned.deinit();
+                    if (parsed) |owned| {
+                        if (owned.value == .object) {
+                            const obj = owned.value.object;
+                            const algorithm = if (obj.get("algorithm")) |value| switch (value) {
+                                .string => |string| string,
+                                else => null,
+                            } else null;
+                            const session_id = if (obj.get("session_id")) |value| switch (value) {
+                                .string => |string| string,
+                                else => null,
+                            } else null;
+                            const sender_key = if (obj.get("sender_key")) |value| switch (value) {
+                                .string => |string| string,
+                                else => null,
+                            } else null;
+                            const ciphertext = if (obj.get("ciphertext")) |value| switch (value) {
+                                .string => |string| string,
+                                else => null,
+                            } else null;
+                            if (algorithm != null and
+                                std.mem.eql(u8, algorithm.?, "m.megolm.v1.aes-sha2") and
+                                session_id != null and
+                                sender_key != null and
+                                ciphertext != null)
+                            {
+                                decrypted_json = self.key_manager.megolmDecryptRoomEvent(
+                                    allocator,
+                                    room.room_id,
+                                    session_id.?,
+                                    sender_key.?,
+                                    ciphertext.?,
+                                ) catch null;
+                            }
+                        }
+                    }
+                }
+                try self.store.insertRoomEvent(
+                    event.event_id,
+                    room.room_id,
+                    event.sender,
+                    event.event_type,
+                    event.content_json,
+                    decrypted_json,
+                    event.origin_server_ts,
+                );
+
+                if (std.mem.eql(u8, event.event_type, "m.room.member")) {
+                    const maybe_state_key = try extractStateKeyFromTimelineMember(allocator, event.content_json);
+                    if (maybe_state_key) |state_key| {
+                        defer allocator.free(state_key);
+                        var member = try parseRoomMemberContent(allocator, state_key, event.content_json);
+                        defer member.deinit(allocator);
+                        try self.store.upsertRoomMember(
+                            room.room_id,
+                            member.user_id,
+                            member.membership,
+                            member.display_name,
+                        );
+                    }
+                } else if (std.mem.eql(u8, event.event_type, "m.room.name") and room_name == null) {
+                    if (try extractRoomName(allocator, event.content_json)) |name| {
+                        defer allocator.free(name);
+                        try self.store.upsertRoom(room.room_id, name, encryption_algorithm);
+                    }
+                } else if (std.mem.eql(u8, event.event_type, "m.room.encryption") and encryption_algorithm == null) {
+                    if (try extractEncryptionAlgorithm(allocator, event.content_json)) |algorithm| {
+                        defer allocator.free(algorithm);
+                        try self.store.upsertRoom(room.room_id, room_name, algorithm);
+                    }
+                }
+            }
+        }
+    }
+
+    fn processA2DEvent(
+        self: *MatrixDaemon,
+        allocator: std.mem.Allocator,
+        sender: []const u8,
+        sender_device: []const u8,
+        content_json: []const u8,
+    ) !void {
+        for (self.handlers.items) |handler| {
+            try handler.handleA2DEvent(allocator, sender, sender_device, content_json);
+        }
+    }
+
+    fn processD2DEvent(
+        self: *MatrixDaemon,
+        allocator: std.mem.Allocator,
+        sender: []const u8,
+        content_json: []const u8,
+    ) !void {
+        for (self.handlers.items) |handler| {
+            try handler.handleD2DEvent(allocator, sender, content_json);
+        }
+    }
+
+    fn dispatchPendingEvents(
+        self: *MatrixDaemon,
+        allocator: std.mem.Allocator,
+        pending_dispatches: []const PendingDispatch,
+    ) !void {
+        for (pending_dispatches) |pending| {
+            switch (pending) {
+                .a2d => |event| try self.processA2DEvent(
+                    allocator,
+                    event.sender,
+                    event.sender_device,
+                    event.content_json,
+                ),
+                .d2d => |event| try self.processD2DEvent(
+                    allocator,
+                    event.sender,
+                    event.content_json,
+                ),
+            }
+        }
+    }
+
+    fn hasPendingDeviceKeyRefreshUser(self: *MatrixDaemon, user_id: []const u8) bool {
+        for (self.pending_device_key_refresh_users.items) |existing| {
+            if (std.mem.eql(u8, existing, user_id)) return true;
+        }
+        return false;
+    }
+};
+
+fn appendA2DDispatch(
+    allocator: std.mem.Allocator,
+    pending_dispatches: *std.ArrayListUnmanaged(PendingDispatch),
+    sender: []const u8,
+    sender_device: []const u8,
+    content_json: []const u8,
+) !void {
+    try pending_dispatches.append(allocator, .{
+        .a2d = .{
+            .sender = try allocator.dupe(u8, sender),
+            .sender_device = try allocator.dupe(u8, sender_device),
+            .content_json = try allocator.dupe(u8, content_json),
+        },
+    });
+}
+
+fn appendD2DDispatch(
+    allocator: std.mem.Allocator,
+    pending_dispatches: *std.ArrayListUnmanaged(PendingDispatch),
+    sender: []const u8,
+    content_json: []const u8,
+) !void {
+    try pending_dispatches.append(allocator, .{
+        .d2d = .{
+            .sender = try allocator.dupe(u8, sender),
+            .content_json = try allocator.dupe(u8, content_json),
+        },
+    });
+}
+
+const ParsedRoomMember = struct {
+    user_id: []u8,
+    membership: []u8,
+    display_name: ?[]u8,
+
+    fn deinit(self: ParsedRoomMember, allocator: std.mem.Allocator) void {
+        allocator.free(self.user_id);
+        allocator.free(self.membership);
+        if (self.display_name) |value| allocator.free(value);
+    }
+};
+
+fn extractRoomName(allocator: std.mem.Allocator, content_json: []const u8) !?[]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content_json, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const name = obj.get("name") orelse return null;
+    if (name != .string) return error.ExpectedJsonString;
+    return @as(?[]u8, try allocator.dupe(u8, name.string));
+}
+
+fn extractEncryptionAlgorithm(allocator: std.mem.Allocator, content_json: []const u8) !?[]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content_json, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const algorithm = obj.get("algorithm") orelse return null;
+    if (algorithm != .string) return error.ExpectedJsonString;
+    return @as(?[]u8, try allocator.dupe(u8, algorithm.string));
+}
+
+fn parseRoomMemberContent(
+    allocator: std.mem.Allocator,
+    state_key: []const u8,
+    content_json: []const u8,
+) !ParsedRoomMember {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content_json, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const membership = obj.get("membership") orelse return error.MissingMembership;
+    if (membership != .string) return error.ExpectedJsonString;
+    const display_name: ?[]u8 = if (obj.get("displayname")) |display|
+        switch (display) {
+            .string => |value| try allocator.dupe(u8, value),
+            else => return error.ExpectedJsonString,
+        }
+    else
+        null;
+    errdefer if (display_name) |value| allocator.free(value);
+
+    return .{
+        .user_id = try allocator.dupe(u8, state_key),
+        .membership = try allocator.dupe(u8, membership.string),
+        .display_name = display_name,
+    };
+}
+
+fn extractStateKeyFromTimelineMember(allocator: std.mem.Allocator, content_json: []const u8) !?[]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content_json, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const state_key = obj.get("state_key") orelse return null;
+    if (state_key != .string) return error.ExpectedJsonString;
+    return @as(?[]u8, try allocator.dupe(u8, state_key.string));
+}
+
+fn extractOlmSenderKey(allocator: std.mem.Allocator, content_json: []const u8) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content_json, .{});
+    defer parsed.deinit();
+    return allocator.dupe(u8, (parsed.value.object.get("sender_key") orelse return error.MissingSenderKey).string);
+}
+
+fn parseOlmInnerEvent(allocator: std.mem.Allocator, decrypted: []const u8) !OlmInnerEvent {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, decrypted, .{});
+    defer parsed.deinit();
+
+    const obj = parsed.value.object;
+    const event_type = try allocator.dupe(u8, (obj.get("type") orelse return error.MissingType).string);
+    errdefer allocator.free(event_type);
+
+    const sender_device = if (obj.get("sender_device")) |value|
+        try allocator.dupe(u8, value.string)
+    else
+        null;
+    errdefer if (sender_device) |device| allocator.free(device);
+
+    const content = obj.get("content") orelse return error.MissingContent;
+    const content_json = try std.json.Stringify.valueAlloc(allocator, content, .{});
+    errdefer allocator.free(content_json);
+
+    return .{
+        .event_type = event_type,
+        .sender_device = sender_device,
+        .content_json = content_json,
+    };
+}
+
+const MockHandler = struct {
+    stop_daemon: ?*MatrixDaemon = null,
+    a2d_calls: usize = 0,
+    d2d_calls: usize = 0,
+    last_a2d_sender: ?[]u8 = null,
+    last_a2d_device: ?[]u8 = null,
+    last_a2d_content: ?[]u8 = null,
+    last_d2d_sender: ?[]u8 = null,
+    last_d2d_content: ?[]u8 = null,
+
+    fn deinit(self: *MockHandler, allocator: std.mem.Allocator) void {
+        if (self.last_a2d_sender) |value| allocator.free(value);
+        if (self.last_a2d_device) |value| allocator.free(value);
+        if (self.last_a2d_content) |value| allocator.free(value);
+        if (self.last_d2d_sender) |value| allocator.free(value);
+        if (self.last_d2d_content) |value| allocator.free(value);
+    }
+
+    fn asEventHandler(self: *MockHandler) EventHandler {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .handleA2DEvent = handleA2DEvent,
+                .handleD2DEvent = handleD2DEvent,
+            },
+        };
+    }
+
+    fn handleA2DEvent(
+        ptr: *anyopaque,
+        allocator: std.mem.Allocator,
+        sender: []const u8,
+        sender_device: []const u8,
+        content_json: []const u8,
+    ) !void {
+        _ = allocator;
+        const self: *MockHandler = @ptrCast(@alignCast(ptr));
+        self.a2d_calls += 1;
+        if (self.last_a2d_sender) |value| std.testing.allocator.free(value);
+        if (self.last_a2d_device) |value| std.testing.allocator.free(value);
+        if (self.last_a2d_content) |value| std.testing.allocator.free(value);
+        self.last_a2d_sender = try std.testing.allocator.dupe(u8, sender);
+        self.last_a2d_device = try std.testing.allocator.dupe(u8, sender_device);
+        self.last_a2d_content = try std.testing.allocator.dupe(u8, content_json);
+        if (self.stop_daemon) |daemon| daemon.stop();
+    }
+
+    fn handleD2DEvent(
+        ptr: *anyopaque,
+        allocator: std.mem.Allocator,
+        sender: []const u8,
+        content_json: []const u8,
+    ) !void {
+        _ = allocator;
+        const self: *MockHandler = @ptrCast(@alignCast(ptr));
+        self.d2d_calls += 1;
+        if (self.last_d2d_sender) |value| std.testing.allocator.free(value);
+        if (self.last_d2d_content) |value| std.testing.allocator.free(value);
+        self.last_d2d_sender = try std.testing.allocator.dupe(u8, sender);
+        self.last_d2d_content = try std.testing.allocator.dupe(u8, content_json);
+    }
+};
+
+fn openTestStore() !struct {
+    tmp_dir: std.testing.TmpDir,
+    store: store_mod.MatrixStore,
+} {
+    var tmp_dir = std.testing.tmpDir(.{});
+    errdefer tmp_dir.cleanup();
+
+    const tmp_path = try tmp_dir.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+
+    const db_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/matrix.db", .{tmp_path});
+    defer std.testing.allocator.free(db_path);
+
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    errdefer store.close();
+
+    return .{ .tmp_dir = tmp_dir, .store = store };
+}
+
+fn syncTransport(
+    allocator: std.mem.Allocator,
+    req: client_mod.HttpRequest,
+) !client_mod.HttpResponse {
+    if (!std.mem.eql(u8, req.method, "GET")) return error.UnexpectedMethod;
+    if (!std.mem.startsWith(u8, req.url, "https://hs.example/_matrix/client/v3/sync")) {
+        return error.UnexpectedUrl;
+    }
+
+    return .{
+        .status = 200,
+        .body = try allocator.dupe(u8,
+            \\{"next_batch":"s-next","to_device":{"events":[
+            \\{"type":"io.unseal.a2d","sender":"@alice:hs","content":{"msgtype":"task.execute","body":"hello"}},
+            \\{"type":"io.unseal.d2d","sender":"@bob:hs","content":{"msgtype":"auth.request","nonce":"n1"}}
+            \\]},"rooms":{"join":{}},"device_lists":{"changed":[]}}
+        ),
+    };
+}
+
+fn syncTransportWithJoinedRooms(
+    allocator: std.mem.Allocator,
+    req: client_mod.HttpRequest,
+) !client_mod.HttpResponse {
+    if (!std.mem.eql(u8, req.method, "GET")) return error.UnexpectedMethod;
+    if (!std.mem.startsWith(u8, req.url, "https://hs.example/_matrix/client/v3/sync")) {
+        return error.UnexpectedUrl;
+    }
+
+    return .{
+        .status = 200,
+        .body = try allocator.dupe(u8,
+            \\{"next_batch":"s-room","to_device":{"events":[]},"rooms":{"join":{"!room:hs":{
+            \\  "timeline":{"events":[
+            \\    {"event_id":"$timeline-1","type":"m.room.message","sender":"@alice:hs","content":{"msgtype":"m.text","body":"hi"},"origin_server_ts":1000}
+            \\  ]},
+            \\  "state":{"events":[
+            \\    {"type":"m.room.name","state_key":"","content":{"name":"Ops"}},
+            \\    {"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}},
+            \\    {"type":"m.room.member","state_key":"@alice:hs","content":{"membership":"join","displayname":"Alice"}}
+            \\  ]}
+            \\}}},"device_lists":{"changed":[]}}
+        ),
+    };
+}
+
+fn syncTransportWithEncryptedJoinedRoom(
+    allocator: std.mem.Allocator,
+    req: client_mod.HttpRequest,
+) !client_mod.HttpResponse {
+    if (!std.mem.eql(u8, req.method, "GET")) return error.UnexpectedMethod;
+    if (!std.mem.startsWith(u8, req.url, "https://hs.example/_matrix/client/v3/sync")) {
+        return error.UnexpectedUrl;
+    }
+
+    return .{
+        .status = 200,
+        .body = try allocator.dupe(u8,
+            \\{"next_batch":"s-room-enc","to_device":{"events":[]},"rooms":{"join":{"!room:hs":{
+            \\  "timeline":{"events":[
+            \\    {"event_id":"$enc-1","type":"m.room.encrypted","sender":"@alice:hs","content":{"algorithm":"m.megolm.v1.aes-sha2","session_id":"SID1","sender_key":"curve-alice","ciphertext":"cipher-room"},"origin_server_ts":1001}
+            \\  ]},
+            \\  "state":{"events":[
+            \\    {"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}
+            \\  ]}
+            \\}}},"device_lists":{"changed":[]}}
+        ),
+    };
+}
+
+fn syncTransportWithOtkCounts(
+    allocator: std.mem.Allocator,
+    req: client_mod.HttpRequest,
+) !client_mod.HttpResponse {
+    if (!std.mem.eql(u8, req.method, "GET")) return error.UnexpectedMethod;
+    if (!std.mem.startsWith(u8, req.url, "https://hs.example/_matrix/client/v3/sync")) {
+        return error.UnexpectedUrl;
+    }
+
+    return .{
+        .status = 200,
+        .body = try allocator.dupe(u8,
+            \\{"next_batch":"s-otk","to_device":{"events":[]},"rooms":{"join":{}},"device_lists":{"changed":["@u1:hs","@u2:hs"]},"device_one_time_keys_count":{"signed_curve25519":5}}
+        ),
+    };
+}
+
+test "MatrixDaemon.processA2DEvent and processD2DEvent dispatch to registered handlers" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransport,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    var handler = MockHandler{};
+    defer handler.deinit(std.testing.allocator);
+    try daemon.registerHandler(handler.asEventHandler());
+
+    try daemon.processA2DEvent(std.testing.allocator, "@alice:hs", "DEV_A", "{\"msgtype\":\"task.execute\"}");
+    try daemon.processD2DEvent(std.testing.allocator, "@bob:hs", "{\"msgtype\":\"auth.request\"}");
+
+    try std.testing.expectEqual(@as(usize, 1), handler.a2d_calls);
+    try std.testing.expectEqual(@as(usize, 1), handler.d2d_calls);
+    try std.testing.expectEqualStrings("@alice:hs", handler.last_a2d_sender.?);
+    try std.testing.expectEqualStrings("DEV_A", handler.last_a2d_device.?);
+    try std.testing.expectEqualStrings("{\"msgtype\":\"task.execute\"}", handler.last_a2d_content.?);
+    try std.testing.expectEqualStrings("@bob:hs", handler.last_d2d_sender.?);
+    try std.testing.expectEqualStrings("{\"msgtype\":\"auth.request\"}", handler.last_d2d_content.?);
+}
+
+test "MatrixDaemon.syncOnce dispatches plaintext to-device events and persists sync token" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransport,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    var handler = MockHandler{};
+    defer handler.deinit(std.testing.allocator);
+    try daemon.registerHandler(handler.asEventHandler());
+
+    try daemon.syncOnce(std.testing.allocator);
+
+    const sync_token = (try test_store.store.getSyncToken(std.testing.allocator)).?;
+    defer std.testing.allocator.free(sync_token);
+
+    try std.testing.expectEqual(@as(usize, 1), handler.a2d_calls);
+    try std.testing.expectEqual(@as(usize, 1), handler.d2d_calls);
+    try std.testing.expectEqual(@as(usize, 1), key_manager.persist_calls);
+    try std.testing.expectEqualStrings("s-next", sync_token);
+}
+
+test "MatrixDaemon.run stops when handler requests stop" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransport,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    var handler = MockHandler{ .stop_daemon = &daemon };
+    defer handler.deinit(std.testing.allocator);
+    try daemon.registerHandler(handler.asEventHandler());
+
+    try daemon.run();
+
+    try std.testing.expectEqual(@as(usize, 1), handler.a2d_calls);
+    try std.testing.expectEqual(@as(usize, 1), key_manager.persist_calls);
+    try std.testing.expect(!daemon.running.load(.acquire));
+}
+
+test "MatrixDaemon.processToDevice decrypts room_key and retries pending A2D" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransport,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{
+        .olm_plaintext =
+        \\{"type":"m.room_key","sender_device":"ALICEDEV","content":{"room_id":"!a2d_ALICEDEV_DEVICE:hs","session_id":"SID1","session_key":"SESS","algorithm":"m.megolm.v1.aes-sha2"}}
+        ,
+        .stored_key_info = .{
+            .room_id = "!a2d_ALICEDEV_DEVICE:hs",
+            .session_id = "SID1",
+            .sender_key = "curve-alice",
+        },
+        .retry_pending_specs = &.{.{
+            .sender_key = "curve-alice",
+            .session_id = "SID1",
+            .sender = "@alice:hs",
+            .sender_device = "ALICEDEV",
+            .content_json = "cipher-a2d",
+        }},
+        .megolm_plaintext = "{\"msgtype\":\"task.execute\",\"content\":{\"prompt\":\"hello from retry\"}}",
+    };
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    var handler = MockHandler{};
+    defer handler.deinit(std.testing.allocator);
+    try daemon.registerHandler(handler.asEventHandler());
+
+    const events = [_]client_mod.ToDeviceEvent{.{
+        .event_type = "m.room.encrypted",
+        .sender = "@alice:hs",
+        .content_json =
+        \\{"sender_key":"curve-alice","ciphertext":{"curve-me":{"body":"abc","type":0}}}
+        ,
+    }};
+
+    try daemon.processToDevice(std.testing.allocator, &events);
+
+    try std.testing.expectEqual(@as(usize, 1), key_manager.olm_decrypt_calls);
+    try std.testing.expectEqual(@as(usize, 1), key_manager.store_room_key_calls);
+    try std.testing.expectEqual(@as(usize, 1), key_manager.retry_pending_calls);
+    try std.testing.expectEqual(@as(usize, 1), key_manager.megolm_decrypt_calls);
+    try std.testing.expectEqual(@as(usize, 1), handler.a2d_calls);
+    try std.testing.expectEqualStrings("@alice:hs", handler.last_a2d_sender.?);
+    try std.testing.expectEqualStrings("ALICEDEV", handler.last_a2d_device.?);
+    try std.testing.expectEqualStrings("{\"msgtype\":\"task.execute\",\"content\":{\"prompt\":\"hello from retry\"}}", handler.last_a2d_content.?);
+}
+
+test "MatrixDaemon.processToDevice dispatches inner A2D from olm-encrypted to-device event" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransport,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{
+        .olm_plaintext =
+        \\{"type":"io.unseal.a2d","sender_device":"ALICEDEV","content":{"msgtype":"task.execute","body":"hello from olm"}}
+        ,
+    };
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    var handler = MockHandler{};
+    defer handler.deinit(std.testing.allocator);
+    try daemon.registerHandler(handler.asEventHandler());
+
+    const events = [_]client_mod.ToDeviceEvent{.{
+        .event_type = "m.room.encrypted",
+        .sender = "@alice:hs",
+        .content_json =
+        \\{"sender_key":"curve-alice","ciphertext":{"curve-me":{"body":"abc","type":0}}}
+        ,
+    }};
+
+    try daemon.processToDevice(std.testing.allocator, &events);
+
+    try std.testing.expectEqual(@as(usize, 1), key_manager.olm_decrypt_calls);
+    try std.testing.expectEqual(@as(usize, 1), handler.a2d_calls);
+    try std.testing.expectEqual(@as(usize, 0), handler.d2d_calls);
+    try std.testing.expectEqualStrings("@alice:hs", handler.last_a2d_sender.?);
+    try std.testing.expectEqualStrings("ALICEDEV", handler.last_a2d_device.?);
+    try std.testing.expectEqualStrings("{\"msgtype\":\"task.execute\",\"body\":\"hello from olm\"}", handler.last_a2d_content.?);
+}
+
+test "MatrixDaemon.processToDevice dispatches inner D2D from olm-encrypted to-device event" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransport,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{
+        .olm_plaintext =
+        \\{"type":"io.unseal.d2d","sender_device":"ALICEDEV","content":{"msgtype":"auth.request","nonce":"olm-d2d"}}
+        ,
+    };
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    var handler = MockHandler{};
+    defer handler.deinit(std.testing.allocator);
+    try daemon.registerHandler(handler.asEventHandler());
+
+    const events = [_]client_mod.ToDeviceEvent{.{
+        .event_type = "m.room.encrypted",
+        .sender = "@alice:hs",
+        .content_json =
+        \\{"sender_key":"curve-alice","ciphertext":{"curve-me":{"body":"abc","type":0}}}
+        ,
+    }};
+
+    try daemon.processToDevice(std.testing.allocator, &events);
+
+    try std.testing.expectEqual(@as(usize, 1), key_manager.olm_decrypt_calls);
+    try std.testing.expectEqual(@as(usize, 0), handler.a2d_calls);
+    try std.testing.expectEqual(@as(usize, 1), handler.d2d_calls);
+    try std.testing.expectEqualStrings("@alice:hs", handler.last_d2d_sender.?);
+    try std.testing.expectEqualStrings("{\"msgtype\":\"auth.request\",\"nonce\":\"olm-d2d\"}", handler.last_d2d_content.?);
+}
+
+test "MatrixDaemon.processToDevice queues pending A2D when Megolm session is missing" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransport,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer {
+        for (key_manager.pending_a2d.items) |event| event.deinit(std.testing.allocator);
+        key_manager.pending_a2d.deinit(std.testing.allocator);
+    }
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    const events = [_]client_mod.ToDeviceEvent{.{
+        .event_type = "io.unseal.a2d",
+        .sender = "@alice:hs",
+        .content_json =
+        \\{"algorithm":"m.megolm.v1.aes-sha2","device_id":"ALICEDEV","session_id":"SID1","sender_key":"curve-alice","ciphertext":"cipher-a2d"}
+        ,
+    }};
+
+    try daemon.processToDevice(std.testing.allocator, &events);
+
+    try std.testing.expectEqual(@as(usize, 1), key_manager.pending_a2d.items.len);
+    try std.testing.expectEqualStrings("curve-alice", key_manager.pending_a2d.items[0].sender_key);
+    try std.testing.expectEqualStrings("SID1", key_manager.pending_a2d.items[0].session_id);
+}
+
+test "MatrixDaemon.syncOnce stores joined room state members and timeline" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransportWithJoinedRooms,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    try daemon.syncOnce(std.testing.allocator);
+
+    const rooms = try test_store.store.getRooms(std.testing.allocator);
+    defer {
+        for (rooms) |*room| room.deinit(std.testing.allocator);
+        std.testing.allocator.free(rooms);
+    }
+    try std.testing.expectEqual(@as(usize, 1), rooms.len);
+    try std.testing.expectEqualStrings("!room:hs", rooms[0].room_id);
+    try std.testing.expectEqualStrings("Ops", rooms[0].name.?);
+    try std.testing.expectEqualStrings("m.megolm.v1.aes-sha2", rooms[0].encryption_algorithm.?);
+
+    const members = try test_store.store.getRoomMembers(std.testing.allocator, "!room:hs");
+    defer {
+        for (members) |*member| member.deinit(std.testing.allocator);
+        std.testing.allocator.free(members);
+    }
+    try std.testing.expectEqual(@as(usize, 1), members.len);
+    try std.testing.expectEqualStrings("@alice:hs", members[0].user_id);
+    try std.testing.expectEqualStrings("join", members[0].membership);
+    try std.testing.expectEqualStrings("Alice", members[0].display_name.?);
+
+    const events = try test_store.store.getRecentRoomEvents(std.testing.allocator, "!room:hs", 10);
+    defer {
+        for (events) |*event| event.deinit(std.testing.allocator);
+        std.testing.allocator.free(events);
+    }
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expectEqualStrings("$timeline-1", events[0].event_id);
+    try std.testing.expectEqualStrings("m.room.message", events[0].event_type);
+}
+
+test "MatrixDaemon.syncOnce stores decrypted joined room events when megolm session exists" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransportWithEncryptedJoinedRoom,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{
+        .room_megolm_plaintext = "{\"msgtype\":\"m.text\",\"body\":\"decrypted hi\"}",
+    };
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    try daemon.syncOnce(std.testing.allocator);
+
+    const events = try test_store.store.getRecentRoomEvents(std.testing.allocator, "!room:hs", 10);
+    defer {
+        for (events) |*event| event.deinit(std.testing.allocator);
+        std.testing.allocator.free(events);
+    }
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expectEqualStrings("$enc-1", events[0].event_id);
+    try std.testing.expectEqualStrings("m.room.encrypted", events[0].event_type);
+    try std.testing.expect(events[0].decrypted_json != null);
+    try std.testing.expectEqualStrings("{\"msgtype\":\"m.text\",\"body\":\"decrypted hi\"}", events[0].decrypted_json.?);
+    try std.testing.expectEqual(@as(usize, 1), key_manager.room_megolm_decrypt_calls);
+}
+
+test "MatrixDaemon.syncOnce replenishes OTK when sync count is low" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransportWithOtkCounts,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    try daemon.syncOnce(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), key_manager.replenish_calls);
+    try std.testing.expectEqual(@as(usize, 1), key_manager.persist_calls);
+    try std.testing.expectEqual(@as(usize, 1), daemon.device_list_change_batches);
+    try std.testing.expectEqual(@as(usize, 2), daemon.device_list_change_users);
+}
+
+test "MatrixDaemon.syncOnce queues device list changes for key refresh" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransportWithOtkCounts,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    try daemon.syncOnce(std.testing.allocator);
+
+    const users = try daemon.drainPendingDeviceKeyRefreshUsers();
+    defer {
+        for (users) |user_id| std.testing.allocator.free(user_id);
+        std.testing.allocator.free(users);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), users.len);
+    try std.testing.expectEqualStrings("@u1:hs", users[0]);
+    try std.testing.expectEqualStrings("@u2:hs", users[1]);
+
+    const drained_again = try daemon.drainPendingDeviceKeyRefreshUsers();
+    defer std.testing.allocator.free(drained_again);
+    try std.testing.expectEqual(@as(usize, 0), drained_again.len);
+}
+
+test "MatrixDaemon.syncOnce does not dispatch or advance token when persistence fails" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransport,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{
+        .persist_error = error.TestPersistFailed,
+    };
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    var handler = MockHandler{};
+    defer handler.deinit(std.testing.allocator);
+    try daemon.registerHandler(handler.asEventHandler());
+
+    try std.testing.expectError(error.TestPersistFailed, daemon.syncOnce(std.testing.allocator));
+
+    try std.testing.expectEqual(@as(usize, 0), handler.a2d_calls);
+    try std.testing.expectEqual(@as(usize, 0), handler.d2d_calls);
+    try std.testing.expect((try test_store.store.getSyncToken(std.testing.allocator)) == null);
+}
