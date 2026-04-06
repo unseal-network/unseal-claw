@@ -1208,7 +1208,7 @@ pub const DeviceVerification = struct {
                 "\"key_agreement_protocol\":\"{s}\"," ++
                 "\"message_authentication_code\":\"{s}\"," ++
                 "\"method\":\"m.sas.v1\"," ++
-                "\"short_authentication_string\":[{s}]," ++
+                "\"short_authentication_string\":[\"{s}\"]," ++
                 "\"transaction_id\":\"{s}\"}}",
             .{ commitment_b64, params.hash, params.key_agreement_protocol, params.message_authentication_code, params.short_authentication_string, txn_id },
         );
