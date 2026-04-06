@@ -13,6 +13,7 @@ const matrix_client_mod = @import("../matrix/client.zig");
 const unseal_mod = @import("unseal.zig");
 const device_verification_mod = @import("../crypto/device_verification.zig");
 const unseal_verification_mod = @import("unseal_verification.zig");
+const olm_mod = @import("../crypto/olm.zig");
 
 const log = std.log.scoped(.unseal_setup);
 
@@ -65,6 +66,67 @@ pub const SetupConfig = struct {
 };
 
 // ---------------------------------------------------------------------------
+// OlmAccount pickle helpers
+// ---------------------------------------------------------------------------
+
+/// Returns the pickle path for a given credentials path:
+/// e.g. "/home/user/.config/nullclaw/creds.json" → "/home/user/.config/nullclaw/creds.json.olm"
+/// Caller owns the returned slice.
+pub fn olmPicklePath(allocator: std.mem.Allocator, credentials_path: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}.olm", .{credentials_path});
+}
+
+/// A fixed pickle key — not a secret, just a stable byte sequence so the
+/// pickle format is self-consistent across restarts.
+const OLM_PICKLE_KEY = "nullclaw-olm-pickle-key-v1";
+
+/// Load an OlmAccount from the pickle file at `pickle_path`.
+/// If the file does not exist, initialise a fresh account and save the pickle.
+/// The caller is responsible for calling `account.deinit(allocator)`.
+pub fn loadOrInitOlmAccount(allocator: std.mem.Allocator, pickle_path: []const u8) !olm_mod.OlmAccount {
+    // Try to read an existing pickle.
+    const pickled = std.fs.cwd().readFileAlloc(allocator, pickle_path, 64 * 1024) catch |err| {
+        if (err == error.FileNotFound) {
+            // No pickle yet — create a fresh account and persist it.
+            const account = try olm_mod.OlmAccount.init(allocator);
+            errdefer account.deinit(allocator);
+            try saveOlmPickle(allocator, pickle_path, account);
+            log.info("olm: created new account, pickle saved to {s}", .{pickle_path});
+            return account;
+        }
+        return err;
+    };
+    defer allocator.free(pickled);
+
+    const account = olm_mod.OlmAccount.fromPickle(allocator, pickled, OLM_PICKLE_KEY) catch |err| {
+        log.warn("olm: failed to load pickle ({}) — creating fresh account", .{err});
+        const fresh = try olm_mod.OlmAccount.init(allocator);
+        errdefer fresh.deinit(allocator);
+        try saveOlmPickle(allocator, pickle_path, fresh);
+        return fresh;
+    };
+    log.info("olm: loaded account from pickle {s}", .{pickle_path});
+    return account;
+}
+
+/// Pickle `account` and write to `pickle_path`, creating directories as needed.
+pub fn saveOlmPickle(allocator: std.mem.Allocator, pickle_path: []const u8, account: olm_mod.OlmAccount) !void {
+    const pickled = try account.pickle(allocator, OLM_PICKLE_KEY);
+    defer allocator.free(pickled);
+
+    // Ensure parent directory exists.
+    if (std.fs.path.dirname(pickle_path)) |dir| {
+        std.fs.cwd().makePath(dir) catch |err| {
+            if (err != error.PathAlreadyExists) return err;
+        };
+    }
+
+    const file = try std.fs.cwd().createFile(pickle_path, .{});
+    defer file.close();
+    try file.writeAll(pickled);
+}
+
+// ---------------------------------------------------------------------------
 // loadCredentials — returns null when file is missing
 // ---------------------------------------------------------------------------
 
@@ -93,12 +155,19 @@ pub fn loadCredentials(allocator: std.mem.Allocator, path: []const u8) !?Credent
     const device_id = try allocator.dupe(u8, did);
     errdefer allocator.free(device_id);
     const user_id = try allocator.dupe(u8, uid);
+    errdefer allocator.free(user_id);
+
+    const dst: ?[]u8 = if (obj.get("device_session_token")) |v|
+        try allocator.dupe(u8, v.string)
+    else
+        null;
 
     return Credentials{
         .homeserver = homeserver,
         .access_token = access_token,
         .device_id = device_id,
         .user_id = user_id,
+        .device_session_token = dst,
     };
 }
 
@@ -117,14 +186,14 @@ pub fn saveCredentials(
         try std.fs.cwd().makePath(dir_path);
     }
 
-    const json = try std.fmt.allocPrint(allocator,
-        \\{{"homeserver":"{s}","access_token":"{s}","device_id":"{s}","user_id":"{s}"}}
-    , .{
-        creds.homeserver,
-        creds.access_token,
-        creds.device_id,
-        creds.user_id,
-    });
+    const json = if (creds.device_session_token) |dst|
+        try std.fmt.allocPrint(allocator,
+            \\{{"homeserver":"{s}","access_token":"{s}","device_id":"{s}","user_id":"{s}","device_session_token":"{s}"}}
+        , .{ creds.homeserver, creds.access_token, creds.device_id, creds.user_id, dst })
+    else
+        try std.fmt.allocPrint(allocator,
+            \\{{"homeserver":"{s}","access_token":"{s}","device_id":"{s}","user_id":"{s}"}}
+        , .{ creds.homeserver, creds.access_token, creds.device_id, creds.user_id });
     defer allocator.free(json);
 
     const file = try std.fs.cwd().createFile(path, .{});
@@ -341,7 +410,7 @@ fn discoverHomeserver(
 // discoverMas — fetch MAS endpoints from homeserver
 // ---------------------------------------------------------------------------
 
-const MasEndpoints = struct {
+pub const MasEndpoints = struct {
     issuer: []u8,
     device_auth_endpoint: []u8,
     token_endpoint: []u8,
@@ -450,7 +519,7 @@ fn getIssuerFromWellKnown(
     return try allocator.dupe(u8, issuer_val.string);
 }
 
-fn discoverMas(
+pub fn discoverMas(
     allocator: std.mem.Allocator,
     transport: TransportFn,
     homeserver_url: []const u8,
@@ -502,6 +571,21 @@ fn discoverMas(
 // runDeviceAuth — MAS Device Authorization Grant
 // ---------------------------------------------------------------------------
 
+/// Generate a random 10-character uppercase alphanumeric device ID.
+/// This is used as the device scope in the MAS device authorization grant
+/// (MSC2967: the token must carry `device:<device_id>` in its scope).
+fn generateDeviceId(allocator: std.mem.Allocator) ![]u8 {
+    const CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    const LEN = 10;
+    const buf = try allocator.alloc(u8, LEN);
+    var rand_bytes: [LEN]u8 = undefined;
+    std.crypto.random.bytes(&rand_bytes);
+    for (rand_bytes, 0..) |b, i| {
+        buf[i] = CHARS[b % CHARS.len];
+    }
+    return buf;
+}
+
 pub fn runDeviceAuth(
     allocator: std.mem.Allocator,
     transport: TransportFn,
@@ -511,8 +595,19 @@ pub fn runDeviceAuth(
     const mas = try discoverMas(allocator, transport, homeserver_url);
     defer mas.deinit(allocator);
 
+    // Generate device_id before the device authorization request so we can
+    // include it in the OAuth scope.  MSC2967/MAS requires the token to carry
+    // `urn:matrix:org.matrix.msc2967.client:device:<device_id>` in its scope
+    // for device-specific operations (keys/upload, sendToDevice, etc.).
+    const generated_device_id = try generateDeviceId(allocator);
+    defer allocator.free(generated_device_id);
+
     // POST to device_authorization endpoint
-    const da_body = try std.fmt.allocPrint(allocator, "client_id={s}&scope=openid%20urn:matrix:org.matrix.msc2967.client:api:*", .{client_id});
+    const da_body = try std.fmt.allocPrint(
+        allocator,
+        "client_id={s}&scope=openid%20urn:matrix:org.matrix.msc2967.client:api:*%20urn:matrix:org.matrix.msc2967.client:device:{s}",
+        .{ client_id, generated_device_id },
+    );
     defer allocator.free(da_body);
 
     var da_headers = [_][2][]const u8{.{ "Content-Type", "application/x-www-form-urlencoded" }};
@@ -562,6 +657,8 @@ pub fn runDeviceAuth(
 
     const expires_at = std.time.timestamp() + expires_in;
     var access_token: ?[]u8 = null;
+    var saved_device_session_token: ?[]u8 = null;
+    defer if (saved_device_session_token) |dst| allocator.free(dst);
 
     while (std.time.timestamp() < expires_at) {
         std.Thread.sleep(poll_interval * std.time.ns_per_s);
@@ -581,13 +678,15 @@ pub fn runDeviceAuth(
 
             // Check for device_session_token (MAS specific)
             if (tok_parsed.value.object.get("device_session_token")) |ds_token| {
+                // Save device_session_token for long-lived re-auth
+                saved_device_session_token = try allocator.dupe(u8, ds_token.string);
                 // Exchange device_session_token for real Matrix access_token
                 const exchanged = try exchangeDeviceSession(allocator, transport, mas.issuer, ds_token.string);
                 defer allocator.free(exchanged.access_token);
                 access_token = try allocator.dupe(u8, exchanged.access_token);
                 break;
             }
-            
+
             // Fallback: use access_token directly
             const tok = tok_parsed.value.object.get("access_token") orelse continue;
             access_token = try allocator.dupe(u8, tok.string);
@@ -640,28 +739,31 @@ pub fn runDeviceAuth(
     defer whoami_parsed.deinit();
 
     const user_id = (whoami_parsed.value.object.get("user_id") orelse return error.MissingUserId).string;
-    // Generate unique device_id if server doesn't provide one
-    var rand_bytes: [8]u8 = undefined;
-    std.crypto.random.bytes(&rand_bytes);
-    var device_id_buf: [17]u8 = undefined;
-    const hex_chars = "0123456789abcdef";
-    for (rand_bytes, 0..) |b, i| {
-        device_id_buf[i*2] = hex_chars[b >> 4];
-        device_id_buf[i*2+1] = hex_chars[b & 0xF];
-    }
-    const device_id = if (whoami_parsed.value.object.get("device_id")) |did| did.string else device_id_buf[0..16];
+
+    // Use the device_id we generated before the device authorization request.
+    // Because we included `urn:matrix:org.matrix.msc2967.client:device:<id>` in
+    // the OAuth scope, MAS created the device with exactly that ID.  We do not
+    // need to call GET /devices to discover it.  Some non-MAS homeservers return
+    // device_id in whoami; we accept that too but our generated ID takes precedence
+    // since it is guaranteed to match the token scope.
+    const device_id_owned = try allocator.dupe(u8, generated_device_id);
+    errdefer allocator.free(device_id_owned);
 
     const homeserver_owned = try allocator.dupe(u8, homeserver_url);
     errdefer allocator.free(homeserver_owned);
-    const device_id_owned = try allocator.dupe(u8, device_id);
-    errdefer allocator.free(device_id_owned);
     const user_id_owned = try allocator.dupe(u8, user_id);
+    errdefer allocator.free(user_id_owned);
+
+    // Transfer ownership of device_session_token — clear defer so it isn't freed here.
+    const dst_owned = saved_device_session_token;
+    saved_device_session_token = null;
 
     return Credentials{
         .homeserver = homeserver_owned,
         .access_token = final_token,
         .device_id = device_id_owned,
         .user_id = user_id_owned,
+        .device_session_token = dst_owned,
     };
 }
 
@@ -790,7 +892,20 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
     var creds = try runDeviceAuth(allocator, transport, homeserver, client_id);
     errdefer creds.deinit(allocator);
 
-    // Device verification flow (required for E2E encryption).
+    // Initialise OlmAccount for this device (fresh — first launch).
+    const pickle_path = try olmPicklePath(allocator, cfg.credentials_path);
+    defer allocator.free(pickle_path);
+
+    var account = try olm_mod.OlmAccount.init(allocator);
+    defer account.deinit(allocator);
+
+    // Persist credentials and OlmAccount pickle immediately after auth so that
+    // if verification is interrupted or fails the credentials are not lost.
+    // runVerificationIfNeeded will pick them up on next startup.
+    try saveCredentials(allocator, cfg.credentials_path, creds);
+    log.info("unseal setup: credentials saved to {s}", .{cfg.credentials_path});
+
+    // Upload device keys to the homeserver before running verification.
     var verification = device_verification_mod.DeviceVerification.init(
         allocator,
         homeserver,
@@ -798,6 +913,11 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
         creds.device_id,
         creds.user_id,
     );
+    defer verification.deinit();
+
+    verification.uploadDeviceKeys(transport, account) catch |err| {
+        log.warn("unseal setup: uploadDeviceKeys failed ({}), continuing", .{err});
+    };
 
     const is_verified = verification.checkStatus(transport) catch |err| blk: {
         log.warn("Could not check verification status: {}", .{err});
@@ -820,14 +940,77 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
     }
 
     // Upload cross-signing keys (MSC4153) after device verification.
-    verifyCrossSigning(allocator, transport, homeserver, creds.access_token) catch |err| { log.warn("cross-signing skipped: {}", .{err}); };
+    verifyCrossSigning(allocator, transport, homeserver, creds.access_token) catch |err| {
+        log.warn("cross-signing skipped: {}", .{err});
+    };
     log.info("unseal setup: cross-signing keys uploaded", .{});
 
-    // Persist credentials.
-    try saveCredentials(allocator, cfg.credentials_path, creds);
-    log.info("unseal setup: credentials saved to {s}", .{cfg.credentials_path});
+    saveOlmPickle(allocator, pickle_path, account) catch |err| {
+        log.warn("unseal setup: failed to save olm pickle: {}", .{err});
+    };
+    log.info("unseal setup: olm pickle saved to {s}", .{pickle_path});
 
     return creds;
+}
+
+// ---------------------------------------------------------------------------
+// runVerificationIfNeeded — check and run device verification on existing creds
+// ---------------------------------------------------------------------------
+
+/// Check whether the device in `creds` is already verified.
+/// If not, display the verification menu and run the interactive flow.
+///
+/// Called by `main.ensureLoggedIn` on the fast-path (existing credentials)
+/// so that re-runs after a partial first-login also complete verification.
+/// `credentials_path` is used to derive the OlmAccount pickle sidecar path.
+pub fn runVerificationIfNeeded(
+    allocator: std.mem.Allocator,
+    transport_fn: matrix_client_mod.TransportFn,
+    creds: Credentials,
+    credentials_path: []const u8,
+) !void {
+    const transport = matrix_client_mod.wrapTransport(transport_fn);
+
+    // Load (or create) the OlmAccount from the pickle sidecar.
+    const pickle_path = try olmPicklePath(allocator, credentials_path);
+    defer allocator.free(pickle_path);
+
+    var account = try loadOrInitOlmAccount(allocator, pickle_path);
+    defer account.deinit(allocator);
+
+    var verification = device_verification_mod.DeviceVerification.init(
+        allocator,
+        creds.homeserver,
+        creds.access_token,
+        creds.device_id,
+        creds.user_id,
+    );
+    defer verification.deinit();
+
+    // (Re-)upload device keys so the homeserver always has our current key material.
+    verification.uploadDeviceKeys(transport, account) catch |err| {
+        log.warn("runVerificationIfNeeded: uploadDeviceKeys failed ({}), continuing", .{err});
+    };
+
+    const is_verified = verification.checkStatus(transport) catch |err| blk: {
+        log.warn("runVerificationIfNeeded: could not check verification status: {}", .{err});
+        break :blk false;
+    };
+
+    if (is_verified) return;
+
+    // Show menu and run verification
+    const method = try unseal_verification_mod.displayVerificationMenu();
+
+    const result = try verification.runFlow(transport, .{
+        .preferred_method = method,
+        .timeout_ms = 120000,
+        .retry_count = 3,
+    });
+
+    if (!result.success) {
+        return error.DeviceVerificationFailed;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1020,12 +1203,28 @@ test "saveCredentials and loadCredentials round-trip" {
 }
 
 test "runDeviceAuth returns credentials via mock transport" {
+    // The device_id is generated by runDeviceAuth (not from whoami) since we
+    // include the device scope in the authorization request.  We verify it is
+    // a non-empty 10-character uppercase alphanumeric string.
     const allocator = std.testing.allocator;
     var creds = try runDeviceAuth(allocator, mockTransport, "https://example.com", "test_client");
     defer creds.deinit(allocator);
     try std.testing.expectEqualStrings("tok_test", creds.access_token);
     try std.testing.expectEqualStrings("@test:example.com", creds.user_id);
-    try std.testing.expectEqualStrings("DEVTEST", creds.device_id);
+    try std.testing.expectEqual(@as(usize, 10), creds.device_id.len);
+}
+
+test "runDeviceAuth device_id is 10 uppercase alphanumeric chars" {
+    // MSC2967: we generate the device_id ourselves so we can include it in the
+    // OAuth scope (`urn:matrix:org.matrix.msc2967.client:device:<id>`).
+    // The generated ID must be a 10-char uppercase alphanumeric string.
+    const allocator = std.testing.allocator;
+    var creds = try runDeviceAuth(allocator, mockTransport, "https://example.com", "test_client");
+    defer creds.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 10), creds.device_id.len);
+    for (creds.device_id) |ch| {
+        try std.testing.expect((ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9'));
+    }
 }
 
 test "verifyCrossSigning succeeds with mock transport" {
@@ -1338,3 +1537,9 @@ test "exchangeDeviceSession returns new access token" {
     try std.testing.expectEqualStrings("new_tok_test", result.access_token);
     try std.testing.expectEqual(@as(i64, 3600), result.expires_in);
 }
+
+// NOTE: The GET /devices fallback (previously used to find the device_id on MAS
+// servers that omit device_id from whoami) has been removed.  We now generate the
+// device_id ourselves before the device authorization request and include it in
+// the OAuth scope (`urn:matrix:org.matrix.msc2967.client:device:<id>`), so MAS
+// creates the device with exactly that ID.  No server round-trip needed.

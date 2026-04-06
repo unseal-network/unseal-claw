@@ -93,6 +93,18 @@ pub const OlmAccount = struct {
         if (rc == c.olm_error()) return OlmError.OlmUnpickleFailed;
         return OlmAccount{ .ptr = ptr, .backing = backing };
     }
+
+    /// Sign `message` with the account's Ed25519 identity key using libolm's
+    /// `olm_account_sign`.  Returns a base64-encoded (no-padding) signature.
+    /// The caller owns the returned slice and must free it.
+    pub fn sign(self: OlmAccount, allocator: std.mem.Allocator, message: []const u8) ![]u8 {
+        const sig_len = c.olm_account_signature_length(self.ptr);
+        const buf = try allocator.alloc(u8, sig_len);
+        errdefer allocator.free(buf);
+        const rc = c.olm_account_sign(self.ptr, message.ptr, message.len, buf.ptr, sig_len);
+        if (rc == c.olm_error()) return OlmError.OlmInitFailed;
+        return buf;
+    }
 };
 
 pub const MessageType = enum(usize) {
@@ -250,6 +262,45 @@ pub const OlmSession = struct {
         const result = try allocator.dupe(u8, plain_buf[0..actual_len]);
         allocator.free(plain_buf); // errdefer won't fire since no error after this
         return result;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// SAS ephemeral key pair (X25519 for SAS key agreement)
+// ---------------------------------------------------------------------------
+
+/// An ephemeral Curve25519 key pair used for SAS key agreement.
+/// The public key is base64-encoded (no padding, standard alphabet) for
+/// inclusion in m.key.verification.key to-device messages.
+pub const SasKeyPair = struct {
+    secret: [std.crypto.dh.X25519.secret_length]u8,
+    public: [std.crypto.dh.X25519.public_length]u8,
+
+    pub fn generate() SasKeyPair {
+        const kp = std.crypto.dh.X25519.KeyPair.generate();
+        return SasKeyPair{
+            .secret = kp.secret_key,
+            .public = kp.public_key,
+        };
+    }
+
+    /// Return the public key as base64-encoded (no padding) string.
+    /// Caller owns the returned slice.
+    pub fn publicKeyBase64(self: SasKeyPair, allocator: std.mem.Allocator) ![]u8 {
+        const enc = std.base64.standard_no_pad.Encoder;
+        const len = enc.calcSize(self.public.len);
+        const buf = try allocator.alloc(u8, len);
+        _ = enc.encode(buf, &self.public);
+        return buf;
+    }
+
+    /// Perform X25519 ECDH with `their_public_b64` (base64, no padding).
+    /// Returns the 32-byte shared secret.
+    pub fn ecdh(self: SasKeyPair, their_public_b64: []const u8) ![32]u8 {
+        const dec = std.base64.standard_no_pad.Decoder;
+        var their_pub: [std.crypto.dh.X25519.public_length]u8 = undefined;
+        try dec.decode(&their_pub, their_public_b64);
+        return try std.crypto.dh.X25519.scalarmult(self.secret, their_pub);
     }
 };
 

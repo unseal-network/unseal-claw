@@ -94,9 +94,87 @@ pub const ToDeviceEvent = struct {
     content_json: []const u8,
 };
 
+pub const WhoamiResult = struct {
+    user_id: []u8,
+    device_id: ?[]u8,
+    pub fn deinit(self: WhoamiResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.user_id);
+        if (self.device_id) |d| allocator.free(d);
+    }
+};
+
+pub const OtkCounts = struct {
+    curve25519: ?u32 = null,
+    signed_curve25519: ?u32 = null,
+};
+
+pub const StateEvent = struct {
+    event_type: []u8,
+    state_key: []u8,
+    content_json: []u8,
+    pub fn deinit(self: StateEvent, allocator: std.mem.Allocator) void {
+        allocator.free(self.event_type);
+        allocator.free(self.state_key);
+        allocator.free(self.content_json);
+    }
+};
+
+pub const TimelineEvent = struct {
+    event_id: []u8,
+    sender: []u8,
+    event_type: []u8,
+    content_json: []u8,
+    origin_server_ts: i64,
+    pub fn deinit(self: TimelineEvent, allocator: std.mem.Allocator) void {
+        allocator.free(self.event_id);
+        allocator.free(self.sender);
+        allocator.free(self.event_type);
+        allocator.free(self.content_json);
+    }
+};
+
+pub const JoinedRoom = struct {
+    room_id: []u8,
+    timeline: []TimelineEvent,
+    state: []StateEvent,
+    pub fn deinit(self: JoinedRoom, allocator: std.mem.Allocator) void {
+        allocator.free(self.room_id);
+        for (self.timeline) |*ev| ev.deinit(allocator);
+        allocator.free(self.timeline);
+        for (self.state) |*ev| ev.deinit(allocator);
+        allocator.free(self.state);
+    }
+};
+
+pub const RoomMember = struct {
+    user_id: []u8,
+    membership: []u8,
+    display_name: ?[]u8,
+    pub fn deinit(self: RoomMember, allocator: std.mem.Allocator) void {
+        allocator.free(self.user_id);
+        allocator.free(self.membership);
+        if (self.display_name) |d| allocator.free(d);
+    }
+};
+
+pub const RoomMessagesResult = struct {
+    start: []u8,
+    end: ?[]u8,
+    chunk: []TimelineEvent,
+    pub fn deinit(self: RoomMessagesResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.start);
+        if (self.end) |e| allocator.free(e);
+        for (self.chunk) |*ev| ev.deinit(allocator);
+        allocator.free(self.chunk);
+    }
+};
+
 pub const SyncResult = struct {
     next_batch: []u8,
     to_device_events: []ToDeviceEvent,
+    joined_rooms: []JoinedRoom,
+    device_lists_changed: [][]u8,
+    otk_counts: ?OtkCounts,
 
     pub fn deinit(self: SyncResult, allocator: std.mem.Allocator) void {
         allocator.free(self.next_batch);
@@ -106,6 +184,10 @@ pub const SyncResult = struct {
             allocator.free(ev.content_json);
         }
         allocator.free(self.to_device_events);
+        for (self.joined_rooms) |*jr| jr.deinit(allocator);
+        allocator.free(self.joined_rooms);
+        for (self.device_lists_changed) |uid| allocator.free(uid);
+        allocator.free(self.device_lists_changed);
     }
 };
 
@@ -115,7 +197,6 @@ pub const MatrixClient = struct {
     access_token: []const u8,
     device_id: []const u8,
     transport: TransportFn,
-    since_token: ?[]u8,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -130,24 +211,24 @@ pub const MatrixClient = struct {
             .access_token = access_token,
             .device_id = device_id,
             .transport = transport,
-            .since_token = null,
         };
     }
 
     pub fn deinit(self: *MatrixClient) void {
-        if (self.since_token) |token| {
-            self.allocator.free(token);
-            self.since_token = null;
-        }
+        _ = self;
     }
 
-    pub fn sync(self: *MatrixClient) !SyncResult {
+    pub fn sync(self: *MatrixClient, since: ?[]const u8, timeout_ms: u32) !SyncResult {
         var url_buf = std.array_list.Managed(u8).init(self.allocator);
         defer url_buf.deinit();
         const writer = url_buf.writer();
-        try writer.print("{s}/_matrix/client/v3/sync?access_token={s}", .{ self.base_url, self.access_token });
-        if (self.since_token) |since| {
-            try writer.print("&since={s}", .{since});
+        try writer.print("{s}/_matrix/client/v3/sync?access_token={s}&timeout={d}", .{
+            self.base_url,
+            self.access_token,
+            timeout_ms,
+        });
+        if (since) |s| {
+            try writer.print("&since={s}", .{s});
         }
 
         const req = HttpRequest{
@@ -163,15 +244,7 @@ pub const MatrixClient = struct {
             return error.SyncFailed;
         }
 
-        const result = try parseSyncResponse(self.allocator, resp.body);
-
-        // Update since_token for next sync
-        if (self.since_token) |old_token| {
-            self.allocator.free(old_token);
-        }
-        self.since_token = try self.allocator.dupe(u8, result.next_batch);
-
-        return result;
+        return try parseSyncResponse(self.allocator, resp.body);
     }
 
     pub fn sendToDevice(
@@ -207,35 +280,229 @@ pub const MatrixClient = struct {
             return error.SendFailed;
         }
     }
+
+    pub fn sendRoomEvent(
+        self: *MatrixClient,
+        room_id: []const u8,
+        event_type: []const u8,
+        content_json: []const u8,
+        txn_id: []const u8,
+    ) ![]u8 {
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer url_buf.deinit();
+        try url_buf.writer().print(
+            "{s}/_matrix/client/v3/rooms/{s}/send/{s}/{s}?access_token={s}",
+            .{ self.base_url, room_id, event_type, txn_id, self.access_token },
+        );
+        const url = try url_buf.toOwnedSlice();
+        defer self.allocator.free(url);
+        const resp = try self.transport(self.allocator, .{
+            .method = "PUT",
+            .url = url,
+            .body = content_json,
+            .headers = &.{.{ "Content-Type", "application/json" }},
+        });
+        defer self.allocator.free(resp.body);
+        if (resp.status != 200) return error.SendFailed;
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{});
+        defer parsed.deinit();
+        const eid = parsed.value.object.get("event_id") orelse return error.MissingEventId;
+        return try self.allocator.dupe(u8, eid.string);
+    }
+
+    pub fn getRoomMessages(
+        self: *MatrixClient,
+        room_id: []const u8,
+        from: ?[]const u8,
+        limit: u32,
+    ) !RoomMessagesResult {
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer url_buf.deinit();
+        try url_buf.writer().print(
+            "{s}/_matrix/client/v3/rooms/{s}/messages?access_token={s}&dir=b&limit={d}",
+            .{ self.base_url, room_id, self.access_token, limit },
+        );
+        if (from) |f| try url_buf.writer().print("&from={s}", .{f});
+        const url = try url_buf.toOwnedSlice();
+        defer self.allocator.free(url);
+        const resp = try self.transport(self.allocator, .{ .method = "GET", .url = url });
+        defer self.allocator.free(resp.body);
+        if (resp.status != 200) return error.GetMessagesFailed;
+        return parseRoomMessages(self.allocator, resp.body);
+    }
+
+    pub fn getRoomMembers(self: *MatrixClient, room_id: []const u8) ![]RoomMember {
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer url_buf.deinit();
+        try url_buf.writer().print(
+            "{s}/_matrix/client/v3/rooms/{s}/members?access_token={s}",
+            .{ self.base_url, room_id, self.access_token },
+        );
+        const url = try url_buf.toOwnedSlice();
+        defer self.allocator.free(url);
+        const resp = try self.transport(self.allocator, .{ .method = "GET", .url = url });
+        defer self.allocator.free(resp.body);
+        if (resp.status != 200) return error.GetMembersFailed;
+        return parseRoomMembers(self.allocator, resp.body);
+    }
+
+    pub fn getJoinedRooms(self: *MatrixClient) ![][]u8 {
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer url_buf.deinit();
+        try url_buf.writer().print(
+            "{s}/_matrix/client/v3/joined_rooms?access_token={s}",
+            .{ self.base_url, self.access_token },
+        );
+        const url = try url_buf.toOwnedSlice();
+        defer self.allocator.free(url);
+        const resp = try self.transport(self.allocator, .{ .method = "GET", .url = url });
+        defer self.allocator.free(resp.body);
+        if (resp.status != 200) return error.GetJoinedRoomsFailed;
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{});
+        defer parsed.deinit();
+        const arr = parsed.value.object.get("joined_rooms") orelse return &.{};
+        var rooms: std.ArrayListUnmanaged([]u8) = .empty;
+        errdefer {
+            for (rooms.items) |r| self.allocator.free(r);
+            rooms.deinit(self.allocator);
+        }
+        for (arr.array.items) |item| {
+            try rooms.append(self.allocator, try self.allocator.dupe(u8, item.string));
+        }
+        return try rooms.toOwnedSlice(self.allocator);
+    }
+
+    pub fn uploadKeys(self: *MatrixClient, device_keys_json: []const u8, one_time_keys_json: []const u8) !void {
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer url_buf.deinit();
+        try url_buf.writer().print(
+            "{s}/_matrix/client/v3/keys/upload?access_token={s}",
+            .{ self.base_url, self.access_token },
+        );
+        const url = try url_buf.toOwnedSlice();
+        defer self.allocator.free(url);
+        const body = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"device_keys\":{s},\"one_time_keys\":{s}}}",
+            .{ device_keys_json, one_time_keys_json },
+        );
+        defer self.allocator.free(body);
+        const resp = try self.transport(self.allocator, .{
+            .method = "POST",
+            .url = url,
+            .body = body,
+            .headers = &.{.{ "Content-Type", "application/json" }},
+        });
+        defer self.allocator.free(resp.body);
+        if (resp.status != 200) return error.UploadKeysFailed;
+    }
+
+    pub fn queryKeys(self: *MatrixClient, user_ids_json: []const u8) ![]u8 {
+        // Returns raw JSON response body (owned)
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer url_buf.deinit();
+        try url_buf.writer().print(
+            "{s}/_matrix/client/v3/keys/query?access_token={s}",
+            .{ self.base_url, self.access_token },
+        );
+        const url = try url_buf.toOwnedSlice();
+        defer self.allocator.free(url);
+        const body = try std.fmt.allocPrint(self.allocator, "{{\"device_keys\":{s}}}", .{user_ids_json});
+        defer self.allocator.free(body);
+        const resp = try self.transport(self.allocator, .{
+            .method = "POST",
+            .url = url,
+            .body = body,
+            .headers = &.{.{ "Content-Type", "application/json" }},
+        });
+        if (resp.status != 200) {
+            self.allocator.free(resp.body);
+            return error.QueryKeysFailed;
+        }
+        return resp.body; // caller owns
+    }
+
+    pub fn claimKeys(self: *MatrixClient, one_time_keys_json: []const u8) ![]u8 {
+        // one_time_keys_json: {"@user:hs": {"DEVICEID": "signed_curve25519"}}
+        // Returns raw JSON response body (owned)
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer url_buf.deinit();
+        try url_buf.writer().print(
+            "{s}/_matrix/client/v3/keys/claim?access_token={s}",
+            .{ self.base_url, self.access_token },
+        );
+        const url = try url_buf.toOwnedSlice();
+        defer self.allocator.free(url);
+        const body = try std.fmt.allocPrint(self.allocator, "{{\"one_time_keys\":{s}}}", .{one_time_keys_json});
+        defer self.allocator.free(body);
+        const resp = try self.transport(self.allocator, .{
+            .method = "POST",
+            .url = url,
+            .body = body,
+            .headers = &.{.{ "Content-Type", "application/json" }},
+        });
+        if (resp.status != 200) {
+            self.allocator.free(resp.body);
+            return error.ClaimKeysFailed;
+        }
+        return resp.body; // caller owns
+    }
+
+    pub fn whoami(self: *MatrixClient) !WhoamiResult {
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer url_buf.deinit();
+        try url_buf.writer().print(
+            "{s}/_matrix/client/v3/account/whoami?access_token={s}",
+            .{ self.base_url, self.access_token },
+        );
+        const url = try url_buf.toOwnedSlice();
+        defer self.allocator.free(url);
+        const resp = try self.transport(self.allocator, .{ .method = "GET", .url = url });
+        defer self.allocator.free(resp.body);
+        if (resp.status != 200) return error.WhoamiFailed;
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{});
+        defer parsed.deinit();
+        const uid = parsed.value.object.get("user_id") orelse return error.MissingUserId;
+        const user_id = try self.allocator.dupe(u8, uid.string);
+        errdefer self.allocator.free(user_id);
+        const device_id: ?[]u8 = if (parsed.value.object.get("device_id")) |did|
+            try self.allocator.dupe(u8, did.string)
+        else
+            null;
+        return WhoamiResult{ .user_id = user_id, .device_id = device_id };
+    }
 };
 
 fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
-
     const root = parsed.value;
 
     const next_batch = try allocator.dupe(u8, root.object.get("next_batch").?.string);
     errdefer allocator.free(next_batch);
 
-    var events = std.array_list.Managed(ToDeviceEvent).init(allocator);
-    defer events.deinit();
-
+    // Parse to_device events
+    var events: std.ArrayListUnmanaged(ToDeviceEvent) = .empty;
+    errdefer {
+        for (events.items) |ev| {
+            allocator.free(ev.event_type);
+            allocator.free(ev.sender);
+            allocator.free(ev.content_json);
+        }
+        events.deinit(allocator);
+    }
     if (root.object.get("to_device")) |to_device| {
         if (to_device.object.get("events")) |events_val| {
             for (events_val.array.items) |ev| {
                 const event_obj = ev.object;
                 const ev_type = try allocator.dupe(u8, event_obj.get("type").?.string);
                 errdefer allocator.free(ev_type);
-
                 const sender = try allocator.dupe(u8, event_obj.get("sender").?.string);
                 errdefer allocator.free(sender);
-
                 const content = event_obj.get("content").?;
                 const content_json = try std.json.Stringify.valueAlloc(allocator, content, .{});
                 errdefer allocator.free(content_json);
-
-                try events.append(ToDeviceEvent{
+                try events.append(allocator, ToDeviceEvent{
                     .event_type = ev_type,
                     .sender = sender,
                     .content_json = content_json,
@@ -244,10 +511,204 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
         }
     }
 
+    // Parse rooms.join
+    var joined_rooms: std.ArrayListUnmanaged(JoinedRoom) = .empty;
+    errdefer {
+        for (joined_rooms.items) |*jr| jr.deinit(allocator);
+        joined_rooms.deinit(allocator);
+    }
+    if (root.object.get("rooms")) |rooms_val| {
+        if (rooms_val.object.get("join")) |join_val| {
+            var it = join_val.object.iterator();
+            while (it.next()) |entry| {
+                const room_id = try allocator.dupe(u8, entry.key_ptr.*);
+                errdefer allocator.free(room_id);
+                const room_obj = entry.value_ptr.*;
+
+                // Parse timeline events
+                var timeline: std.ArrayListUnmanaged(TimelineEvent) = .empty;
+                errdefer {
+                    for (timeline.items) |*tev| tev.deinit(allocator);
+                    timeline.deinit(allocator);
+                }
+                if (room_obj.object.get("timeline")) |tl| {
+                    if (tl.object.get("events")) |tl_events| {
+                        for (tl_events.array.items) |tev| {
+                            const tev_obj = tev.object;
+                            const eid_val = tev_obj.get("event_id") orelse continue;
+                            const event_id = try allocator.dupe(u8, eid_val.string);
+                            errdefer allocator.free(event_id);
+                            const sndr = try allocator.dupe(u8, (tev_obj.get("sender") orelse continue).string);
+                            errdefer allocator.free(sndr);
+                            const et = try allocator.dupe(u8, (tev_obj.get("type") orelse continue).string);
+                            errdefer allocator.free(et);
+                            const cj = if (tev_obj.get("content")) |c|
+                                try std.json.Stringify.valueAlloc(allocator, c, .{})
+                            else
+                                try allocator.dupe(u8, "{}");
+                            errdefer allocator.free(cj);
+                            const ts: i64 = if (tev_obj.get("origin_server_ts")) |ts_val|
+                                ts_val.integer
+                            else
+                                0;
+                            try timeline.append(allocator, TimelineEvent{
+                                .event_id = event_id,
+                                .sender = sndr,
+                                .event_type = et,
+                                .content_json = cj,
+                                .origin_server_ts = ts,
+                            });
+                        }
+                    }
+                }
+
+                // Parse state events
+                var state: std.ArrayListUnmanaged(StateEvent) = .empty;
+                errdefer {
+                    for (state.items) |*sev| sev.deinit(allocator);
+                    state.deinit(allocator);
+                }
+                if (room_obj.object.get("state")) |st| {
+                    if (st.object.get("events")) |st_events| {
+                        for (st_events.array.items) |sev| {
+                            const sev_obj = sev.object;
+                            const set = try allocator.dupe(u8, (sev_obj.get("type") orelse continue).string);
+                            errdefer allocator.free(set);
+                            const sk_val = sev_obj.get("state_key");
+                            const ssk = try allocator.dupe(u8, if (sk_val) |v| v.string else "");
+                            errdefer allocator.free(ssk);
+                            const scj = if (sev_obj.get("content")) |c|
+                                try std.json.Stringify.valueAlloc(allocator, c, .{})
+                            else
+                                try allocator.dupe(u8, "{}");
+                            errdefer allocator.free(scj);
+                            try state.append(allocator, StateEvent{
+                                .event_type = set,
+                                .state_key = ssk,
+                                .content_json = scj,
+                            });
+                        }
+                    }
+                }
+
+                try joined_rooms.append(allocator, JoinedRoom{
+                    .room_id = room_id,
+                    .timeline = try timeline.toOwnedSlice(allocator),
+                    .state = try state.toOwnedSlice(allocator),
+                });
+            }
+        }
+    }
+
+    // Parse device_lists.changed
+    var dlc: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (dlc.items) |uid| allocator.free(uid);
+        dlc.deinit(allocator);
+    }
+    if (root.object.get("device_lists")) |dl| {
+        if (dl.object.get("changed")) |changed| {
+            for (changed.array.items) |uid| {
+                try dlc.append(allocator, try allocator.dupe(u8, uid.string));
+            }
+        }
+    }
+
+    // Parse OTK counts
+    var otk_counts: ?OtkCounts = null;
+    if (root.object.get("device_one_time_keys_count")) |otkc| {
+        var counts = OtkCounts{};
+        if (otkc.object.get("curve25519")) |v| counts.curve25519 = @intCast(v.integer);
+        if (otkc.object.get("signed_curve25519")) |v| counts.signed_curve25519 = @intCast(v.integer);
+        otk_counts = counts;
+    }
+
     return SyncResult{
         .next_batch = next_batch,
-        .to_device_events = try events.toOwnedSlice(),
+        .to_device_events = try events.toOwnedSlice(allocator),
+        .joined_rooms = try joined_rooms.toOwnedSlice(allocator),
+        .device_lists_changed = try dlc.toOwnedSlice(allocator),
+        .otk_counts = otk_counts,
     };
+}
+
+fn parseRoomMessages(allocator: std.mem.Allocator, body: []const u8) !RoomMessagesResult {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    const root = parsed.value;
+    const start = try allocator.dupe(u8, (root.object.get("start") orelse return error.MissingStart).string);
+    errdefer allocator.free(start);
+    const end: ?[]u8 = if (root.object.get("end")) |e|
+        try allocator.dupe(u8, e.string)
+    else
+        null;
+    errdefer if (end) |e| allocator.free(e);
+    var chunk: std.ArrayListUnmanaged(TimelineEvent) = .empty;
+    errdefer {
+        for (chunk.items) |*ev| ev.deinit(allocator);
+        chunk.deinit(allocator);
+    }
+    if (root.object.get("chunk")) |arr| {
+        for (arr.array.items) |ev| {
+            const evo = ev.object;
+            const eid_v = evo.get("event_id") orelse continue;
+            const event_id = try allocator.dupe(u8, eid_v.string);
+            errdefer allocator.free(event_id);
+            const sndr = try allocator.dupe(u8, (evo.get("sender") orelse continue).string);
+            errdefer allocator.free(sndr);
+            const et = try allocator.dupe(u8, (evo.get("type") orelse continue).string);
+            errdefer allocator.free(et);
+            const cj = if (evo.get("content")) |c|
+                try std.json.Stringify.valueAlloc(allocator, c, .{})
+            else
+                try allocator.dupe(u8, "{}");
+            errdefer allocator.free(cj);
+            const ts: i64 = if (evo.get("origin_server_ts")) |ts_v| ts_v.integer else 0;
+            try chunk.append(allocator, TimelineEvent{
+                .event_id = event_id,
+                .sender = sndr,
+                .event_type = et,
+                .content_json = cj,
+                .origin_server_ts = ts,
+            });
+        }
+    }
+    return RoomMessagesResult{
+        .start = start,
+        .end = end,
+        .chunk = try chunk.toOwnedSlice(allocator),
+    };
+}
+
+fn parseRoomMembers(allocator: std.mem.Allocator, body: []const u8) ![]RoomMember {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    var members: std.ArrayListUnmanaged(RoomMember) = .empty;
+    errdefer {
+        for (members.items) |*m| m.deinit(allocator);
+        members.deinit(allocator);
+    }
+    if (parsed.value.object.get("chunk")) |arr| {
+        for (arr.array.items) |ev| {
+            const evo = ev.object;
+            const uid = try allocator.dupe(u8, (evo.get("state_key") orelse continue).string);
+            errdefer allocator.free(uid);
+            const content = evo.get("content") orelse continue;
+            const membership = try allocator.dupe(u8, (content.object.get("membership") orelse continue).string);
+            errdefer allocator.free(membership);
+            const display_name: ?[]u8 = if (content.object.get("displayname")) |dn|
+                try allocator.dupe(u8, dn.string)
+            else
+                null;
+            errdefer if (display_name) |dn| allocator.free(dn);
+            try members.append(allocator, RoomMember{
+                .user_id = uid,
+                .membership = membership,
+                .display_name = display_name,
+            });
+        }
+    }
+    return try members.toOwnedSlice(allocator);
 }
 
 fn mockSyncTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
@@ -256,7 +717,7 @@ fn mockSyncTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!Ht
         \\{"next_batch":"s1_token","to_device":{"events":[
         \\  {"type":"x.unseal.task","sender":"@agent:example.com",
         \\   "content":{"task_id":"task-001","capability":"shell"}}
-        \\]}}
+        \\]},"rooms":{"join":{}},"device_lists":{}}
     ;
     return HttpResponse{
         .status = 200,
@@ -274,11 +735,44 @@ fn mockSendTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!Ht
     };
 }
 
+fn mockSendRoomEventTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    if (std.mem.indexOf(u8, req.url, "rooms/") == null) return error.UnexpectedUrl;
+    if (!std.mem.eql(u8, req.method, "PUT")) return error.UnexpectedMethod;
+    return HttpResponse{
+        .status = 200,
+        .body = try allocator.dupe(u8, "{\"event_id\":\"$test_event_id\"}"),
+    };
+}
+
+fn mockWhoamiTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    _ = req;
+    return HttpResponse{
+        .status = 200,
+        .body = try allocator.dupe(u8, "{\"user_id\":\"@alice:hs\",\"device_id\":\"DEVX\"}"),
+    };
+}
+
+fn mockSyncWithRoomsTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    _ = req;
+    const json =
+        \\{"next_batch":"s2","rooms":{"join":{"!r:hs":{
+        \\  "timeline":{"events":[
+        \\    {"event_id":"$e1","type":"m.room.message","sender":"@a:hs",
+        \\     "content":{"msgtype":"m.text","body":"hi"},"origin_server_ts":1000}
+        \\  ]},
+        \\  "state":{"events":[]}}}},"device_lists":{"changed":["@b:hs"]},
+        \\  "device_one_time_keys_count":{"signed_curve25519":3}}
+    ;
+    return HttpResponse{
+        .status = 200,
+        .body = try allocator.dupe(u8, json),
+    };
+}
+
 test "MatrixClient.init and deinit no leaks" {
     const alloc = std.testing.allocator;
     var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockSyncTransport);
     defer client.deinit();
-    try std.testing.expect(client.since_token == null);
 }
 
 test "MatrixClient.sync parses to_device events" {
@@ -286,7 +780,7 @@ test "MatrixClient.sync parses to_device events" {
     var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockSyncTransport);
     defer client.deinit();
 
-    const result = try client.sync();
+    const result = try client.sync(null, 30_000);
     defer result.deinit(alloc);
 
     try std.testing.expectEqualStrings("s1_token", result.next_batch);
@@ -294,20 +788,43 @@ test "MatrixClient.sync parses to_device events" {
     try std.testing.expectEqualStrings("x.unseal.task", result.to_device_events[0].event_type);
 }
 
-test "MatrixClient.sync updates since_token" {
-    const alloc = std.testing.allocator;
-    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockSyncTransport);
-    defer client.deinit();
-
-    const r1 = try client.sync();
-    defer r1.deinit(alloc);
-    try std.testing.expect(client.since_token != null);
-    try std.testing.expectEqualStrings("s1_token", client.since_token.?);
-}
-
 test "MatrixClient.sendToDevice calls transport with correct URL" {
     const alloc = std.testing.allocator;
     var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockSendTransport);
     defer client.deinit();
     try client.sendToDevice("x.unseal.result", "txn-001", "{\"@u:hs\":{\"DEV\":{}}}");
+}
+
+test "MatrixClient.sendRoomEvent returns event_id" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockSendRoomEventTransport);
+    defer client.deinit();
+    const eid = try client.sendRoomEvent("!test:hs", "m.room.message", "{}", "txn1");
+    defer alloc.free(eid);
+    try std.testing.expectEqualStrings("$test_event_id", eid);
+}
+
+test "MatrixClient.whoami returns user_id" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockWhoamiTransport);
+    defer client.deinit();
+    const result = try client.whoami();
+    defer result.deinit(alloc);
+    try std.testing.expectEqualStrings("@alice:hs", result.user_id);
+    try std.testing.expectEqualStrings("DEVX", result.device_id.?);
+}
+
+test "MatrixClient.sync parses joined_rooms and device_lists_changed" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockSyncWithRoomsTransport);
+    defer client.deinit();
+    const result = try client.sync(null, 30_000);
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), result.joined_rooms.len);
+    try std.testing.expectEqualStrings("!r:hs", result.joined_rooms[0].room_id);
+    try std.testing.expectEqual(@as(usize, 1), result.joined_rooms[0].timeline.len);
+    try std.testing.expectEqual(@as(usize, 1), result.device_lists_changed.len);
+    try std.testing.expectEqualStrings("@b:hs", result.device_lists_changed[0]);
+    try std.testing.expect(result.otk_counts != null);
+    try std.testing.expectEqual(@as(?u32, 3), result.otk_counts.?.signed_curve25519);
 }
