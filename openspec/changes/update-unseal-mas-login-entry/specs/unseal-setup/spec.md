@@ -20,4 +20,4 @@ The Unseal MAS first-login flow SHALL present the login process as a fixed four-
 
 #### Scenario: Link URL mode falls back gracefully
 - **WHEN** the login mode is `Link URL` and MAS does not provide `verification_uri_complete`
-- **THEN** the CLI falls back to `verification_uri` and tells the user that manual code entry may still be required
+- **THEN** the CLI falls back to `verification_uri`, shows the `user_code`, and tells the user that manual code entry may still be required

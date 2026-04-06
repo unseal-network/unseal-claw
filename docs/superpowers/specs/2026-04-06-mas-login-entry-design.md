@@ -154,6 +154,7 @@ This preserves step numbering and keeps the future insertion point stable.
 
 - The user may still choose `Link URL`
 - The CLI falls back to showing `verification_uri`
+- The CLI also shows `user_code` so the user can complete manual entry if needed
 - The CLI adds a short note that manual code entry may still be required on the website
 
 This keeps the UI stable and avoids hiding the mode unexpectedly.

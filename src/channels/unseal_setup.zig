@@ -627,6 +627,7 @@ fn renderDeviceAuthStep(
             const target = verification_uri_complete orelse verification_uri;
             try out.print("Open:\n{s}\n\n", .{target});
             if (verification_uri_complete == null) {
+                try out.print("Enter code:\n{s}\n\n", .{user_code});
                 try out.writeAll("Note: manual code entry may still be required on the website.\n\n");
             }
         },
@@ -1414,6 +1415,8 @@ test "renderDeviceAuthStep falls back when verification_uri_complete is absent" 
 
     const rendered = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, rendered, "https://example.com/device") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Enter code:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "ABCD-1234") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "manual code entry may still be required") != null);
 }
 
