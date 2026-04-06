@@ -11,8 +11,8 @@
 
 1. Registers an OAuth 2.0 client via RFC 7591 dynamic registration (or reuses a cached one)
 2. Guides the user through a four-step terminal sign-in flow for MAS device authorization
-3. Completes MSC4153 cross-signing key upload (mandatory from April 2026)
-4. Persists Matrix credentials to the configured `credentials_path`
+3. Persists Matrix credentials to the configured `credentials_path`
+4. Uploads device signing keys, performs device verification checks, and later completes MSC4153 cross-signing key upload (mandatory from April 2026)
 
 The setup runs automatically when `UnsealChannel` starts and `credentials_path` points
 to a file that does not yet exist.
@@ -98,13 +98,13 @@ Authentication succeeded.
 Next: device verification.
 ```
 
-The setup continues after this screen with cross-signing key upload and credential persistence.
+`runDeviceAuth` returns credentials after this screen, and the broader setup then persists them, uploads device keys, runs device verification checks, and only later uploads cross-signing keys.
 
 ---
 
 ### Step 4: Device Verification Placeholder
 
-This step reserves UI space for a future device verification flow. It does not claim that setup stops here.
+This step reserves UI space for a future device verification flow. It is emitted immediately after Step 3 as part of the login sequence, but it does not claim that setup stops here.
 
 ```text
 Unseal Login
@@ -117,6 +117,13 @@ Credentials continue through persistence and follow-on checks after login comple
 ---
 
 ### After the Login UI
+
+Once `runDeviceAuth` returns, the setup continues with persistence and post-login follow-up:
+
+1. Write credentials to `credentials_path`
+2. Upload device signing keys
+3. Run or check device verification
+4. Upload cross-signing keys later in the setup flow
 
 Three Ed25519 key pairs are generated:
 - **Master key (MSK)**
