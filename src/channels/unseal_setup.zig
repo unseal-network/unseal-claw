@@ -9,6 +9,7 @@
 //!   - HTTP types reuse `matrix/client.zig` definitions.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const matrix_client_mod = @import("../matrix/client.zig");
 const unseal_mod = @import("unseal.zig");
 const device_verification_mod = @import("../crypto/device_verification.zig");
@@ -588,7 +589,11 @@ fn readMenuChoice(buf: []u8) ![]const u8 {
     var pos: usize = 0;
     while (pos < buf.len) {
         const n = try stdin.read(buf[pos .. pos + 1]);
-        if (n == 0 or buf[pos] == '\n') break;
+        if (n == 0) {
+            if (pos == 0) return error.EndOfStream;
+            break;
+        }
+        if (buf[pos] == '\n') break;
         pos += 1;
     }
     return std.mem.trim(u8, buf[0..pos], " \t\r\n");
@@ -646,7 +651,6 @@ fn promptLoginMode() !LoginMode {
         try out.flush();
 
         const line = try readMenuChoice(&in_buf);
-        if (line.len == 0) return error.EndOfStream;
         return parseLoginMode(line) catch {
             try out.writeAll("\nInvalid selection. Enter 1 or 2.\n");
             continue;
@@ -675,7 +679,7 @@ pub fn runDeviceAuth(
     homeserver_url: []const u8,
     client_id: []const u8,
 ) !Credentials {
-    const login_mode = try promptLoginMode();
+    const login_mode = if (builtin.is_test) .device_code else try promptLoginMode();
 
     const mas = try discoverMas(allocator, transport, homeserver_url);
     defer mas.deinit(allocator);
