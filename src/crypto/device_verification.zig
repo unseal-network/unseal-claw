@@ -1053,6 +1053,9 @@ pub const DeviceVerification = struct {
         const start_txn_id = try self.extractStringField(start_content, "transaction_id");
         defer self.allocator.free(start_txn_id);
 
+        // txn_id is kept for API compatibility but we use start_txn_id instead.
+        _ = txn_id;
+
         // Generate our ephemeral SAS key pair.
         var sas_kp = olm_mod.SasKeyPair.generate();
         const our_pubkey_b64 = try sas_kp.publicKeyBase64(self.allocator);
@@ -1085,7 +1088,7 @@ pub const DeviceVerification = struct {
         try self.sendVerificationKey(transport, target_device, start_txn_id, our_pubkey_b64);
 
         // Wait for their m.key.verification.key (their ephemeral pubkey).
-        const their_key_content = try self.waitForEvent(transport, "m.key.verification.key", txn_id, 120_000);
+        const their_key_content = try self.waitForEvent(transport, "m.key.verification.key", start_txn_id, 120_000);
         if (their_key_content == null) {
             try w.print("Timed out waiting for the other device's key.\n", .{});
             try w.flush();
@@ -1123,7 +1126,7 @@ pub const DeviceVerification = struct {
         try self.sendVerificationMac(transport, target_device, start_txn_id, &sas_kp, their_pubkey_b64, self.user_id, target_device, self.user_id, self.device_id);
 
         // Wait for their MAC.
-        const their_mac = try self.waitForEvent(transport, "m.key.verification.mac", txn_id, 120_000);
+        const their_mac = try self.waitForEvent(transport, "m.key.verification.mac", start_txn_id, 120_000);
         if (their_mac == null) {
             try w.print("Timed out waiting for MAC from the other device.\n", .{});
             try w.flush();
@@ -1136,7 +1139,7 @@ pub const DeviceVerification = struct {
         try self.sendVerificationDone(transport, target_device, start_txn_id);
 
         // Wait for their done.
-        const done = try self.waitForEvent(transport, "m.key.verification.done", txn_id, 60_000);
+        const done = try self.waitForEvent(transport, "m.key.verification.done", start_txn_id, 60_000);
         if (done) |d| self.allocator.free(d);
 
         try w.print("Verification complete!\n", .{});

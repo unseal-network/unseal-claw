@@ -30,12 +30,16 @@ pub const Credentials = struct {
     access_token: []u8,
     device_id: []u8,
     user_id: []u8,
+    /// Long-lived MAS device session token used to exchange for fresh access_tokens.
+    /// Optional — not present in older credentials files.
+    device_session_token: ?[]u8 = null,
 
     pub fn deinit(self: *Credentials, allocator: std.mem.Allocator) void {
         allocator.free(self.homeserver);
         allocator.free(self.access_token);
         allocator.free(self.device_id);
         allocator.free(self.user_id);
+        if (self.device_session_token) |dst| allocator.free(dst);
     }
 };
 
@@ -58,6 +62,10 @@ pub fn loadCredentials(allocator: std.mem.Allocator, path: []const u8) !Credenti
         .access_token = try allocator.dupe(u8, at),
         .device_id = try allocator.dupe(u8, did),
         .user_id = try allocator.dupe(u8, uid),
+        .device_session_token = if (obj.get("device_session_token")) |dst|
+            try allocator.dupe(u8, dst.string)
+        else
+            null,
     };
 }
 
@@ -139,6 +147,12 @@ pub const UnsealChannel = struct {
     /// Counter for generating unique transaction IDs.
     txn_counter: u64 = 0,
 
+    /// Discovered/stored homeserver URL from credentials file (may differ from
+    /// cfg.homeserver when the server uses a well-known redirect, e.g.
+    /// unseal.network → api.unseal.network).  Owned by this struct; freed in
+    /// vtableStop.  When set, used instead of self.homeserver for MatrixClient.
+    effective_homeserver: ?[]u8 = null,
+
     /// Approval table for first_task D2D approval mode.
     /// Initialised in vtableStart, freed in vtableStop.
     approval_table: ?approval_mod.ApprovalTable = null,
@@ -178,6 +192,9 @@ pub const UnsealChannel = struct {
                 var c = creds;
                 defer c.deinit(self.allocator);
                 access_token_owned = try self.allocator.dupe(u8, creds.access_token);
+                // Use the homeserver stored in credentials (the discovered API URL),
+                // not the configured one (which may be a well-known alias like unseal.network).
+                self.effective_homeserver = try self.allocator.dupe(u8, creds.homeserver);
             } else {
                 // First launch: run MAS setup flow.
                 log.info("unseal: no credentials found at {s} — running MAS setup", .{path});
@@ -188,6 +205,7 @@ pub const UnsealChannel = struct {
                 });
                 defer new_creds.deinit(self.allocator);
                 access_token_owned = try self.allocator.dupe(u8, new_creds.access_token);
+                self.effective_homeserver = try self.allocator.dupe(u8, new_creds.homeserver);
             }
         } else {
             // No credentials file configured; cannot proceed.
@@ -198,17 +216,22 @@ pub const UnsealChannel = struct {
         // Initialise MatrixClient.
         const client_ptr = try self.allocator.create(matrix_client_mod.MatrixClient);
         errdefer self.allocator.destroy(client_ptr);
+        const hs_url = self.effective_homeserver orelse self.homeserver;
         client_ptr.* = matrix_client_mod.MatrixClient.init(
             self.allocator,
-            self.homeserver,
+            hs_url,
             self.access_token.?,
             self.device_id,
             realHttpTransport,
         );
         self.matrix_client = client_ptr;
 
-        // Initialise OlmAccount.
-        self.olm_account = try olm_mod.OlmAccount.init(self.allocator);
+        // Initialise OlmAccount — load from pickle sidecar if it exists, else
+        // create a fresh account.  The pickle path is credentials_path + ".olm".
+        // credentials_path is guaranteed non-null here (else branch returned above).
+        const pickle_path = try unseal_setup.olmPicklePath(self.allocator, self.credentials_path.?);
+        defer self.allocator.free(pickle_path);
+        self.olm_account = try unseal_setup.loadOrInitOlmAccount(self.allocator, pickle_path);
         errdefer {
             self.olm_account.?.deinit(self.allocator);
             self.olm_account = null;
@@ -262,6 +285,10 @@ pub const UnsealChannel = struct {
         if (self.access_token) |t| {
             self.allocator.free(t);
             self.access_token = null;
+        }
+        if (self.effective_homeserver) |hs| {
+            self.allocator.free(hs);
+            self.effective_homeserver = null;
         }
 
         log.info("unseal channel stopped", .{});
@@ -370,7 +397,7 @@ pub const UnsealChannel = struct {
     ) !void {
         const mc = self.matrix_client orelse return error.NotStarted;
 
-        const sync_result = try mc.sync();
+        const sync_result = try mc.sync(null, 5000);
         defer sync_result.deinit(allocator);
 
         for (sync_result.to_device_events) |ev| {
