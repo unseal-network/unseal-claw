@@ -619,6 +619,7 @@ const CaptureState = struct {
     claim_response_body: ?[]u8 = null,
     send_url: ?[]u8 = null,
     send_body: ?[]u8 = null,
+    sync_request_count: usize = 0,
 
     fn deinit(self: *CaptureState) void {
         if (self.query_body) |value| self.allocator.free(value);
@@ -634,6 +635,11 @@ var capture_state: ?*CaptureState = null;
 
 fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !client_mod.HttpResponse {
     const state = capture_state orelse return error.MissingCaptureState;
+
+    if (std.mem.indexOf(u8, req.url, "/sync") != null) {
+        state.sync_request_count += 1;
+        return error.SyncRequestNotAllowed;
+    }
 
     if (std.mem.indexOf(u8, req.url, "/chatbot/v1/agents") != null) {
         return .{
@@ -695,6 +701,13 @@ test "sendRoomEvent uses immediate Matrix send path" {
     capture_state = &state;
     defer capture_state = null;
 
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(root);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ root, "matrix.db" });
+    defer std.testing.allocator.free(db_path);
+
     var matrix = client_mod.MatrixClient.init(
         std.testing.allocator,
         "https://hs.example",
@@ -704,7 +717,7 @@ test "sendRoomEvent uses immediate Matrix send path" {
     );
     defer matrix.deinit();
 
-    var store = try store_mod.MatrixStore.open(std.testing.allocator, ":memory:");
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
 
     var key_manager = try key_manager_mod.KeyManager.init(
@@ -738,6 +751,13 @@ test "requestConfigForSelectedAgent targets selected Matrix user id" {
     defer state.deinit();
     capture_state = &state;
     defer capture_state = null;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(root);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ root, "matrix.db" });
+    defer std.testing.allocator.free(db_path);
 
     var matrix = client_mod.MatrixClient.init(
         std.testing.allocator,
@@ -778,7 +798,7 @@ test "requestConfigForSelectedAgent targets selected Matrix user id" {
     }
     state.claim_response_body = try claim_response.toOwnedSlice(std.testing.allocator);
 
-    var store = try store_mod.MatrixStore.open(std.testing.allocator, ":memory:");
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
 
     var key_manager = try key_manager_mod.KeyManager.init(
@@ -793,10 +813,14 @@ test "requestConfigForSelectedAgent targets selected Matrix user id" {
 
     var api = api_unseal_mod.UnsealApiClient.init(std.testing.allocator, &matrix);
 
-    try requestConfigForSelectedAgent(std.testing.allocator, .{
-        .matrix = &matrix,
-        .unseal_api = &api,
-    }, "Cloud Agent", "initial", "@local:hs.example", &key_manager);
+    try requestConfigForSelectedAgent(
+        std.testing.allocator,
+        .{ .matrix = &matrix, .unseal_api = &api },
+        "Cloud Agent",
+        "initial",
+        "@local:hs.example",
+        &key_manager,
+    );
 
     try std.testing.expect(std.mem.indexOf(u8, state.query_body.?, "\"@cloud-bot:hs.example\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.claim_body.?, "\"CLOUDDEV\":\"signed_curve25519\"") != null);
@@ -852,7 +876,14 @@ test "sendEncryptedToMatrixTarget targets selected matrix user and device" {
     }
     state.claim_response_body = try claim_response.toOwnedSlice(std.testing.allocator);
 
-    var store = try store_mod.MatrixStore.open(std.testing.allocator, ":memory:");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(root);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ root, "matrix.db" });
+    defer std.testing.allocator.free(db_path);
+
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
 
     var key_manager = try key_manager_mod.KeyManager.init(

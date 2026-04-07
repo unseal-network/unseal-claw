@@ -8,6 +8,37 @@ const olm_mod = @import("../crypto/olm.zig");
 const store_mod = @import("../matrix/store.zig");
 const a2d_mod = @import("../protocol/a2d.zig");
 
+const TempStoreFixture = struct {
+    allocator: std.mem.Allocator,
+    tmp: std.testing.TmpDir,
+    root: []u8,
+    db_path: []u8,
+
+    fn init(allocator: std.mem.Allocator) !TempStoreFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+
+        const root = try tmp.dir.realpathAlloc(allocator, ".");
+        errdefer allocator.free(root);
+
+        const db_path = try std.fs.path.join(allocator, &.{ root, "matrix.db" });
+        errdefer allocator.free(db_path);
+
+        return .{
+            .allocator = allocator,
+            .tmp = tmp,
+            .root = root,
+            .db_path = db_path,
+        };
+    }
+
+    fn deinit(self: *TempStoreFixture) void {
+        self.allocator.free(self.db_path);
+        self.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+};
+
 pub fn sendRoomEvent(
     allocator: std.mem.Allocator,
     key_manager: *key_manager_mod.KeyManager,
@@ -109,6 +140,9 @@ test "sendRoomEvent does not require the sync loop" {
     capture_state = &state;
     defer capture_state = null;
 
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
     var matrix = client_mod.MatrixClient.init(
         allocator,
         "https://hs.example",
@@ -118,7 +152,7 @@ test "sendRoomEvent does not require the sync loop" {
     );
     defer matrix.deinit();
 
-    var store = try store_mod.MatrixStore.open(allocator, ":memory:");
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
     defer store.close();
 
     var key_manager = try key_manager_mod.KeyManager.init(
@@ -153,6 +187,9 @@ test "sendEncryptedToDevice does not require the sync loop" {
     defer state.deinit();
     capture_state = &state;
     defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
 
     var matrix = client_mod.MatrixClient.init(
         allocator,
@@ -193,7 +230,7 @@ test "sendEncryptedToDevice does not require the sync loop" {
     }
     state.claim_response_body = try claim_response.toOwnedSlice(allocator);
 
-    var store = try store_mod.MatrixStore.open(allocator, ":memory:");
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
     defer store.close();
 
     var key_manager = try key_manager_mod.KeyManager.init(
@@ -230,6 +267,9 @@ test "requestConfigForSelectedAgent sends context request without sync" {
     defer state.deinit();
     capture_state = &state;
     defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
 
     var matrix = client_mod.MatrixClient.init(
         allocator,
@@ -278,7 +318,7 @@ test "requestConfigForSelectedAgent sends context request without sync" {
     }
     state.agents_response_body = try agents_json.toOwnedSlice(allocator);
 
-    var store = try store_mod.MatrixStore.open(allocator, ":memory:");
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
     defer store.close();
 
     var key_manager = try key_manager_mod.KeyManager.init(
@@ -295,11 +335,11 @@ test "requestConfigForSelectedAgent sends context request without sync" {
 
     try requestConfigForSelectedAgent(
         allocator,
-        .{ .matrix = &matrix, .unseal_api = &api },
+        &api,
+        &key_manager,
         "Cloud Agent",
         "initial",
         "@local:hs.example",
-        &key_manager,
     );
 
     try std.testing.expectEqual(@as(usize, 0), state.sync_request_count);
