@@ -10,6 +10,7 @@ const memory_mod = @import("../memory/root.zig");
 const Memory = memory_mod.Memory;
 const bootstrap_mod = @import("../bootstrap/root.zig");
 const mcp_mod = @import("../mcp.zig");
+const reply_bridge_mod = @import("../unseal/runtime/reply_bridge.zig");
 const SandboxBackend = @import("../security/sandbox.zig").SandboxBackend;
 const createSandbox = @import("../security/sandbox.zig").createSandbox;
 const ConfigSandboxBackend = @import("../config.zig").SandboxBackend;
@@ -127,6 +128,8 @@ pub const spi = @import("spi.zig");
 pub const path_security = @import("path_security.zig");
 pub const process_util = @import("process_util.zig");
 pub const calculator = @import("calculator.zig");
+pub const unseal_a2d_reply = @import("unseal_a2d_reply.zig");
+pub const unseal_skill_discovery = @import("unseal_skill_discovery.zig");
 
 // ── Core types ──────────────────────────────────────────────────────
 
@@ -327,6 +330,9 @@ pub fn allTools(
         fallback_api_key: ?[]const u8 = null,
         delegate_depth: u32 = 0,
         subagent_manager: ?*@import("../subagent.zig").SubagentManager = null,
+        unseal_reply_bridge: ?*reply_bridge_mod.ReplyBridge = null,
+        unseal_cloud_skills: []const unseal_skill_discovery.SkillCatalogEntry = &.{},
+        unseal_local_skills: []const unseal_skill_discovery.SkillCatalogEntry = &.{},
         allowed_paths: []const []const u8 = &.{},
         tools_config: @import("../config.zig").ToolsConfig = .{},
         policy: ?*const @import("../security/policy.zig").SecurityPolicy = null,
@@ -482,6 +488,17 @@ pub fn allTools(
     sp.* = .{ .manager = opts.subagent_manager };
     try list.append(allocator, sp.tool());
 
+    const urt = try allocator.create(unseal_a2d_reply.UnsealA2DReplyTool);
+    urt.* = .{ .reply_bridge = opts.unseal_reply_bridge };
+    try list.append(allocator, urt.tool());
+
+    const ust = try allocator.create(unseal_skill_discovery.UnsealSkillDiscoveryTool);
+    ust.* = .{
+        .cloud_skills = opts.unseal_cloud_skills,
+        .local_skills = opts.unseal_local_skills,
+    };
+    try list.append(allocator, ust.tool());
+
     if (opts.http_enabled) {
         // Pushover notification tool (network egress, gated with HTTP tools).
         const pt = try allocator.create(pushover.PushoverTool);
@@ -602,6 +619,31 @@ pub fn bindMemoryRuntime(tools: []const Tool, mem_rt: ?*memory_mod.MemoryRuntime
         }
     }
 }
+
+/// Bind the unseal reply bridge to the dedicated A2D reply tool.
+pub fn bindUnsealA2DReplyBridge(tools: []const Tool, reply_bridge: ?*reply_bridge_mod.ReplyBridge) void {
+    for (tools) |t| {
+        if (t.vtable != &unseal_a2d_reply.UnsealA2DReplyTool.vtable) continue;
+        const tool: *unseal_a2d_reply.UnsealA2DReplyTool = @ptrCast(@alignCast(t.ptr));
+        tool.reply_bridge = reply_bridge;
+    }
+}
+
+/// Bind visible skill catalogs to the unseal skill discovery tool.
+pub fn bindUnsealSkillDiscoveryCatalogs(
+    tools: []const Tool,
+    cloud_skills: []const unseal_skill_discovery.SkillCatalogEntry,
+    local_skills: []const unseal_skill_discovery.SkillCatalogEntry,
+) void {
+    for (tools) |t| {
+        if (t.vtable != &unseal_skill_discovery.UnsealSkillDiscoveryTool.vtable) continue;
+        const tool: *unseal_skill_discovery.UnsealSkillDiscoveryTool = @ptrCast(@alignCast(t.ptr));
+        tool.cloud_skills = cloud_skills;
+        tool.local_skills = local_skills;
+    }
+}
+
+fn noopSendReply(_: std.mem.Allocator, _: reply_bridge_mod.ReplyTarget, _: []const u8) !void {}
 
 /// Free all heap-allocated tool structs and the tools slice itself.
 /// Pairs with `allTools` / `defaultTools` / `subagentTools`.
@@ -889,9 +931,9 @@ test "all tools includes extras when enabled" {
     // Order: shell, file_read, file_write, file_edit, file_append, file_delete,
     //        file_read_hashed, file_edit_hashed, git, image_info, calculator,
     //        memory_store, memory_recall, memory_list, memory_forget,
-    //        delegate, schedule, spawn, pushover, http_request, web_search,
-    //        web_fetch, browser = 23
-    try std.testing.expectEqual(@as(usize, 23), tools.len);
+    //        delegate, schedule, spawn, unseal_a2d_reply, unseal_skill_discovery,
+    //        pushover, http_request, web_search, web_fetch, browser = 25
+    try std.testing.expectEqual(@as(usize, 25), tools.len);
 }
 
 test "all tools excludes extras when disabled" {
@@ -901,8 +943,47 @@ test "all tools excludes extras when disabled" {
     // Order: shell, file_read, file_write, file_edit, file_append, file_delete,
     //        file_read_hashed, file_edit_hashed, git, image_info, calculator,
     //        memory_store, memory_recall, memory_list, memory_forget,
-    //        delegate, schedule, spawn = 18
-    try std.testing.expectEqual(@as(usize, 18), tools.len);
+    //        delegate, schedule, spawn, unseal_a2d_reply, unseal_skill_discovery = 20
+    try std.testing.expectEqual(@as(usize, 20), tools.len);
+}
+
+test "all tools registers unseal runtime reply and discovery tools" {
+    var bridge = reply_bridge_mod.ReplyBridge.init(std.testing.allocator, noopSendReply, null);
+    const cloud_skills = [_]unseal_skill_discovery.SkillCatalogEntry{
+        .{ .id = "cloud-1", .name = "Cloud Skill", .file_hint = "cloud/skill.md" },
+    };
+    const local_skills = [_]unseal_skill_discovery.SkillCatalogEntry{
+        .{ .id = "local-1", .name = "Local Skill", .file_hint = "local/skill.md" },
+    };
+
+    const tools = try allTools(std.testing.allocator, "/tmp/yc_test", .{
+        .unseal_reply_bridge = &bridge,
+        .unseal_cloud_skills = &cloud_skills,
+        .unseal_local_skills = &local_skills,
+    });
+    defer deinitTools(std.testing.allocator, tools);
+
+    var saw_reply = false;
+    var saw_discovery = false;
+    for (tools) |t| {
+        if (std.mem.eql(u8, t.name(), "unseal_a2d_reply")) {
+            const tool: *unseal_a2d_reply.UnsealA2DReplyTool = @ptrCast(@alignCast(t.ptr));
+            try std.testing.expect(tool.reply_bridge != null);
+            saw_reply = true;
+            continue;
+        }
+        if (std.mem.eql(u8, t.name(), "unseal_skill_discovery")) {
+            const tool: *unseal_skill_discovery.UnsealSkillDiscoveryTool = @ptrCast(@alignCast(t.ptr));
+            try std.testing.expectEqual(@as(usize, 1), tool.cloud_skills.len);
+            try std.testing.expectEqualStrings("cloud-1", tool.cloud_skills[0].id);
+            try std.testing.expectEqual(@as(usize, 1), tool.local_skills.len);
+            try std.testing.expectEqualStrings("local-1", tool.local_skills[0].id);
+            saw_discovery = true;
+        }
+    }
+
+    try std.testing.expect(saw_reply);
+    try std.testing.expect(saw_discovery);
 }
 
 test "all tools wires shell sandbox by default" {
