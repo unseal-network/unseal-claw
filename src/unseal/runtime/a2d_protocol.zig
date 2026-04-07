@@ -186,6 +186,19 @@ fn parseIso8601ToMs(s: []const u8) !i64 {
     const minute = std.fmt.parseInt(u8, s[14..16], 10) catch return error.InvalidIso8601;
     const second = std.fmt.parseInt(u8, s[17..19], 10) catch return error.InvalidIso8601;
 
+    if (month < 1 or month > 12) return error.InvalidIso8601;
+    if (hour > 23) return error.InvalidIso8601;
+    if (minute > 59) return error.InvalidIso8601;
+    if (second > 59) return error.InvalidIso8601;
+
+    const max_day: u8 = switch (month) {
+        1, 3, 5, 7, 8, 10, 12 => 31,
+        4, 6, 9, 11 => 30,
+        2 => if (std.time.epoch.isLeapYear(@intCast(year))) 29 else 28,
+        else => unreachable,
+    };
+    if (day < 1 or day > max_day) return error.InvalidIso8601;
+
     const y: i64 = if (month <= 2) year - 1 else year;
     const era: i64 = @divFloor(y, 400);
     const yoe: i64 = y - era * 400;
@@ -474,6 +487,23 @@ test "parseContextAssignContent rejects malformed expires_at delimiters and time
     ));
     try testing.expectError(error.InvalidIso8601, parseContextAssignContent(testing.allocator,
         \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"expires_at":"2026-04-07T12:30:00+01:00"}
+    ));
+}
+
+test "parseContextAssignContent rejects impossible expires_at numeric values" {
+    const testing = std.testing;
+
+    try testing.expectError(error.InvalidIso8601, parseContextAssignContent(testing.allocator,
+        \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"expires_at":"2026-13-01T00:00:00Z"}
+    ));
+    try testing.expectError(error.InvalidIso8601, parseContextAssignContent(testing.allocator,
+        \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"expires_at":"2026-04-31T00:00:00Z"}
+    ));
+    try testing.expectError(error.InvalidIso8601, parseContextAssignContent(testing.allocator,
+        \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"expires_at":"2025-02-29T00:00:00Z"}
+    ));
+    try testing.expectError(error.InvalidIso8601, parseContextAssignContent(testing.allocator,
+        \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"expires_at":"2026-04-07T25:61:61Z"}
     ));
 }
 
