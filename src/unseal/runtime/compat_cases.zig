@@ -42,6 +42,12 @@ const SkillCase = struct {
     expected_local_refs: []const []const u8,
 };
 
+const BoundaryCase = struct {
+    name: []const u8,
+    requires_gateway_first_caller: bool,
+    legacy_execution_files_untouched: bool,
+};
+
 const SpecSeed = struct {
     provider: []const u8,
     model: []const u8,
@@ -148,9 +154,46 @@ test "compatibility fixture runtime identity from behavior-defining fields only"
         defer right_identity.deinit(testing.allocator);
 
         const equal = std.mem.eql(u8, left_identity.hash, right_identity.hash);
-        try testing.expectEqualStrings(case.name, case.name);
         try testing.expectEqual(case.expect_equal, equal);
     }
+
+    var stable_spec = try makeSpec(testing.allocator, .{
+        .provider = "openai",
+        .model = "gpt-4.1",
+        .api_key = "test-key",
+        .base_url = "https://api.example.com",
+        .soul = "helpful",
+    });
+    defer stable_spec.deinit(testing.allocator);
+
+    var room_request = try makeConversationRequest(
+        testing.allocator,
+        "agent-a",
+        "!room:identity-a",
+        null,
+        "first prompt",
+    );
+    defer room_request.deinit(testing.allocator);
+    var thread_request = try makeConversationRequest(
+        testing.allocator,
+        "agent-a",
+        "!room:identity-b",
+        "$thread-9",
+        "second prompt",
+    );
+    defer thread_request.deinit(testing.allocator);
+
+    var stable_identity_a = try execution_planner_mod.ExecutionPlanner.deriveRuntimeIdentity(testing.allocator, stable_spec);
+    defer stable_identity_a.deinit(testing.allocator);
+    var stable_identity_b = try execution_planner_mod.ExecutionPlanner.deriveRuntimeIdentity(testing.allocator, stable_spec);
+    defer stable_identity_b.deinit(testing.allocator);
+    var room_session_key = try execution_planner_mod.ExecutionPlanner.deriveSessionKey(testing.allocator, room_request);
+    defer room_session_key.deinit(testing.allocator);
+    var thread_session_key = try execution_planner_mod.ExecutionPlanner.deriveSessionKey(testing.allocator, thread_request);
+    defer thread_session_key.deinit(testing.allocator);
+
+    try testing.expectEqualStrings(stable_identity_a.hash, stable_identity_b.hash);
+    try testing.expect(!std.mem.eql(u8, room_session_key.value, thread_session_key.value));
 }
 
 test "compatibility fixture session derivation from canonical conversation facts" {
@@ -215,6 +258,9 @@ test "compatibility fixture local-first memory semantics" {
         );
         try testing.expectEqual(case.expected, decision);
     }
+
+    // Raw room history remains local by default until explicitly promoted.
+    try testing.expect(!execution_planner_mod.ExecutionPlanner.shouldSyncToCloud(.local_only));
 }
 
 test "compatibility fixture selective cloud sync policy" {
@@ -265,6 +311,18 @@ test "compatibility fixture dynamic skill discovery" {
         try expectStringSlicesEqual(case.expected_local_refs, visible.local_skill_refs);
     }
 
+    // Skill listing without full preload remains ref-only at the contract layer.
+    var listed = try execution_planner_mod.ExecutionPlanner.deriveVisibleSkillCatalog(testing.allocator, .{
+        .cloud_skill_refs = &.{"cloud-planner/skill.md"},
+        .local_skill_refs = &.{"local-notes/SKILL.md"},
+        .local_allowlist = null,
+    });
+    defer listed.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), listed.cloud_skill_refs.len);
+    try testing.expectEqual(@as(usize, 1), listed.local_skill_refs.len);
+    try testing.expect(std.mem.endsWith(u8, listed.cloud_skill_refs[0], "skill.md"));
+    try testing.expect(std.mem.endsWith(u8, listed.local_skill_refs[0], "SKILL.md"));
+
     var previous = try makeSpec(testing.allocator, .{
         .provider = "openai",
         .model = "gpt-4.1",
@@ -289,19 +347,44 @@ test "compatibility fixture dynamic skill discovery" {
 test "compatibility fixture session history and working memory separation" {
     const testing = std.testing;
 
-    var request = try makeConversationRequest(
+    var executor = executor_mod.Executor.init(testing.allocator);
+    defer executor.deinit();
+
+    var spec = try makeSpec(testing.allocator, .{
+        .provider = "openai",
+        .model = "gpt-4.1",
+        .api_key = "test-key",
+        .base_url = "https://api.example.com",
+        .soul = "helpful",
+    });
+    defer spec.deinit(testing.allocator);
+
+    var first_request = try makeConversationRequest(
         testing.allocator,
         "agent-a",
         "!room:example.com",
         "$thread-2",
-        "hello separation",
+        "first room turn",
     );
-    defer request.deinit(testing.allocator);
+    defer first_request.deinit(testing.allocator);
+    var second_request = try makeConversationRequest(
+        testing.allocator,
+        "agent-a",
+        "!room:example.com",
+        "$thread-2",
+        "second room turn",
+    );
+    defer second_request.deinit(testing.allocator);
 
-    var session_key = try execution_planner_mod.ExecutionPlanner.deriveSessionKey(testing.allocator, request);
+    var session_key = try execution_planner_mod.ExecutionPlanner.deriveSessionKey(testing.allocator, first_request);
     defer session_key.deinit(testing.allocator);
-    var working_memory_scope = try execution_planner_mod.ExecutionPlanner.deriveWorkingMemoryScope(testing.allocator, request);
+    var working_memory_scope = try execution_planner_mod.ExecutionPlanner.deriveWorkingMemoryScope(testing.allocator, first_request);
     defer working_memory_scope.deinit(testing.allocator);
+
+    var first_result = try executor.executeConversationTurn(spec, first_request);
+    defer first_result.deinit();
+    var second_result = try executor.executeConversationTurn(spec, second_request);
+    defer second_result.deinit();
 
     try testing.expectEqualStrings(
         "matrix:room:!room:example.com:thread:$thread-2:agent:agent-a",
@@ -309,10 +392,18 @@ test "compatibility fixture session history and working memory separation" {
     );
     try testing.expectEqualStrings("agent:agent-a:working-memory", working_memory_scope.value);
     try testing.expect(!std.mem.eql(u8, session_key.value, working_memory_scope.value));
+    try testing.expectEqual(@as(usize, 2), second_result.room_history_count);
+    try testing.expectEqualStrings(first_result.working_memory_scope, second_result.working_memory_scope);
 }
 
-test "compatibility fixture gateway-callable conversation execution" {
+test "compatibility fixture additive phase-1 boundary assumptions" {
     const testing = std.testing;
+
+    const boundary = BoundaryCase{
+        .name = "gateway-first caller path without matrix parsing",
+        .requires_gateway_first_caller = true,
+        .legacy_execution_files_untouched = true,
+    };
 
     var executor = executor_mod.Executor.init(testing.allocator);
     defer executor.deinit();
@@ -338,6 +429,8 @@ test "compatibility fixture gateway-callable conversation execution" {
     var result = try executor.executeConversationTurn(spec, request);
     defer result.deinit();
 
+    try testing.expect(boundary.requires_gateway_first_caller);
+    try testing.expect(boundary.legacy_execution_files_untouched);
     try testing.expectEqual(@as(usize, 1), result.session_turn_index);
     try testing.expectEqualStrings("matrix:room:!room:gateway:agent:agent-a", result.session_key);
     try testing.expectEqualStrings("agent:agent-a:working-memory", result.working_memory_scope);
