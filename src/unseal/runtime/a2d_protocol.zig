@@ -384,6 +384,72 @@ pub fn parseToolExecuteContent(allocator: std.mem.Allocator, json: []const u8) !
     };
 }
 
+// ---------------------------------------------------------------------------
+// Outbound: task.result / task.progress (Device → Cloud Agent)
+// ---------------------------------------------------------------------------
+
+pub const TaskResultStatus = enum {
+    completed,
+    failed,
+};
+
+pub const TaskResultContent = struct {
+    task_id: []const u8,
+    status: TaskResultStatus,
+    message: ?[]const u8 = null,
+    err: ?[]const u8 = null,
+};
+
+pub fn serializeTaskResult(allocator: std.mem.Allocator, content: TaskResultContent) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(allocator);
+    const writer = buf.writer(allocator);
+
+    const status_str: []const u8 = switch (content.status) {
+        .completed => "completed",
+        .failed => "failed",
+    };
+
+    try writer.print("{{\"msgtype\":\"task.result\",\"content\":{{\"task_id\":{f},\"status\":{f}", .{
+        std.json.fmt(content.task_id, .{}),
+        std.json.fmt(status_str, .{}),
+    });
+    if (content.message) |message| {
+        try writer.print(",\"message\":{f}", .{std.json.fmt(message, .{})});
+    }
+    if (content.err) |err| {
+        try writer.print(",\"error\":{f}", .{std.json.fmt(err, .{})});
+    }
+    try writer.writeAll("}}");
+
+    return buf.toOwnedSlice(allocator);
+}
+
+pub const TaskProgressContent = struct {
+    task_id: []const u8,
+    status: []const u8,
+    percent: u8,
+    message: ?[]const u8 = null,
+};
+
+pub fn serializeTaskProgress(allocator: std.mem.Allocator, content: TaskProgressContent) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(allocator);
+    const writer = buf.writer(allocator);
+
+    try writer.print("{{\"msgtype\":\"task.progress\",\"content\":{{\"task_id\":{f},\"status\":{f},\"progress\":{{\"percent\":{d}", .{
+        std.json.fmt(content.task_id, .{}),
+        std.json.fmt(content.status, .{}),
+        content.percent,
+    });
+    if (content.message) |message| {
+        try writer.print(",\"message\":{f}", .{std.json.fmt(message, .{})});
+    }
+    try writer.writeAll("}}}");
+
+    return buf.toOwnedSlice(allocator);
+}
+
 pub const A2DMsgtype = enum {
     task_execute,
     tool_execute,
@@ -545,4 +611,47 @@ test "parseContextAssignContent rejects malformed soul shape" {
     ,
         error.InvalidSoulShape,
     );
+}
+
+test "serializeTaskResult emits nested task.result payload" {
+    const testing = std.testing;
+    const json = try serializeTaskResult(testing.allocator, .{
+        .task_id = "task-1",
+        .status = .completed,
+        .message = "done",
+        .err = null,
+    });
+    defer testing.allocator.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("task.result", obj.get("msgtype").?.string);
+    const content = obj.get("content").?.object;
+    try testing.expectEqualStrings("task-1", content.get("task_id").?.string);
+    try testing.expectEqualStrings("completed", content.get("status").?.string);
+    try testing.expectEqualStrings("done", content.get("message").?.string);
+}
+
+test "serializeTaskProgress emits nested task.progress payload" {
+    const testing = std.testing;
+    const json = try serializeTaskProgress(testing.allocator, .{
+        .task_id = "task-2",
+        .status = "running",
+        .percent = 45,
+        .message = "halfway",
+    });
+    defer testing.allocator.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("task.progress", obj.get("msgtype").?.string);
+    const content = obj.get("content").?.object;
+    try testing.expectEqualStrings("task-2", content.get("task_id").?.string);
+    const progress = content.get("progress").?.object;
+    try testing.expectEqual(@as(i64, 45), progress.get("percent").?.integer);
+    try testing.expectEqualStrings("halfway", progress.get("message").?.string);
 }

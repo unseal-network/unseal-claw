@@ -1,0 +1,175 @@
+const std = @import("std");
+const a2d_protocol_mod = @import("a2d_protocol.zig");
+
+pub const ReplyTarget = struct {
+    user_id: []const u8,
+    device_id: []const u8,
+};
+
+pub const SendReplyFn = *const fn (
+    allocator: std.mem.Allocator,
+    target: ReplyTarget,
+    message_json: []const u8,
+) anyerror!void;
+
+pub const PersistRoomEventFn = *const fn (
+    allocator: std.mem.Allocator,
+    payload: a2d_protocol_mod.D2DPayload,
+) anyerror!void;
+
+pub const ReplyBridge = struct {
+    allocator: std.mem.Allocator,
+    send_reply: SendReplyFn,
+    persist_room_event: ?PersistRoomEventFn = null,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        send_reply: SendReplyFn,
+        persist_room_event: ?PersistRoomEventFn,
+    ) ReplyBridge {
+        return .{
+            .allocator = allocator,
+            .send_reply = send_reply,
+            .persist_room_event = persist_room_event,
+        };
+    }
+
+    pub fn sendTaskResult(self: *ReplyBridge, target: ReplyTarget, content: a2d_protocol_mod.TaskResultContent) !void {
+        const message_json = try a2d_protocol_mod.serializeTaskResult(self.allocator, content);
+        defer self.allocator.free(message_json);
+        try self.send_reply(self.allocator, target, message_json);
+    }
+
+    pub fn sendTaskProgress(self: *ReplyBridge, target: ReplyTarget, content: a2d_protocol_mod.TaskProgressContent) !void {
+        const message_json = try a2d_protocol_mod.serializeTaskProgress(self.allocator, content);
+        defer self.allocator.free(message_json);
+        try self.send_reply(self.allocator, target, message_json);
+    }
+
+    pub fn persistRoomPayload(self: *ReplyBridge, payload: a2d_protocol_mod.D2DPayload) !void {
+        const callback = self.persist_room_event orelse return error.RoomPersistenceNotConfigured;
+        try callback(self.allocator, payload);
+    }
+};
+
+const CaptureState = struct {
+    allocator: std.mem.Allocator,
+    target: ?ReplyTarget = null,
+    message_json: ?[]u8 = null,
+    room_id: ?[]u8 = null,
+    event_type: ?[]u8 = null,
+    content_json: ?[]u8 = null,
+
+    fn deinit(self: *CaptureState) void {
+        if (self.message_json) |value| self.allocator.free(value);
+        if (self.room_id) |value| self.allocator.free(value);
+        if (self.event_type) |value| self.allocator.free(value);
+        if (self.content_json) |value| self.allocator.free(value);
+    }
+};
+
+var send_capture_state: ?*CaptureState = null;
+var room_capture_state: ?*CaptureState = null;
+
+fn captureSendReply(allocator: std.mem.Allocator, target: ReplyTarget, message_json: []const u8) !void {
+    const state = send_capture_state orelse return error.MissingCaptureState;
+    state.target = target;
+    if (state.message_json) |value| state.allocator.free(value);
+    state.message_json = try state.allocator.dupe(u8, message_json);
+    _ = allocator;
+}
+
+fn captureRoomPayload(allocator: std.mem.Allocator, payload: a2d_protocol_mod.D2DPayload) !void {
+    const state = room_capture_state orelse return error.MissingCaptureState;
+    if (state.room_id) |value| state.allocator.free(value);
+    if (state.event_type) |value| state.allocator.free(value);
+    if (state.content_json) |value| state.allocator.free(value);
+
+    state.room_id = try state.allocator.dupe(u8, payload.room_id);
+    state.event_type = try state.allocator.dupe(u8, payload.event_type);
+    state.content_json = try state.allocator.dupe(u8, payload.content_json);
+    _ = allocator;
+}
+
+test "ReplyBridge serializes task.result to explicit recipient" {
+    const testing = std.testing;
+    var state = CaptureState{ .allocator = testing.allocator };
+    defer state.deinit();
+    send_capture_state = &state;
+    defer send_capture_state = null;
+
+    var bridge = ReplyBridge.init(testing.allocator, captureSendReply, null);
+    try bridge.sendTaskResult(.{
+        .user_id = "@alice:example.com",
+        .device_id = "DEVICE",
+    }, .{
+        .task_id = "task-1",
+        .status = .completed,
+        .message = "all done",
+        .err = null,
+    });
+
+    try testing.expectEqualStrings("@alice:example.com", state.target.?.user_id);
+    try testing.expectEqualStrings("DEVICE", state.target.?.device_id);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, state.message_json.?, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("task.result", obj.get("msgtype").?.string);
+    const content = obj.get("content").?.object;
+    try testing.expectEqualStrings("task-1", content.get("task_id").?.string);
+    try testing.expectEqualStrings("completed", content.get("status").?.string);
+    try testing.expectEqualStrings("all done", content.get("message").?.string);
+}
+
+test "ReplyBridge serializes task.progress to explicit recipient" {
+    const testing = std.testing;
+    var state = CaptureState{ .allocator = testing.allocator };
+    defer state.deinit();
+    send_capture_state = &state;
+    defer send_capture_state = null;
+
+    var bridge = ReplyBridge.init(testing.allocator, captureSendReply, null);
+    try bridge.sendTaskProgress(.{
+        .user_id = "@alice:example.com",
+        .device_id = "DEVICE",
+    }, .{
+        .task_id = "task-2",
+        .status = "running",
+        .percent = 45,
+        .message = "halfway",
+    });
+
+    try testing.expectEqualStrings("@alice:example.com", state.target.?.user_id);
+    try testing.expectEqualStrings("DEVICE", state.target.?.device_id);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, state.message_json.?, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("task.progress", obj.get("msgtype").?.string);
+    const content = obj.get("content").?.object;
+    try testing.expectEqualStrings("task-2", content.get("task_id").?.string);
+    const progress = content.get("progress").?.object;
+    try testing.expectEqual(@as(i64, 45), progress.get("percent").?.integer);
+    try testing.expectEqualStrings("halfway", progress.get("message").?.string);
+}
+
+test "ReplyBridge persists requested room payload through explicit callback" {
+    const testing = std.testing;
+    var state = CaptureState{ .allocator = testing.allocator };
+    defer state.deinit();
+    room_capture_state = &state;
+    defer room_capture_state = null;
+
+    var bridge = ReplyBridge.init(testing.allocator, captureSendReply, captureRoomPayload);
+    var payload = a2d_protocol_mod.D2DPayload{
+        .room_id = try testing.allocator.dupe(u8, "!room:hs"),
+        .event_type = try testing.allocator.dupe(u8, "m.room.message"),
+        .content_json = try testing.allocator.dupe(u8, "{\"body\":\"hello\"}"),
+    };
+    defer payload.deinit(testing.allocator);
+
+    try bridge.persistRoomPayload(payload);
+
+    try testing.expectEqualStrings("!room:hs", state.room_id.?);
+    try testing.expectEqualStrings("m.room.message", state.event_type.?);
+    try testing.expectEqualStrings("{\"body\":\"hello\"}", state.content_json.?);
+}

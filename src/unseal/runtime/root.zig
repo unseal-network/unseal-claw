@@ -6,6 +6,10 @@ const execution_planner_mod = @import("execution_planner.zig");
 const runtime_mod = @import("runtime.zig");
 const executor_mod = @import("executor.zig");
 const a2d_entry_mod = @import("a2d_entry.zig");
+const a2d_protocol_mod = @import("a2d_protocol.zig");
+const memory_client_mod = @import("memory_client.zig");
+const skill_client_mod = @import("skill_client.zig");
+const reply_bridge_mod = @import("reply_bridge.zig");
 
 pub const RuntimeLeaseKey = lease_mod.RuntimeLeaseKey;
 pub const RuntimeLease = lease_mod.RuntimeLease;
@@ -28,6 +32,28 @@ pub const Executor = executor_mod.Executor;
 pub const A2DEntry = a2d_entry_mod.A2DEntry;
 pub const SenderIdentity = a2d_entry_mod.SenderIdentity;
 pub const EntryOutcome = a2d_entry_mod.EntryOutcome;
+pub const A2DMsgtype = a2d_protocol_mod.A2DMsgtype;
+pub const TaskResultStatus = a2d_protocol_mod.TaskResultStatus;
+pub const TaskResultContent = a2d_protocol_mod.TaskResultContent;
+pub const TaskProgressContent = a2d_protocol_mod.TaskProgressContent;
+pub const serializeTaskResult = a2d_protocol_mod.serializeTaskResult;
+pub const serializeTaskProgress = a2d_protocol_mod.serializeTaskProgress;
+pub const WorkingMemoryDocument = memory_client_mod.WorkingMemoryDocument;
+pub const WorkingMemoryUpdateRequest = memory_client_mod.WorkingMemoryUpdateRequest;
+pub const WorkingMemoryUpdateResult = memory_client_mod.WorkingMemoryUpdateResult;
+pub const MemoryClient = memory_client_mod.MemoryClient;
+pub const SkillVisibility = skill_client_mod.SkillVisibility;
+pub const SkillRecord = skill_client_mod.SkillRecord;
+pub const AgentAvailableSkillsResponse = skill_client_mod.AgentAvailableSkillsResponse;
+pub const SkillDetailResponse = skill_client_mod.SkillDetailResponse;
+pub const StorageStsTokenRequest = skill_client_mod.StorageStsTokenRequest;
+pub const StorageStsTokenResponse = skill_client_mod.StorageStsTokenResponse;
+pub const SkillClient = skill_client_mod.SkillClient;
+pub const ReplyTarget = reply_bridge_mod.ReplyTarget;
+pub const ReplyBridge = reply_bridge_mod.ReplyBridge;
+pub const SendRequestFn = memory_client_mod.SendRequestFn;
+pub const SendReplyFn = reply_bridge_mod.SendReplyFn;
+pub const PersistRoomEventFn = reply_bridge_mod.PersistRoomEventFn;
 
 const std = @import("std");
 
@@ -198,4 +224,8 @@ test "runtime root includes imported runtime module tests" {
     _ = runtime_mod;
     _ = executor_mod;
     _ = a2d_entry_mod;
+    _ = a2d_protocol_mod;
+    _ = memory_client_mod;
+    _ = skill_client_mod;
+    _ = reply_bridge_mod;
 }
