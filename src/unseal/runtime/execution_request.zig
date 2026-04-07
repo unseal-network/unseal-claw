@@ -1,5 +1,4 @@
 const std = @import("std");
-const a2d = @import("a2d_protocol.zig");
 
 fn dupeOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
     if (value) |slice| return try allocator.dupe(u8, slice);
@@ -8,54 +7,6 @@ fn dupeOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
 
 fn freeOptional(allocator: std.mem.Allocator, value: ?[]u8) void {
     if (value) |slice| allocator.free(slice);
-}
-
-fn getStringField(map: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const value = map.get(key) orelse return null;
-    return switch (value) {
-        .string => |slice| slice,
-        else => null,
-    };
-}
-
-fn cloneD2DPayload(allocator: std.mem.Allocator, payload: ?a2d.D2DPayload) !?a2d.D2DPayload {
-    if (payload) |value| {
-        var cloned = a2d.D2DPayload{
-            .room_id = try allocator.dupe(u8, value.room_id),
-            .event_type = undefined,
-            .content_json = undefined,
-        };
-        errdefer allocator.free(cloned.room_id);
-        cloned.event_type = try allocator.dupe(u8, value.event_type);
-        errdefer allocator.free(cloned.event_type);
-        cloned.content_json = try allocator.dupe(u8, value.content_json);
-        return cloned;
-    }
-    return null;
-}
-
-fn deriveThreadId(allocator: std.mem.Allocator, payload: ?a2d.D2DPayload) !?[]u8 {
-    const value = payload orelse return null;
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, value.content_json, .{
-        .ignore_unknown_fields = true,
-    });
-    defer parsed.deinit();
-
-    const obj = switch (parsed.value) {
-        .object => |map| map,
-        else => return null,
-    };
-
-    if (getStringField(obj, "thread_id")) |thread_id| return try allocator.dupe(u8, thread_id);
-    if (getStringField(obj, "threadId")) |thread_id| return try allocator.dupe(u8, thread_id);
-    if (obj.get("m.relates_to")) |relates_to_value| {
-        const relates_to = switch (relates_to_value) {
-            .object => |map| map,
-            else => return null,
-        };
-        if (getStringField(relates_to, "event_id")) |event_id| return try allocator.dupe(u8, event_id);
-    }
-    return null;
 }
 
 pub const ExecutionMode = enum {
@@ -104,7 +55,8 @@ pub const ExecutionRequest = struct {
     mode: ExecutionMode,
     room_id: ?[]u8,
     thread_id: ?[]u8,
-    d2d_payload: ?a2d.D2DPayload,
+    transport_event_type: ?[]u8,
+    transport_payload_json: ?[]u8,
     payload: RequestPayload,
 
     pub fn deinit(self: *ExecutionRequest, allocator: std.mem.Allocator) void {
@@ -113,7 +65,8 @@ pub const ExecutionRequest = struct {
         allocator.free(self.agent_id);
         freeOptional(allocator, self.room_id);
         freeOptional(allocator, self.thread_id);
-        if (self.d2d_payload) |*payload| payload.deinit(allocator);
+        freeOptional(allocator, self.transport_event_type);
+        freeOptional(allocator, self.transport_payload_json);
         self.payload.deinit(allocator);
     }
 
@@ -172,67 +125,38 @@ pub const ExecutionRequest = struct {
             .mode = self.mode,
             .room_id = try dupeOptional(allocator, self.room_id),
             .thread_id = try dupeOptional(allocator, self.thread_id),
-            .d2d_payload = if (self.d2d_payload) |payload_value| .{
-                .room_id = try allocator.dupe(u8, payload_value.room_id),
-                .event_type = try allocator.dupe(u8, payload_value.event_type),
-                .content_json = try allocator.dupe(u8, payload_value.content_json),
-            } else null,
+            .transport_event_type = try dupeOptional(allocator, self.transport_event_type),
+            .transport_payload_json = try dupeOptional(allocator, self.transport_payload_json),
             .payload = payload,
         };
     }
-
-    pub fn fromTaskExecute(
-        allocator: std.mem.Allocator,
-        sender_user_id: []const u8,
-        sender_device_id: []const u8,
-        agent_id: []const u8,
-        content: a2d.TaskExecuteContent,
-    ) !ExecutionRequest {
-        var request = ExecutionRequest{
-            .sender_user_id = try allocator.dupe(u8, sender_user_id),
-            .sender_device_id = try allocator.dupe(u8, sender_device_id),
-            .agent_id = try allocator.dupe(u8, agent_id),
-            .mode = .conversational_turn,
-            .room_id = if (content.d2d_payload) |payload| try allocator.dupe(u8, payload.room_id) else null,
-            .thread_id = try deriveThreadId(allocator, content.d2d_payload),
-            .d2d_payload = try cloneD2DPayload(allocator, content.d2d_payload),
-            .payload = .{
-                .conversational_turn = .{
-                    .task_id = if (content.task_id) |task_id| try allocator.dupe(u8, task_id) else null,
-                    .prompt = try allocator.dupe(u8, content.prompt),
-                },
-            },
-        };
-        errdefer request.deinit(allocator);
-        try request.validate();
-        return request;
-    }
-
-    pub fn fromToolExecute(
-        allocator: std.mem.Allocator,
-        sender_user_id: []const u8,
-        sender_device_id: []const u8,
-        agent_id: []const u8,
-        content: a2d.ToolExecuteContent,
-    ) !ExecutionRequest {
-        var request = ExecutionRequest{
-            .sender_user_id = try allocator.dupe(u8, sender_user_id),
-            .sender_device_id = try allocator.dupe(u8, sender_device_id),
-            .agent_id = try allocator.dupe(u8, agent_id),
-            .mode = .tool_call,
-            .room_id = if (content.d2d_payload) |payload| try allocator.dupe(u8, payload.room_id) else null,
-            .thread_id = try deriveThreadId(allocator, content.d2d_payload),
-            .d2d_payload = try cloneD2DPayload(allocator, content.d2d_payload),
-            .payload = .{
-                .tool_call = .{
-                    .call_id = try allocator.dupe(u8, content.call_id),
-                    .tool_name = try allocator.dupe(u8, content.tool_name),
-                    .arguments_json = try allocator.dupe(u8, content.arguments_json),
-                },
-            },
-        };
-        errdefer request.deinit(allocator);
-        try request.validate();
-        return request;
-    }
 };
+
+test "ExecutionRequest clone preserves transport-neutral room bindings and passthrough payload" {
+    const testing = std.testing;
+
+    var request = ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .tool_call,
+        .room_id = try testing.allocator.dupe(u8, "!room:test"),
+        .thread_id = try testing.allocator.dupe(u8, "$thread"),
+        .transport_event_type = try testing.allocator.dupe(u8, "m.room.message"),
+        .transport_payload_json = try testing.allocator.dupe(u8, "{\"msgtype\":\"m.text\",\"body\":\"hi\"}"),
+        .payload = .{
+            .tool_call = .{
+                .call_id = try testing.allocator.dupe(u8, "call-1"),
+                .tool_name = try testing.allocator.dupe(u8, "shell"),
+                .arguments_json = try testing.allocator.dupe(u8, "{\"command\":\"pwd\"}"),
+            },
+        },
+    };
+    defer request.deinit(testing.allocator);
+
+    var cloned = try request.clone(testing.allocator);
+    defer cloned.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("m.room.message", cloned.transport_event_type.?);
+    try testing.expectEqualStrings("{\"msgtype\":\"m.text\",\"body\":\"hi\"}", cloned.transport_payload_json.?);
+}

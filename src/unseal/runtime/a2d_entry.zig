@@ -15,6 +15,108 @@ fn normalizeStsJson(allocator: std.mem.Allocator, sts: ?protocol.StsPayload) !?[
     return null;
 }
 
+fn getStringField(map: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const value = map.get(key) orelse return null;
+    return switch (value) {
+        .string => |slice| slice,
+        else => null,
+    };
+}
+
+fn roomIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol.D2DPayload) !?[]u8 {
+    if (payload) |value| return try allocator.dupe(u8, value.room_id);
+    return null;
+}
+
+fn eventTypeFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol.D2DPayload) !?[]u8 {
+    if (payload) |value| return try allocator.dupe(u8, value.event_type);
+    return null;
+}
+
+fn contentJsonFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol.D2DPayload) !?[]u8 {
+    if (payload) |value| return try allocator.dupe(u8, value.content_json);
+    return null;
+}
+
+fn deriveThreadIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol.D2DPayload) !?[]u8 {
+    const value = payload orelse return null;
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, value.content_json, .{
+        .ignore_unknown_fields = true,
+    });
+    defer parsed.deinit();
+
+    const obj = switch (parsed.value) {
+        .object => |map| map,
+        else => return null,
+    };
+
+    if (getStringField(obj, "thread_id")) |thread_id| return try allocator.dupe(u8, thread_id);
+    if (getStringField(obj, "threadId")) |thread_id| return try allocator.dupe(u8, thread_id);
+    if (obj.get("m.relates_to")) |relates_to_value| {
+        const relates_to = switch (relates_to_value) {
+            .object => |map| map,
+            else => return null,
+        };
+        if (getStringField(relates_to, "event_id")) |event_id| return try allocator.dupe(u8, event_id);
+    }
+    return null;
+}
+
+fn executionRequestFromTaskExecute(
+    allocator: std.mem.Allocator,
+    sender: SenderIdentity,
+    agent_id: []const u8,
+    content: protocol.TaskExecuteContent,
+) !execution_request_mod.ExecutionRequest {
+    var request = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try allocator.dupe(u8, sender.sender_user_id),
+        .sender_device_id = try allocator.dupe(u8, sender.sender_device_id),
+        .agent_id = try allocator.dupe(u8, agent_id),
+        .mode = .conversational_turn,
+        .room_id = try roomIdFromD2DPayload(allocator, content.d2d_payload),
+        .thread_id = try deriveThreadIdFromD2DPayload(allocator, content.d2d_payload),
+        .transport_event_type = try eventTypeFromD2DPayload(allocator, content.d2d_payload),
+        .transport_payload_json = try contentJsonFromD2DPayload(allocator, content.d2d_payload),
+        .payload = .{
+            .conversational_turn = .{
+                .task_id = try dupeOptional(allocator, content.task_id),
+                .prompt = try allocator.dupe(u8, content.prompt),
+            },
+        },
+    };
+    errdefer request.deinit(allocator);
+    try request.validate();
+    return request;
+}
+
+fn executionRequestFromToolExecute(
+    allocator: std.mem.Allocator,
+    sender: SenderIdentity,
+    agent_id: []const u8,
+    content: protocol.ToolExecuteContent,
+) !execution_request_mod.ExecutionRequest {
+    var request = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try allocator.dupe(u8, sender.sender_user_id),
+        .sender_device_id = try allocator.dupe(u8, sender.sender_device_id),
+        .agent_id = try allocator.dupe(u8, agent_id),
+        .mode = .tool_call,
+        .room_id = try roomIdFromD2DPayload(allocator, content.d2d_payload),
+        .thread_id = try deriveThreadIdFromD2DPayload(allocator, content.d2d_payload),
+        .transport_event_type = try eventTypeFromD2DPayload(allocator, content.d2d_payload),
+        .transport_payload_json = try contentJsonFromD2DPayload(allocator, content.d2d_payload),
+        .payload = .{
+            .tool_call = .{
+                .call_id = try allocator.dupe(u8, content.call_id),
+                .tool_name = try allocator.dupe(u8, content.tool_name),
+                .arguments_json = try allocator.dupe(u8, content.arguments_json),
+            },
+        },
+    };
+    errdefer request.deinit(allocator);
+    try request.validate();
+    return request;
+}
+
 fn runtimeLeaseFromContextAssign(
     allocator: std.mem.Allocator,
     sender: SenderIdentity,
@@ -142,10 +244,9 @@ pub const A2DEntry = struct {
 
                 var runtime_spec = try runtime_spec_mod.RuntimeSpec.fromLease(allocator, lease);
                 errdefer runtime_spec.deinit(allocator);
-                var request = try execution_request_mod.ExecutionRequest.fromTaskExecute(
+                var request = try executionRequestFromTaskExecute(
                     allocator,
-                    sender.sender_user_id,
-                    sender.sender_device_id,
+                    sender,
                     lease.agent_id,
                     content,
                 );
@@ -177,10 +278,9 @@ pub const A2DEntry = struct {
 
                 var runtime_spec = try runtime_spec_mod.RuntimeSpec.fromLease(allocator, lease);
                 errdefer runtime_spec.deinit(allocator);
-                var request = try execution_request_mod.ExecutionRequest.fromToolExecute(
+                var request = try executionRequestFromToolExecute(
                     allocator,
-                    sender.sender_user_id,
-                    sender.sender_device_id,
+                    sender,
                     lease.agent_id,
                     content,
                 );
@@ -342,6 +442,57 @@ test "tool.execute with active lease yields normalized tool request" {
                 try testing.expect(std.mem.indexOf(u8, call.arguments_json, "pwd") != null);
             },
             else => return error.UnexpectedOutcome,
+        },
+        else => return error.UnexpectedOutcome,
+    }
+}
+
+test "task.execute derives thread binding from d2d payload in A2D entry" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var lease = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+        .sts = null,
+        .assigned_at_ms = 200,
+        .expires_at_ms = 1_700_000_100_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer lease.deinit(testing.allocator);
+    try store.save(lease);
+
+    var entry = A2DEntry.init(&store);
+    const content_json =
+        \\{"msgtype":"task.execute","content":{"taskId":"task-1","prompt":"Reply in room","d2d_payload":{"room_id":"!room:test","event_type":"m.room.message","content":{"body":"hi","m.relates_to":{"event_id":"$thread"}}}}}
+    ;
+    var outcome = try entry.handle(
+        testing.allocator,
+        .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        content_json,
+        1_700_000_000_500,
+    );
+    defer outcome.deinit(testing.allocator);
+
+    switch (outcome) {
+        .execution_ready => |value| {
+            try testing.expectEqualStrings("!room:test", value.execution_request.room_id.?);
+            try testing.expectEqualStrings("$thread", value.execution_request.thread_id.?);
+            try testing.expectEqualStrings("m.room.message", value.execution_request.transport_event_type.?);
+            try testing.expect(std.mem.indexOf(u8, value.execution_request.transport_payload_json.?, "\"body\":\"hi\"") != null);
         },
         else => return error.UnexpectedOutcome,
     }
