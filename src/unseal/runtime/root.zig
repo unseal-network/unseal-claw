@@ -2,6 +2,7 @@ const lease_mod = @import("lease.zig");
 const lease_store = @import("lease_store.zig");
 const runtime_spec_mod = @import("runtime_spec.zig");
 const execution_request_mod = @import("execution_request.zig");
+const execution_planner_mod = @import("execution_planner.zig");
 const a2d_entry_mod = @import("a2d_entry.zig");
 
 pub const RuntimeLeaseKey = lease_mod.RuntimeLeaseKey;
@@ -10,6 +11,15 @@ pub const LeaseStore = lease_store.LeaseStore;
 pub const RuntimeSpec = runtime_spec_mod.RuntimeSpec;
 pub const ExecutionMode = execution_request_mod.ExecutionMode;
 pub const ExecutionRequest = execution_request_mod.ExecutionRequest;
+pub const RuntimeIdentity = execution_planner_mod.RuntimeIdentity;
+pub const SessionKey = execution_planner_mod.SessionKey;
+pub const WorkingMemoryScope = execution_planner_mod.WorkingMemoryScope;
+pub const RuntimeReuseDecision = execution_planner_mod.RuntimeReuseDecision;
+pub const MemoryFreshnessDecision = execution_planner_mod.MemoryFreshnessDecision;
+pub const CloudSyncPolicy = execution_planner_mod.CloudSyncPolicy;
+pub const SkillVisibilityInput = execution_planner_mod.SkillVisibilityInput;
+pub const VisibleSkillCatalog = execution_planner_mod.VisibleSkillCatalog;
+pub const ExecutionPlanner = execution_planner_mod.ExecutionPlanner;
 pub const A2DEntry = a2d_entry_mod.A2DEntry;
 pub const SenderIdentity = a2d_entry_mod.SenderIdentity;
 pub const EntryOutcome = a2d_entry_mod.EntryOutcome;
@@ -179,5 +189,6 @@ test "lease store overwrites when content hash changes" {
 test "runtime root includes imported runtime module tests" {
     _ = runtime_spec_mod;
     _ = execution_request_mod;
+    _ = execution_planner_mod;
     _ = a2d_entry_mod;
 }
