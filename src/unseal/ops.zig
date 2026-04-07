@@ -427,6 +427,8 @@ fn openStoreForCredentials(allocator: std.mem.Allocator, creds_path: []const u8)
     std.debug.assert(build_options.enable_sqlite);
     const db_path = try matrixDbPath(allocator, creds_path);
     defer allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse ".";
+    try std.fs.cwd().makePath(db_dir);
     return store_mod.MatrixStore.open(allocator, db_path);
 }
 
@@ -527,7 +529,7 @@ test "listJoinedRooms reads persisted store state" {
     try std.testing.expect(rooms[1].encryption_algorithm == null);
 }
 
-test "openStoreForCredentials reads the profile-scoped Matrix store" {
+test "openStoreForCredentials creates the profile-scoped Matrix store on first access" {
     const allocator = std.testing.allocator;
     try std.testing.expect(build_options.enable_sqlite);
     var tmp = std.testing.tmpDir(.{});
@@ -560,6 +562,8 @@ test "openStoreForCredentials reads the profile-scoped Matrix store" {
         creds_path,
     );
     defer allocator.free(profile_db_path);
+    const profile_db_dir = std.fs.path.dirname(profile_db_path) orelse return error.ExpectedProfileDbDir;
+    try std.testing.expectError(error.FileNotFound, std.fs.cwd().openDir(profile_db_dir, .{}));
 
     const flat_db_path = try std.fs.path.join(allocator, &.{ tmp_path, "matrix.db" });
     defer allocator.free(flat_db_path);
@@ -568,13 +572,10 @@ test "openStoreForCredentials reads the profile-scoped Matrix store" {
     defer flat_store.close();
     try flat_store.upsertRoom("!flat:hs", "Flat", null);
 
-    var profile_store = try store_mod.MatrixStore.open(allocator, profile_db_path);
-    defer profile_store.close();
-    try profile_store.upsertRoom("!profile:hs", "Profile", null);
-
-    // Regression: read/send commands must use the same profile-scoped store as bootstrap.
+    // Regression: read/send commands must create and use the same profile-scoped store as bootstrap.
     var store = try openStoreForCredentials(allocator, creds_path);
     defer store.close();
+    try store.upsertRoom("!profile:hs", "Profile", null);
 
     const rooms = try listJoinedRooms(&store, allocator);
     defer {
@@ -585,6 +586,16 @@ test "openStoreForCredentials reads the profile-scoped Matrix store" {
     try std.testing.expectEqual(@as(usize, 1), rooms.len);
     try std.testing.expectEqualStrings("!profile:hs", rooms[0].room_id);
     try std.testing.expectEqualStrings("Profile", rooms[0].name.?);
+
+    var profile_store = try store_mod.MatrixStore.open(allocator, profile_db_path);
+    defer profile_store.close();
+    const profile_rooms = try listJoinedRooms(&profile_store, allocator);
+    defer {
+        for (profile_rooms) |*room| room.deinit(allocator);
+        allocator.free(profile_rooms);
+    }
+    try std.testing.expectEqual(@as(usize, 1), profile_rooms.len);
+    try std.testing.expectEqualStrings("!profile:hs", profile_rooms[0].room_id);
 }
 
 const CaptureState = struct {
