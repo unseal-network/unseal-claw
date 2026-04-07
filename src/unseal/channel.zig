@@ -1,8 +1,9 @@
 const builtin = @import("builtin");
 const std = @import("std");
+const yc = @import("nullclaw");
 
-const root_channel = @import("../channels/root.zig");
-const config_types = if (builtin.is_test) test_config_types else @import("../config_types.zig");
+const root_channel = yc.channels;
+const config_types = if (builtin.is_test) test_config_types else yc.config.config_types;
 const a2d_mod = if (builtin.is_test) test_a2d else @import("protocol/a2d.zig");
 const api_unseal_mod = @import("matrix/api_unseal.zig");
 const client_mod = @import("matrix/client.zig");
@@ -11,7 +12,7 @@ const events_mod = @import("matrix/events.zig");
 const approval_mod = @import("approval.zig");
 const key_manager_mod = @import("crypto/key_manager.zig");
 const store_mod = @import("matrix/store.zig");
-const provider_queue_mod = @import("provider_queue.zig");
+const provider_queue_mod = yc.provider_queue;
 
 const log = std.log.scoped(.unseal);
 
@@ -48,16 +49,16 @@ const test_a2d = struct {
     };
 
     pub const ContextAssignContent = struct {
-        api_key: []u8,
-        base_url: []u8,
+        api_key: ?[]u8,
+        base_url: ?[]u8,
         provider: []u8,
         model: []u8,
         soul: ?[]u8,
         expires_at_ms: i64,
 
         pub fn deinit(self: *ContextAssignContent, allocator: std.mem.Allocator) void {
-            allocator.free(self.api_key);
-            allocator.free(self.base_url);
+            if (self.api_key) |api_key| allocator.free(api_key);
+            if (self.base_url) |base_url| allocator.free(base_url);
             allocator.free(self.provider);
             allocator.free(self.model);
             if (self.soul) |soul| allocator.free(soul);
@@ -151,10 +152,16 @@ const test_a2d = struct {
         const provider_raw = if (agent_obj) |agent| getField(agent, "provider") orelse getField(obj, "provider") else getField(obj, "provider");
         const model_raw = if (agent_obj) |agent| getField(agent, "model") orelse getField(obj, "model") else getField(obj, "model");
 
-        const api_key = try allocator.dupe(u8, api_key_raw orelse return error.MissingApiKey);
-        errdefer allocator.free(api_key);
-        const base_url = try allocator.dupe(u8, base_url_raw orelse "https://api.anthropic.com");
-        errdefer allocator.free(base_url);
+        const api_key: ?[]u8 = if (api_key_raw) |value|
+            try allocator.dupe(u8, value)
+        else
+            null;
+        errdefer if (api_key) |value| allocator.free(value);
+        const base_url: ?[]u8 = if (base_url_raw) |value|
+            try allocator.dupe(u8, value)
+        else
+            null;
+        errdefer if (base_url) |value| allocator.free(value);
         const provider = try allocator.dupe(u8, provider_raw orelse return error.MissingProvider);
         errdefer allocator.free(provider);
         const model = try allocator.dupe(u8, model_raw orelse return error.MissingModel);
@@ -257,11 +264,9 @@ pub const UnsealChannel = struct {
             self.allocator.destroy(store);
             self.store = null;
         }
-        if (self.matrix_client) |client| {
-            client.deinit();
-            self.allocator.destroy(client);
-            self.matrix_client = null;
-        }
+        // The live Matrix client is owned by MatrixRuntimeSession; this channel
+        // only borrows it for ingress dispatch.
+        self.matrix_client = null;
         if (self.access_token) |token| {
             self.allocator.free(token);
             self.access_token = null;
@@ -404,8 +409,13 @@ pub const UnsealChannel = struct {
         };
         defer assigned.deinit(allocator);
 
+        const api_key = assigned.api_key orelse {
+            log.warn("unseal: ignoring context.assign without api key for provider={s}", .{assigned.provider});
+            return;
+        };
+
         pq.push(.{
-            .api_key = assigned.api_key,
+            .api_key = api_key,
             .provider = assigned.provider,
             .model = assigned.model,
             .base_url = assigned.base_url,
@@ -751,6 +761,32 @@ test "eventHandler routes context.assign into provider queue" {
     try std.testing.expectEqualStrings("gpt-test", entry.?.model);
     try std.testing.expectEqualStrings("k", entry.?.api_key);
     try std.testing.expectEqual(@as(i64, 4102444800000), entry.?.expires_at_ms);
+}
+
+test "eventHandler ignores context.assign without api key" {
+    var ch = UnsealChannel.initFromConfig(std.testing.allocator, .{
+        .account_id = "default",
+        .homeserver = "https://hs",
+        .device_id = "MYDEV",
+        .user_id = "@me:hs",
+        .credentials_path = null,
+        .approval_mode = "first_task",
+        .approval_timeout_s = 300,
+        .context_request_timeout_s = 60,
+        .poll_interval_ms = 1000,
+    });
+    defer ch.deinit();
+
+    try ch.eventHandler().handleA2DEvent(
+        std.testing.allocator,
+        "@agent:hs",
+        "AGENTDEV",
+        "{\"msgtype\":\"context.assign\",\"content\":{\"agent\":{\"provider\":\"openai\",\"model\":\"gpt-test\",\"baseUrl\":\"https://api.example.com\"},\"soul\":\"sys\",\"expires_at\":4102444800000}}",
+    );
+
+    const entry = try ch.provider_queue.?.peekOwned(std.testing.allocator);
+    defer if (entry) |value| value.deinit(std.testing.allocator);
+    try std.testing.expect(entry == null);
 }
 
 test "eventHandler routes task.execute through dispatch context" {

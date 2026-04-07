@@ -2,10 +2,13 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const yc = @import("nullclaw");
 const client_mod = @import("client.zig");
 const events_mod = @import("events.zig");
+const runtime_read_mod = @import("../runtime/read.zig");
 const store_mod = @import("store.zig");
 const log = std.log.scoped(.matrix_daemon);
+const health = yc.health;
 const key_manager_mod = if (builtin.is_test) struct {
     pub const PendingA2DEvent = struct {
         sender_key: []u8,
@@ -557,6 +560,7 @@ pub const MatrixDaemon = struct {
     client: *client_mod.MatrixClient,
     store: *store_mod.MatrixStore,
     key_manager: *key_manager_mod.KeyManager,
+    health_component_name: ?[]u8,
     handlers: std.ArrayListUnmanaged(EventHandler),
     subscriptions: std.ArrayListUnmanaged(*ToDeviceSubscriptionState),
     running: std.atomic.Value(bool),
@@ -575,6 +579,7 @@ pub const MatrixDaemon = struct {
             .client = client,
             .store = store,
             .key_manager = key_manager,
+            .health_component_name = null,
             .handlers = .empty,
             .subscriptions = .empty,
             .running = std.atomic.Value(bool).init(false),
@@ -585,6 +590,8 @@ pub const MatrixDaemon = struct {
     }
 
     pub fn deinit(self: *MatrixDaemon) void {
+        self.markSharedHealthStopped();
+        if (self.health_component_name) |name| std.heap.c_allocator.free(name);
         self.handlers.deinit(self.allocator);
         for (self.subscriptions.items) |state| {
             state.filter.deinit(state.allocator);
@@ -642,7 +649,12 @@ pub const MatrixDaemon = struct {
 
     pub fn run(self: *MatrixDaemon) !void {
         self.running.store(true, .release);
-        defer self.running.store(false, .release);
+        defer {
+            self.running.store(false, .release);
+            self.markSharedHealthStopped();
+        }
+
+        self.refreshSharedHealthRegistry();
 
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
@@ -668,6 +680,7 @@ pub const MatrixDaemon = struct {
         self.store.recordSyncSuccess() catch |err| {
             log.warn("failed to persist sync success marker: {}", .{err});
         };
+        self.refreshSharedHealthRegistry();
     }
 
     fn recordSyncFailure(self: *MatrixDaemon, err: anyerror) void {
@@ -678,6 +691,42 @@ pub const MatrixDaemon = struct {
         self.store.recordSyncFailure(error_name, error_message) catch |record_err| {
             log.warn("failed to persist sync failure marker: {}", .{record_err});
         };
+        self.refreshSharedHealthRegistry();
+    }
+
+    fn refreshSharedHealthRegistry(self: *MatrixDaemon) void {
+        const component_name = self.ensureHealthComponentName() catch |err| {
+            log.warn("failed to derive matrix runtime health component name: {}", .{err});
+            return;
+        };
+
+        const readiness = runtime_read_mod.readMatrixRuntimeReadiness(self.store, self.allocator) catch |err| {
+            health.markComponentError(component_name, @errorName(err));
+            return;
+        };
+        defer readiness.deinit(self.allocator);
+
+        switch (readiness.state) {
+            .ready => health.markComponentOk(component_name),
+            .stale => health.markComponentError(component_name, "stale sync freshness"),
+            .degraded => health.markComponentError(component_name, "sync health degraded"),
+            .not_ready => if (readiness.freshness_state == .unknown and readiness.health.last_sync_success_at == null)
+                health.markComponentError(component_name, "sync has never succeeded")
+            else
+                health.markComponentError(component_name, "sync timestamp skew"),
+        }
+    }
+
+    fn ensureHealthComponentName(self: *MatrixDaemon) ![]const u8 {
+        if (self.health_component_name) |name| return name;
+        const name = try matrixRuntimeComponentName(std.heap.c_allocator, self.store);
+        self.health_component_name = name;
+        return name;
+    }
+
+    fn markSharedHealthStopped(self: *MatrixDaemon) void {
+        const component_name = self.health_component_name orelse return;
+        health.markComponentError(component_name, "daemon stopped");
     }
 
     pub fn syncOnce(self: *MatrixDaemon, allocator: std.mem.Allocator) !void {
@@ -1327,6 +1376,38 @@ fn openTestStore() !struct {
     return .{ .tmp_dir = tmp_dir, .store = store };
 }
 
+fn encodeHexComponent(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
+    const encoded = try allocator.alloc(u8, value.len * 2);
+    const digits = "0123456789abcdef";
+    for (value, 0..) |byte, i| {
+        encoded[i * 2] = digits[byte >> 4];
+        encoded[i * 2 + 1] = digits[byte & 0x0f];
+    }
+    return encoded;
+}
+
+fn matrixRuntimeComponentName(allocator: std.mem.Allocator, store: *store_mod.MatrixStore) ![]u8 {
+    const scope = try store.loadProfileScope(allocator);
+    if (scope == null) {
+        return try allocator.dupe(u8, "matrix-runtime/legacy");
+    }
+    const profile_scope = scope.?;
+    defer profile_scope.deinit(allocator);
+
+    const homeserver = try encodeHexComponent(allocator, profile_scope.homeserver);
+    errdefer allocator.free(homeserver);
+    const user_id = try encodeHexComponent(allocator, profile_scope.user_id);
+    errdefer allocator.free(user_id);
+    const device_id = try encodeHexComponent(allocator, profile_scope.device_id);
+    errdefer allocator.free(device_id);
+
+    return std.fmt.allocPrint(
+        allocator,
+        "matrix-runtime/{s}/{s}/{s}",
+        .{ homeserver, user_id, device_id },
+    );
+}
+
 fn countRows(store: *store_mod.MatrixStore, sql: []const u8) !u32 {
     const db = store.db orelse return error.MissingDatabase;
     var sql_buf: [256]u8 = undefined;
@@ -1358,6 +1439,15 @@ fn syncTransport(
             \\]},"rooms":{"join":{}},"device_lists":{"changed":[]}}
         ),
     };
+}
+
+fn forbiddenSyncTransport(
+    allocator: std.mem.Allocator,
+    req: client_mod.HttpRequest,
+) !client_mod.HttpResponse {
+    _ = allocator;
+    _ = req;
+    return error.UnexpectedNetworkAccess;
 }
 
 const FlakySyncState = struct {
@@ -2142,13 +2232,168 @@ test "MatrixDaemon.run retries transient sync failures and eventually stops afte
     defer std.testing.allocator.free(sync_token);
     try std.testing.expectEqualStrings("s-retry", sync_token);
 
-    const health = try test_store.store.loadSyncHealth(std.testing.allocator);
-    defer health.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u32, 0), health.consecutive_failures);
-    try std.testing.expect(health.failure_error_name == null);
-    try std.testing.expect(health.failure_error_message == null);
-    try std.testing.expect(health.last_success_at != null);
-    try std.testing.expect(health.last_failure_at == null);
+    const snapshot = try test_store.store.loadSyncHealth(std.testing.allocator);
+    defer snapshot.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 0), snapshot.consecutive_failures);
+    try std.testing.expect(snapshot.failure_error_name == null);
+    try std.testing.expect(snapshot.failure_error_message == null);
+    try std.testing.expect(snapshot.last_success_at != null);
+    try std.testing.expect(snapshot.last_failure_at == null);
+}
+
+test "MatrixDaemon publishes ready matrix runtime health into shared registry" {
+    health.reset();
+    defer health.reset();
+
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        forbiddenSyncTransport,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    try test_store.store.recordProfileScope("https://hs.example", "@alice:hs", "DEVICE");
+    daemon.recordSyncSuccess();
+
+    const component_name = try daemon.ensureHealthComponentName();
+    const entry = health.getComponentHealth(component_name) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("ok", entry.status);
+    try std.testing.expect(entry.last_error == null);
+}
+
+test "MatrixDaemon publishes degraded matrix runtime health into shared registry" {
+    health.reset();
+    defer health.reset();
+
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        forbiddenSyncTransport,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    try test_store.store.recordProfileScope("https://hs.example", "@alice:hs", "DEVICE");
+    daemon.recordSyncFailure(error.TestTransientSyncFailure);
+
+    const component_name = try daemon.ensureHealthComponentName();
+    const entry = health.getComponentHealth(component_name) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("error", entry.status);
+    try std.testing.expect(entry.last_error != null);
+    try std.testing.expect(std.mem.indexOf(u8, entry.last_error.?, "sync health degraded") != null or
+        std.mem.indexOf(u8, entry.last_error.?, "sync has never succeeded") != null or
+        std.mem.indexOf(u8, entry.last_error.?, "sync timestamp skew") != null);
+}
+
+test "MatrixDaemon publishes profile-scoped matrix runtime health without collision" {
+    health.reset();
+    defer health.reset();
+
+    var store_a = try openTestStore();
+    defer store_a.store.close();
+    defer store_a.tmp_dir.cleanup();
+    try store_a.store.recordProfileScope("https://hs.example", "@alice:hs", "DEVICE-A");
+
+    var store_b = try openTestStore();
+    defer store_b.store.close();
+    defer store_b.tmp_dir.cleanup();
+    try store_b.store.recordProfileScope("https://hs.example", "@alice:hs", "DEVICE-B");
+
+    var client_a = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE-A",
+        forbiddenSyncTransport,
+    );
+    defer client_a.deinit();
+    var client_b = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE-B",
+        forbiddenSyncTransport,
+    );
+    defer client_b.deinit();
+
+    var key_manager_a = key_manager_mod.KeyManager{};
+    defer key_manager_a.pending_a2d.deinit(std.testing.allocator);
+    var key_manager_b = key_manager_mod.KeyManager{};
+    defer key_manager_b.pending_a2d.deinit(std.testing.allocator);
+
+    var daemon_a = MatrixDaemon.init(std.testing.allocator, &client_a, &store_a.store, &key_manager_a);
+    defer daemon_a.deinit();
+    var daemon_b = MatrixDaemon.init(std.testing.allocator, &client_b, &store_b.store, &key_manager_b);
+    defer daemon_b.deinit();
+
+    daemon_a.recordSyncSuccess();
+    daemon_b.recordSyncFailure(error.TestTransientSyncFailure);
+
+    const component_a = try daemon_a.ensureHealthComponentName();
+    const component_b = try daemon_b.ensureHealthComponentName();
+    try std.testing.expect(!std.mem.eql(u8, component_a, component_b));
+
+    const entry_a = health.getComponentHealth(component_a) orelse return error.TestUnexpectedResult;
+    const entry_b = health.getComponentHealth(component_b) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("ok", entry_a.status);
+    try std.testing.expectEqualStrings("error", entry_b.status);
+}
+
+test "MatrixDaemon run marks matrix runtime health stopped on shutdown" {
+    health.reset();
+    defer health.reset();
+
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+    try test_store.store.recordProfileScope("https://hs.example", "@alice:hs", "DEVICE");
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransport,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    var handler = MockHandler{ .stop_daemon = &daemon };
+    defer handler.deinit(std.testing.allocator);
+    try daemon.registerHandler(handler.asEventHandler());
+
+    try daemon.run();
+
+    const component_name = try daemon.ensureHealthComponentName();
+    const entry = health.getComponentHealth(component_name) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("error", entry.status);
+    try std.testing.expect(entry.last_error != null);
+    try std.testing.expect(std.mem.indexOf(u8, entry.last_error.?, "daemon stopped") != null);
 }
 
 test "MatrixDaemon.syncOnce replayed joined-room batch keeps a single room-event history row" {

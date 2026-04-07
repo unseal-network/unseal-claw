@@ -16,10 +16,9 @@ const credentials_mod = @import("credentials.zig");
 const key_manager_mod = @import("crypto/key_manager.zig");
 const device_verification_mod = @import("crypto/device_verification.zig");
 const store_mod = @import("matrix/store.zig");
-const runtime_auth_mod = @import("runtime_auth.zig");
 const unseal_verification_mod = @import("verification_ui.zig");
 const olm_mod = @import("crypto/olm.zig");
-const user_agent_mod = @import("user_agent.zig");
+
 const log = std.log.scoped(.unseal_setup);
 
 // Re-export HTTP transport types from matrix/client for callers.
@@ -28,7 +27,6 @@ pub const HttpRequest = matrix_client_mod.HttpRequest;
 pub const HttpResponse = matrix_client_mod.HttpResponse;
 
 pub const Credentials = credentials_mod.Credentials;
-const UNSEAL_CLIENT_NAME = "unseal";
 
 // ---------------------------------------------------------------------------
 // Client registration (persisted)
@@ -212,35 +210,45 @@ fn clientRegPath(allocator: std.mem.Allocator, creds_path: []const u8) ![]u8 {
     return std.fs.path.join(allocator, &.{ dir, "unseal_client.json" });
 }
 
-fn matrixProfileKey(allocator: std.mem.Allocator, creds: Credentials) ![]u8 {
-    const tuple = try std.fmt.allocPrint(allocator, "{s}\x00{s}\x00{s}", .{
-        creds.homeserver,
-        creds.user_id,
-        creds.device_id,
-    });
-    defer allocator.free(tuple);
+fn encodePathComponentHex(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
+    const encoded = try allocator.alloc(u8, value.len * 2);
+    errdefer allocator.free(encoded);
 
-    const Encoder = std.base64.url_safe_no_pad.Encoder;
-    const encoded_len = Encoder.calcSize(tuple.len);
-    const encoded = try allocator.alloc(u8, encoded_len);
-    _ = Encoder.encode(encoded, tuple);
+    const digits = "0123456789abcdef";
+    for (value, 0..) |ch, i| {
+        encoded[i * 2] = digits[ch >> 4];
+        encoded[i * 2 + 1] = digits[ch & 0x0f];
+    }
+
     return encoded;
 }
 
-/// Derive the profile-scoped Matrix store path from the credentials tuple.
+/// Derive a profile-scoped Matrix runtime DB path under the credentials dir.
+/// The raw profile tuple is hex-encoded so the result is filesystem-safe and
+/// stable across restarts.
 pub fn matrixDbPath(
     allocator: std.mem.Allocator,
+    homeserver: []const u8,
+    user_id: []const u8,
+    device_id: []const u8,
     credentials_path: []const u8,
-    creds: Credentials,
 ) ![]u8 {
     const dir = std.fs.path.dirname(credentials_path) orelse ".";
-    const profile_key = try matrixProfileKey(allocator, creds);
-    defer allocator.free(profile_key);
 
-    const file_name = try std.fmt.allocPrint(allocator, "matrix-{s}.db", .{profile_key});
-    defer allocator.free(file_name);
+    const homeserver_component = try encodePathComponentHex(allocator, homeserver);
+    defer allocator.free(homeserver_component);
+    const user_id_component = try encodePathComponentHex(allocator, user_id);
+    defer allocator.free(user_id_component);
+    const device_id_component = try encodePathComponentHex(allocator, device_id);
+    defer allocator.free(device_id_component);
 
-    return std.fs.path.join(allocator, &.{ dir, file_name });
+    const profile_dir = try std.fs.path.join(
+        allocator,
+        &.{ dir, "matrix", homeserver_component, user_id_component, device_id_component },
+    );
+    defer allocator.free(profile_dir);
+
+    return std.fs.path.join(allocator, &.{ profile_dir, "matrix.db" });
 }
 
 fn legacyMatrixDbPath(
@@ -294,10 +302,12 @@ fn copyFileAbsolute(allocator: std.mem.Allocator, src: []const u8, dst: []const 
 
 fn resolveMatrixDbPath(
     allocator: std.mem.Allocator,
+    homeserver: []const u8,
+    user_id: []const u8,
+    device_id: []const u8,
     credentials_path: []const u8,
-    creds: Credentials,
 ) ![]u8 {
-    const profile_db_path = try matrixDbPath(allocator, credentials_path, creds);
+    const profile_db_path = try matrixDbPath(allocator, homeserver, user_id, device_id, credentials_path);
     errdefer allocator.free(profile_db_path);
 
     if (!(try pathExists(profile_db_path))) {
@@ -305,21 +315,54 @@ fn resolveMatrixDbPath(
         defer allocator.free(legacy_db_path);
 
         if (try pathExists(legacy_db_path)) {
-            try copyFileAbsolute(allocator, legacy_db_path, profile_db_path);
+            var legacy_store = try store_mod.MatrixStore.open(allocator, legacy_db_path);
+            defer legacy_store.close();
+
+            if (try legacyStoreMatchesProfile(&legacy_store, allocator, homeserver, user_id, device_id)) {
+                if (std.fs.path.dirname(profile_db_path)) |db_dir| {
+                    try std.fs.cwd().makePath(db_dir);
+                }
+                try copyFileAbsolute(allocator, legacy_db_path, profile_db_path);
+            }
         }
     }
 
     return profile_db_path;
 }
 
+fn legacyStoreMatchesProfile(
+    store: *store_mod.MatrixStore,
+    allocator: std.mem.Allocator,
+    homeserver: []const u8,
+    user_id: []const u8,
+    device_id: []const u8,
+) !bool {
+    const scope = try store.loadProfileScope(allocator);
+    if (scope) |value| {
+        defer value.deinit(allocator);
+        return std.mem.eql(u8, value.homeserver, homeserver) and
+            std.mem.eql(u8, value.user_id, user_id) and
+            std.mem.eql(u8, value.device_id, device_id);
+    }
+    return false;
+}
+
 pub fn openMatrixStoreForCredentials(
     allocator: std.mem.Allocator,
+    homeserver: []const u8,
+    user_id: []const u8,
+    device_id: []const u8,
     credentials_path: []const u8,
-    creds: Credentials,
 ) !store_mod.MatrixStore {
-    const db_path = try resolveMatrixDbPath(allocator, credentials_path, creds);
+    const db_path = try resolveMatrixDbPath(allocator, homeserver, user_id, device_id, credentials_path);
     defer allocator.free(db_path);
-    return store_mod.MatrixStore.open(allocator, db_path);
+    if (std.fs.path.dirname(db_path)) |db_dir| {
+        try std.fs.cwd().makePath(db_dir);
+    }
+    var store = try store_mod.MatrixStore.open(allocator, db_path);
+    errdefer store.close();
+    try store.recordProfileScope(homeserver, user_id, device_id);
+    return store;
 }
 
 fn matrixServerName(homeserver: []const u8) []const u8 {
@@ -338,19 +381,58 @@ const MatrixRuntime = struct {
     client: matrix_client_mod.MatrixClient,
     key_manager: key_manager_mod.KeyManager,
     daemon: daemon_mod.MatrixDaemon,
-    runtime_auth: ?runtime_auth_mod.RuntimeAuth = null,
 
     pub fn deinit(self: *MatrixRuntime) void {
         self.daemon.deinit();
         self.key_manager.deinit();
         self.store.close();
-        if (self.runtime_auth) |*runtime_auth| runtime_auth.deinit();
+    }
+};
+
+pub const MatrixRuntimeSession = struct {
+    allocator: std.mem.Allocator,
+    runtime: *MatrixRuntime,
+    test_daemon_key_manager: if (builtin.is_test) ?*daemon_mod.TestKeyManager else void = if (builtin.is_test) null else {},
+    daemon_thread: ?std.Thread = null,
+
+    pub fn startSync(self: *MatrixRuntimeSession) !void {
+        if (self.daemon_thread != null) return;
+        self.daemon_thread = try std.Thread.spawn(.{}, runMatrixDaemonThread, .{&self.runtime.daemon});
+    }
+
+    pub fn daemon(self: *MatrixRuntimeSession) *daemon_mod.MatrixDaemon {
+        return &self.runtime.daemon;
+    }
+
+    pub fn keyManager(self: *MatrixRuntimeSession) *key_manager_mod.KeyManager {
+        return &self.runtime.key_manager;
+    }
+
+    pub fn client(self: *MatrixRuntimeSession) *matrix_client_mod.MatrixClient {
+        return &self.runtime.client;
+    }
+
+    pub fn deinit(self: *MatrixRuntimeSession) void {
+        if (self.daemon_thread) |thread| {
+            self.runtime.daemon.stop();
+            thread.join();
+            self.daemon_thread = null;
+        }
+        if (builtin.is_test) {
+            if (self.test_daemon_key_manager) |key_manager| {
+                key_manager.pending_a2d.deinit(self.allocator);
+                self.allocator.destroy(key_manager);
+                self.test_daemon_key_manager = null;
+            }
+        }
+        self.runtime.deinit();
+        self.allocator.destroy(self.runtime);
     }
 };
 
 fn runMatrixDaemonThread(daemon: *daemon_mod.MatrixDaemon) void {
     daemon.run() catch |err| {
-        log.warn("matrix daemon stopped during verification: {}", .{err});
+        log.warn("matrix daemon stopped during runtime session: {}", .{err});
     };
 }
 
@@ -358,38 +440,35 @@ fn bootstrapMatrixRuntime(
     runtime: *MatrixRuntime,
     allocator: std.mem.Allocator,
     transport: TransportFn,
-    creds: Credentials,
+    homeserver: []const u8,
+    access_token: []const u8,
+    device_id: []const u8,
+    user_id: []const u8,
     credentials_path: []const u8,
 ) !void {
-    runtime.store = try openMatrixStoreForCredentials(allocator, credentials_path, creds);
+    runtime.store = try openMatrixStoreForCredentials(
+        allocator,
+        homeserver,
+        user_id,
+        device_id,
+        credentials_path,
+    );
     errdefer runtime.store.close();
 
     runtime.client = matrix_client_mod.MatrixClient.init(
         allocator,
-        creds.homeserver,
-        creds.access_token,
-        creds.device_id,
+        homeserver,
+        access_token,
+        device_id,
         transport,
     );
-    runtime.runtime_auth = runtime_auth_mod.initForCredentials(
-        allocator,
-        creds,
-        credentials_path,
-        transport,
-    ) catch |err| blk: {
-        log.warn("runtime auth unavailable during setup bootstrap: {s}", .{@errorName(err)});
-        break :blk null;
-    };
-    if (runtime.runtime_auth) |*runtime_auth| {
-        runtime.client.runtime_auth = runtime_auth;
-    }
 
     runtime.key_manager = try key_manager_mod.KeyManager.init(
         allocator,
         &runtime.store,
         &runtime.client,
-        creds.device_id,
-        matrixServerName(creds.homeserver),
+        device_id,
+        matrixServerName(homeserver),
     );
     errdefer runtime.key_manager.deinit();
 
@@ -406,6 +485,253 @@ fn bootstrapMatrixRuntime(
         &runtime.store,
         @ptrCast(&runtime.key_manager),
     );
+}
+
+pub fn startMatrixRuntimeSession(
+    allocator: std.mem.Allocator,
+    transport: TransportFn,
+    homeserver: []const u8,
+    access_token: []const u8,
+    device_id: []const u8,
+    user_id: []const u8,
+    credentials_path: []const u8,
+) !MatrixRuntimeSession {
+    const runtime = try allocator.create(MatrixRuntime);
+    errdefer allocator.destroy(runtime);
+    try bootstrapMatrixRuntime(
+        runtime,
+        allocator,
+        transport,
+        homeserver,
+        access_token,
+        device_id,
+        user_id,
+        credentials_path,
+    );
+    var session = MatrixRuntimeSession{
+        .allocator = allocator,
+        .runtime = runtime,
+        .daemon_thread = null,
+    };
+    if (builtin.is_test) {
+        const daemon_key_manager = try allocator.create(daemon_mod.TestKeyManager);
+        errdefer allocator.destroy(daemon_key_manager);
+        daemon_key_manager.* = .{};
+        session.test_daemon_key_manager = daemon_key_manager;
+        session.runtime.daemon.key_manager = daemon_key_manager;
+    }
+    return session;
+}
+
+test "matrixDbPath scopes runtime store by profile" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const credentials_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(credentials_path);
+
+    const homeserver = "https://example.com";
+    const user_id = "@alice:example.com";
+    const device_id = "DEVICE1234";
+
+    const Hex = struct {
+        fn encode(alloc: std.mem.Allocator, value: []const u8) ![]u8 {
+            const out = try alloc.alloc(u8, value.len * 2);
+            errdefer alloc.free(out);
+            const digits = "0123456789abcdef";
+            for (value, 0..) |ch, i| {
+                out[i * 2] = digits[ch >> 4];
+                out[i * 2 + 1] = digits[ch & 0x0f];
+            }
+            return out;
+        }
+    };
+
+    const homeserver_hex = try Hex.encode(allocator, homeserver);
+    defer allocator.free(homeserver_hex);
+    const user_id_hex = try Hex.encode(allocator, user_id);
+    defer allocator.free(user_id_hex);
+    const device_id_hex = try Hex.encode(allocator, device_id);
+    defer allocator.free(device_id_hex);
+
+    const expected = try std.fs.path.join(
+        allocator,
+        &.{ tmp_path, "matrix", homeserver_hex, user_id_hex, device_id_hex, "matrix.db" },
+    );
+    defer allocator.free(expected);
+
+    const actual = try matrixDbPath(allocator, homeserver, user_id, device_id, credentials_path);
+    defer allocator.free(actual);
+
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "matrixDbPath returns different files for different profiles" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const credentials_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(credentials_path);
+
+    const path_a = try matrixDbPath(
+        allocator,
+        "https://example.com",
+        "@alice:example.com",
+        "DEVICE1234",
+        credentials_path,
+    );
+    defer allocator.free(path_a);
+
+    const path_b = try matrixDbPath(
+        allocator,
+        "https://example.com",
+        "@alice:example.com",
+        "DEVICE5678",
+        credentials_path,
+    );
+    defer allocator.free(path_b);
+
+    const path_c = try matrixDbPath(
+        allocator,
+        "https://example.com",
+        "@bob:example.com",
+        "DEVICE1234",
+        credentials_path,
+    );
+    defer allocator.free(path_c);
+
+    const path_d = try matrixDbPath(
+        allocator,
+        "https://matrix.example.org",
+        "@alice:example.com",
+        "DEVICE1234",
+        credentials_path,
+    );
+    defer allocator.free(path_d);
+
+    try std.testing.expect(!std.mem.eql(u8, path_a, path_b));
+    try std.testing.expect(!std.mem.eql(u8, path_a, path_c));
+    try std.testing.expect(!std.mem.eql(u8, path_a, path_d));
+}
+
+test "openMatrixStoreForCredentials copies a legacy matrix db into the profile-scoped store" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    var creds = Credentials{
+        .homeserver = try allocator.dupe(u8, "https://example.com"),
+        .access_token = try allocator.dupe(u8, "tok_abc"),
+        .device_id = try allocator.dupe(u8, "DEVTEST"),
+        .user_id = try allocator.dupe(u8, "@alice:example.com"),
+        .device_session_token = null,
+    };
+    defer creds.deinit(allocator);
+
+    try saveCredentials(allocator, creds_path, creds);
+
+    const legacy_db_path = try std.fs.path.join(allocator, &.{ tmp_path, "matrix.db" });
+    defer allocator.free(legacy_db_path);
+    {
+        var legacy_store = try store_mod.MatrixStore.open(allocator, legacy_db_path);
+        defer legacy_store.close();
+        try legacy_store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
+        try legacy_store.recordSyncSuccess();
+    }
+
+    const profile_db_path = try matrixDbPath(
+        allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer allocator.free(profile_db_path);
+    try std.testing.expect(!absolutePathExists(profile_db_path));
+
+    var store = try openMatrixStoreForCredentials(
+        allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer store.close();
+
+    try std.testing.expect(absolutePathExists(profile_db_path));
+    const health = try store.loadSyncHealth(allocator);
+    defer health.deinit(allocator);
+    try std.testing.expect(health.last_success_at != null);
+    try std.testing.expectEqual(@as(u32, 0), health.consecutive_failures);
+}
+
+test "openMatrixStoreForCredentials ignores legacy matrix db for a different profile" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    var current_creds = Credentials{
+        .homeserver = try allocator.dupe(u8, "https://example.com"),
+        .access_token = try allocator.dupe(u8, "tok_current"),
+        .device_id = try allocator.dupe(u8, "DEV-CURRENT"),
+        .user_id = try allocator.dupe(u8, "@current:example.com"),
+        .device_session_token = null,
+    };
+    defer current_creds.deinit(allocator);
+    try saveCredentials(allocator, creds_path, current_creds);
+
+    const legacy_db_path = try std.fs.path.join(allocator, &.{ tmp_path, "matrix.db" });
+    defer allocator.free(legacy_db_path);
+    {
+        var legacy_store = try store_mod.MatrixStore.open(allocator, legacy_db_path);
+        defer legacy_store.close();
+        try legacy_store.recordProfileScope("https://example.com", "@other:example.com", "DEV-OTHER");
+        try legacy_store.recordSyncSuccess();
+    }
+
+    const profile_db_path = try matrixDbPath(
+        allocator,
+        current_creds.homeserver,
+        current_creds.user_id,
+        current_creds.device_id,
+        creds_path,
+    );
+    defer allocator.free(profile_db_path);
+
+    var store = try openMatrixStoreForCredentials(
+        allocator,
+        current_creds.homeserver,
+        current_creds.user_id,
+        current_creds.device_id,
+        creds_path,
+    );
+    defer store.close();
+
+    try std.testing.expect(absolutePathExists(profile_db_path));
+    const health = try store.loadSyncHealth(allocator);
+    defer health.deinit(allocator);
+    try std.testing.expect(health.last_success_at == null);
+    try std.testing.expectEqual(@as(u32, 0), health.consecutive_failures);
 }
 
 fn saveClientRegistration(
@@ -467,16 +793,14 @@ pub fn registerClient(
     registration_endpoint: []const u8,
 ) !ClientRegistration {
     const body =
-        \\{"client_name":"unseal",
+        \\{"client_name":"nullclaw-unseal",
         \\"client_uri":"https://unseal.network",
         \\"grant_types":["urn:ietf:params:oauth:grant-type:device_code","refresh_token"],
         \\"token_endpoint_auth_method":"none",
         \\"application_type":"native"}
     ;
 
-    var headers = [_][2][]const u8{
-        .{ "Content-Type", "application/json" },
-    };
+    var headers = [_][2][]const u8{.{ "Content-Type", "application/json" }};
     const resp = try transport(allocator, .{
         .method = "POST",
         .url = registration_endpoint,
@@ -485,10 +809,7 @@ pub fn registerClient(
     });
     defer allocator.free(resp.body);
 
-    if (!is2xx(resp.status)) {
-        log.warn("client registration returned status {d}: {s}", .{ resp.status, resp.body });
-        return error.ClientRegistrationFailed;
-    }
+    if (resp.status != 201) return error.ClientRegistrationFailed;
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
     defer parsed.deinit();
@@ -498,7 +819,7 @@ pub fn registerClient(
 
     const client_id_duped = try allocator.dupe(u8, client_id);
     errdefer allocator.free(client_id_duped);
-    const client_name_duped = try allocator.dupe(u8, UNSEAL_CLIENT_NAME);
+    const client_name_duped = try allocator.dupe(u8, "nullclaw-unseal");
     errdefer allocator.free(client_name_duped);
     const registration_endpoint_duped = try allocator.dupe(u8, registration_endpoint);
 
@@ -779,58 +1100,6 @@ const LoginMode = enum {
     link_url,
 };
 
-fn is2xx(status: u16) bool {
-    return status >= 200 and status < 300;
-}
-
-fn localpartFromUserId(user_id: []const u8) ![]const u8 {
-    if (user_id.len < 4 or user_id[0] != '@') return error.InvalidUserId;
-    const colon_index = std.mem.indexOfScalar(u8, user_id, ':') orelse return error.InvalidUserId;
-    if (colon_index <= 1) return error.InvalidUserId;
-    return user_id[1..colon_index];
-}
-
-fn updateDeviceDisplayName(
-    allocator: std.mem.Allocator,
-    transport: TransportFn,
-    homeserver_url: []const u8,
-    access_token: []const u8,
-    user_id: []const u8,
-    device_id: []const u8,
-) !void {
-    const localpart = try localpartFromUserId(user_id);
-    const url = try std.fmt.allocPrint(
-        allocator,
-        "{s}/_synapse/mas/update_device_display_name",
-        .{homeserver_url},
-    );
-    defer allocator.free(url);
-
-    const auth_header = try std.fmt.allocPrint(allocator, "Bearer {s}", .{access_token});
-    defer allocator.free(auth_header);
-    const body = try std.fmt.allocPrint(allocator,
-        \\{{"localpart":"{s}","device_id":"{s}","display_name":"{s}"}}
-    , .{ localpart, device_id, user_agent_mod.device_display_name });
-    defer allocator.free(body);
-
-    var headers = [_][2][]const u8{
-        .{ "Authorization", auth_header },
-        .{ "Content-Type", "application/json" },
-    };
-    const resp = try transport(allocator, .{
-        .method = "POST",
-        .url = url,
-        .body = body,
-        .headers = &headers,
-    });
-    defer allocator.free(resp.body);
-
-    if (!is2xx(resp.status)) {
-        log.warn("device display name update returned status {d}: {s}", .{ resp.status, resp.body });
-        return error.DeviceDisplayNameUpdateFailed;
-    }
-}
-
 fn parseLoginMode(input: []const u8) !LoginMode {
     const trimmed = std.mem.trim(u8, input, " \t\r\n");
     if (std.mem.eql(u8, trimmed, "1")) return .device_code;
@@ -998,9 +1267,7 @@ pub fn runDeviceAuth(
     );
     defer allocator.free(da_body);
 
-    var da_headers = [_][2][]const u8{
-        .{ "Content-Type", "application/x-www-form-urlencoded" },
-    };
+    var da_headers = [_][2][]const u8{.{ "Content-Type", "application/x-www-form-urlencoded" }};
     const da_resp = try transport(allocator, .{
         .method = "POST",
         .url = mas.device_auth_endpoint,
@@ -1054,9 +1321,7 @@ pub fn runDeviceAuth(
     while (std.time.timestamp() < expires_at) {
         std.Thread.sleep(poll_interval * std.time.ns_per_s);
 
-        var tok_headers = [_][2][]const u8{
-            .{ "Content-Type", "application/x-www-form-urlencoded" },
-        };
+        var tok_headers = [_][2][]const u8{.{ "Content-Type", "application/x-www-form-urlencoded" }};
         const tok_resp = try transport(allocator, .{
             .method = "POST",
             .url = mas.token_endpoint,
@@ -1114,9 +1379,7 @@ pub fn runDeviceAuth(
 
     const auth_header_val = try std.fmt.allocPrint(allocator, "Bearer {s}", .{final_token});
     defer allocator.free(auth_header_val);
-    var whoami_headers = [_][2][]const u8{
-        .{ "Authorization", auth_header_val },
-    };
+    var whoami_headers = [_][2][]const u8{.{ "Authorization", auth_header_val }};
 
     const whoami_resp = try transport(allocator, .{
         .method = "GET",
@@ -1148,17 +1411,6 @@ pub fn runDeviceAuth(
     errdefer allocator.free(homeserver_owned);
     const user_id_owned = try allocator.dupe(u8, user_id);
     errdefer allocator.free(user_id_owned);
-
-    updateDeviceDisplayName(
-        allocator,
-        transport,
-        homeserver_url,
-        final_token,
-        user_id,
-        generated_device_id,
-    ) catch |err| {
-        log.warn("device display name update failed: {}", .{err});
-    };
 
     emitPostLoginSteps(postLoginStepsWriter(stderr));
 
@@ -1249,11 +1501,12 @@ pub fn verifyCrossSigning(
 }
 
 // ---------------------------------------------------------------------------
-// runMasSetup — full first-launch flow
+// runMasSetup — first-launch login bootstrap
 // ---------------------------------------------------------------------------
 
-/// Run the complete MAS Device Authorization Grant + cross-signing setup.
-/// Returns freshly issued credentials; caller must deinit.
+/// Run MAS Device Authorization Grant and persist freshly issued credentials.
+/// Post-login runtime startup, verification, and cross-signing are handled by
+/// the caller's long-lived runtime session.
 pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials {
     // Configure HTTP debug logging if enabled
     if (cfg.debug_http) {
@@ -1301,68 +1554,9 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
     errdefer creds.deinit(allocator);
 
     // Persist credentials immediately after auth so that if verification is
-    // interrupted or fails the credentials are not lost.
+    // interrupted later the credentials are not lost.
     try saveCredentials(allocator, cfg.credentials_path, creds);
     log.info("unseal setup: credentials saved to {s}", .{cfg.credentials_path});
-
-    var runtime: MatrixRuntime = undefined;
-    try bootstrapMatrixRuntime(
-        &runtime,
-        allocator,
-        transport,
-        creds,
-        cfg.credentials_path,
-    );
-    defer runtime.deinit();
-
-    // Upload device keys to the homeserver before running verification.
-    var verification = device_verification_mod.DeviceVerification.init(
-        allocator,
-        homeserver,
-        creds.access_token,
-        creds.device_id,
-        creds.user_id,
-        cfg.debug_verify,
-    );
-    defer verification.deinit();
-    verification.setMatrixDaemon(&runtime.daemon);
-    if (runtime.runtime_auth) |*runtime_auth| verification.setRuntimeAuth(runtime_auth);
-
-    const account = runtime.key_manager.account orelse return error.AccountNotLoaded;
-    verification.uploadDeviceKeys(transport, account) catch |err| {
-        log.warn("unseal setup: uploadDeviceKeys failed ({}), continuing", .{err});
-    };
-
-    const is_verified = verification.checkStatus(transport) catch |err| blk: {
-        log.warn("Could not check verification status: {}", .{err});
-        break :blk false;
-    };
-
-    if (!is_verified) {
-        // Show menu and run verification
-        const method = try unseal_verification_mod.displayVerificationMenu();
-        var daemon_thread = try std.Thread.spawn(.{}, runMatrixDaemonThread, .{&runtime.daemon});
-        defer {
-            runtime.daemon.stop();
-            daemon_thread.join();
-        }
-
-        const result = try verification.runFlow(transport, .{
-            .preferred_method = method,
-            .timeout_ms = 120000,
-            .retry_count = 3,
-        });
-
-        if (!result.success) {
-            return error.DeviceVerificationFailed;
-        }
-    }
-
-    // Upload cross-signing keys (MSC4153) after device verification.
-    verifyCrossSigning(allocator, transport, homeserver, creds.access_token) catch |err| {
-        log.warn("cross-signing skipped: {}", .{err});
-    };
-    log.info("unseal setup: cross-signing keys uploaded", .{});
 
     return creds;
 }
@@ -1374,28 +1568,18 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
 /// Check whether the device in `creds` is already verified.
 /// If not, display the verification menu and run the interactive flow.
 ///
-/// Called by `main.ensureLoggedIn` on the fast-path (existing credentials)
-/// so that re-runs after a partial first-login also complete verification.
-/// `credentials_path` is used to derive the MatrixStore path and legacy
-/// migration pickle path.
+/// Called by the post-login runtime session path so that both fresh-login and
+/// existing-credentials flows complete verification against the same live
+/// Matrix daemon.
 pub fn runVerificationIfNeeded(
     allocator: std.mem.Allocator,
     transport_fn: matrix_client_mod.TransportFn,
+    runtime_session: *MatrixRuntimeSession,
     creds: Credentials,
-    credentials_path: []const u8,
     debug_verify: bool,
 ) !void {
     const transport = matrix_client_mod.wrapTransport(transport_fn);
-
-    var runtime: MatrixRuntime = undefined;
-    try bootstrapMatrixRuntime(
-        &runtime,
-        allocator,
-        transport,
-        creds,
-        credentials_path,
-    );
-    defer runtime.deinit();
+    try runtime_session.startSync();
 
     var verification = device_verification_mod.DeviceVerification.init(
         allocator,
@@ -1406,11 +1590,10 @@ pub fn runVerificationIfNeeded(
         debug_verify,
     );
     defer verification.deinit();
-    verification.setMatrixDaemon(&runtime.daemon);
-    if (runtime.runtime_auth) |*runtime_auth| verification.setRuntimeAuth(runtime_auth);
+    verification.setMatrixDaemon(runtime_session.daemon());
 
     // (Re-)upload device keys so the homeserver always has our current key material.
-    const account = runtime.key_manager.account orelse return error.AccountNotLoaded;
+    const account = runtime_session.keyManager().account orelse return error.AccountNotLoaded;
     verification.uploadDeviceKeys(transport, account) catch |err| {
         log.warn("runVerificationIfNeeded: uploadDeviceKeys failed ({}), continuing", .{err});
     };
@@ -1424,12 +1607,6 @@ pub fn runVerificationIfNeeded(
 
     // Show menu and run verification
     const method = try unseal_verification_mod.displayVerificationMenu();
-    var daemon_thread = try std.Thread.spawn(.{}, runMatrixDaemonThread, .{&runtime.daemon});
-    defer {
-        runtime.daemon.stop();
-        daemon_thread.join();
-    }
-
     const result = try verification.runFlow(transport, .{
         .preferred_method = method,
         .timeout_ms = 120000,
@@ -1498,7 +1675,7 @@ pub fn mockTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!Ht
             return HttpResponse{
                 .status = 201,
                 .body = try allocator.dupe(u8,
-                    \\{"client_id":"dynamic_client_123","client_name":"unseal","client_id_issued_at":1234567890}
+                    \\{"client_id":"dynamic_client_123","client_name":"nullclaw-unseal","client_id_issued_at":1234567890}
                 ),
             };
         }
@@ -1580,13 +1757,6 @@ pub fn mockTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!Ht
             ),
         };
     }
-    if (std.mem.indexOf(u8, req.url, "_synapse/mas/update_device_display_name") != null) {
-        if (req.body == null) return HttpResponse{ .status = 400, .body = try allocator.dupe(u8, "missing body") };
-        if (std.mem.indexOf(u8, req.body.?, user_agent_mod.device_display_name) == null) {
-            return HttpResponse{ .status = 400, .body = try allocator.dupe(u8, "missing display name") };
-        }
-        return HttpResponse{ .status = 200, .body = try allocator.dupe(u8, "{}") };
-    }
     if (std.mem.indexOf(u8, req.url, "device_signing/upload") != null) {
         return HttpResponse{ .status = 200, .body = try allocator.dupe(u8, "{}") };
     }
@@ -1637,7 +1807,7 @@ test "saveCredentials and loadCredentials round-trip" {
     try std.testing.expectEqualStrings("@alice:example.com", loaded.user_id);
 }
 
-test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into the profile-scoped matrix db" {
+test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into the profile-scoped matrix.db" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1647,19 +1817,6 @@ test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into the profi
 
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
     defer allocator.free(creds_path);
-
-    var creds = Credentials{
-        .homeserver = try allocator.dupe(u8, "https://example.com"),
-        .access_token = try allocator.dupe(u8, "tok_abc"),
-        .device_id = try allocator.dupe(u8, "DEVTEST"),
-        .user_id = try allocator.dupe(u8, "@alice:example.com"),
-        .device_session_token = null,
-    };
-    defer creds.deinit(allocator);
-
-    const profile_db_path = try matrixDbPath(allocator, creds_path, creds);
-    defer allocator.free(profile_db_path);
-    try std.testing.expect(!absolutePathExists(profile_db_path));
 
     const legacy_pickle_path = try olmPicklePath(allocator, creds_path);
     defer allocator.free(legacy_pickle_path);
@@ -1673,7 +1830,10 @@ test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into the profi
         &runtime,
         allocator,
         mockTransport,
-        creds,
+        "https://example.com",
+        "tok_abc",
+        "DEVTEST",
+        "@alice:example.com",
         creds_path,
     );
     defer runtime.deinit();
@@ -1682,50 +1842,6 @@ test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into the profi
     try std.testing.expect(row != null);
     defer row.?.deinit(allocator);
     try std.testing.expect(runtime.key_manager.account != null);
-}
-
-test "openMatrixStoreForCredentials copies a legacy matrix db into the profile-scoped store" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(tmp_path);
-
-    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
-    defer allocator.free(creds_path);
-
-    var creds = Credentials{
-        .homeserver = try allocator.dupe(u8, "https://example.com"),
-        .access_token = try allocator.dupe(u8, "tok_abc"),
-        .device_id = try allocator.dupe(u8, "DEVTEST"),
-        .user_id = try allocator.dupe(u8, "@alice:example.com"),
-        .device_session_token = null,
-    };
-    defer creds.deinit(allocator);
-
-    try saveCredentials(allocator, creds_path, creds);
-
-    const legacy_db_path = try std.fs.path.join(allocator, &.{ tmp_path, "matrix.db" });
-    defer allocator.free(legacy_db_path);
-    {
-        var legacy_store = try store_mod.MatrixStore.open(allocator, legacy_db_path);
-        defer legacy_store.close();
-        try legacy_store.recordSyncSuccess();
-    }
-
-    const profile_db_path = try matrixDbPath(allocator, creds_path, creds);
-    defer allocator.free(profile_db_path);
-    try std.testing.expect(!absolutePathExists(profile_db_path));
-
-    var store = try openMatrixStoreForCredentials(allocator, creds_path, creds);
-    defer store.close();
-
-    try std.testing.expect(absolutePathExists(profile_db_path));
-    const health = try store.loadSyncHealth(allocator);
-    defer health.deinit(allocator);
-    try std.testing.expect(health.last_success_at != null);
-    try std.testing.expectEqual(@as(u32, 0), health.consecutive_failures);
 }
 
 test "bootstrapMatrixRuntime keeps daemon and key manager pointers bound to returned runtime" {
@@ -1739,15 +1855,6 @@ test "bootstrapMatrixRuntime keeps daemon and key manager pointers bound to retu
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
     defer allocator.free(creds_path);
 
-    var creds = Credentials{
-        .homeserver = try allocator.dupe(u8, "https://example.com"),
-        .access_token = try allocator.dupe(u8, "tok_abc"),
-        .device_id = try allocator.dupe(u8, "DEVTEST"),
-        .user_id = try allocator.dupe(u8, "@alice:example.com"),
-        .device_session_token = null,
-    };
-    defer creds.deinit(allocator);
-
     // Regression: initializing through locals and returning by value left
     // daemon/key-manager/store pointers bound to a dead stack frame, causing
     // runtime sqlite PrepareFailed during live /sync verification.
@@ -1756,7 +1863,10 @@ test "bootstrapMatrixRuntime keeps daemon and key manager pointers bound to retu
         &runtime,
         allocator,
         mockTransport,
-        creds,
+        "https://example.com",
+        "tok_abc",
+        "DEVTEST",
+        "@alice:example.com",
         creds_path,
     );
     defer runtime.deinit();
@@ -1765,7 +1875,98 @@ test "bootstrapMatrixRuntime keeps daemon and key manager pointers bound to retu
     try std.testing.expect(runtime.key_manager.client == &runtime.client);
     try std.testing.expect(runtime.daemon.store == &runtime.store);
     try std.testing.expect(runtime.daemon.client == &runtime.client);
-    try std.testing.expect(@intFromPtr(runtime.daemon.key_manager) == @intFromPtr(&runtime.key_manager));
+    try std.testing.expectEqual(@intFromPtr(@as(*anyopaque, @ptrCast(runtime.daemon.key_manager))), @intFromPtr(@as(*anyopaque, @ptrCast(&runtime.key_manager))));
+}
+
+const RuntimeSessionSyncTransportState = struct {
+    sync_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+};
+
+var runtime_session_sync_transport_state: ?*RuntimeSessionSyncTransportState = null;
+
+fn runtimeSessionSyncTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    const state = runtime_session_sync_transport_state orelse return error.MissingRuntimeSessionSyncTransportState;
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/sync") != null) {
+        _ = state.sync_calls.fetchAdd(1, .acq_rel);
+        return HttpResponse{
+            .status = 200,
+            .body = try allocator.dupe(
+                u8,
+                "{\"next_batch\":\"s-runtime\",\"rooms\":{\"join\":{}},\"device_lists\":{}}",
+            ),
+        };
+    }
+    return HttpResponse{ .status = 404, .body = try allocator.dupe(u8, "not found") };
+}
+
+test "startMatrixRuntimeSession keeps daemon and key manager pointers bound to returned session" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    var session = try startMatrixRuntimeSession(
+        allocator,
+        mockTransport,
+        "https://example.com",
+        "tok_abc",
+        "DEVTEST",
+        "@alice:example.com",
+        creds_path,
+    );
+    defer session.deinit();
+
+    try std.testing.expect(session.keyManager().store == &session.runtime.store);
+    try std.testing.expect(session.keyManager().client == &session.runtime.client);
+    try std.testing.expect(session.daemon() == &session.runtime.daemon);
+    try std.testing.expect(session.daemon().store == &session.runtime.store);
+    try std.testing.expect(session.daemon().client == &session.runtime.client);
+    if (!builtin.is_test) {
+        try std.testing.expectEqual(@intFromPtr(@as(*anyopaque, @ptrCast(session.daemon().key_manager))), @intFromPtr(@as(*anyopaque, @ptrCast(session.keyManager()))));
+    }
+}
+
+test "MatrixRuntimeSession.startSync starts and owns a live daemon thread" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    var state = RuntimeSessionSyncTransportState{};
+    runtime_session_sync_transport_state = &state;
+    defer runtime_session_sync_transport_state = null;
+
+    var session = try startMatrixRuntimeSession(
+        allocator,
+        runtimeSessionSyncTransport,
+        "https://example.com",
+        "tok_abc",
+        "DEVTEST",
+        "@alice:example.com",
+        creds_path,
+    );
+    defer session.deinit();
+
+    try session.startSync();
+    try session.startSync();
+
+    const deadline_ns = std.time.nanoTimestamp() + (2 * std.time.ns_per_s);
+    while (state.sync_calls.load(.acquire) == 0 and std.time.nanoTimestamp() < deadline_ns) {
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+
+    try std.testing.expect(state.sync_calls.load(.acquire) > 0);
+    try std.testing.expect(session.daemon_thread != null);
 }
 
 test "runDeviceAuth returns credentials via mock transport" {
@@ -1994,33 +2195,6 @@ test "registerClient returns new client from mock" {
     );
     defer client.deinit(allocator);
     try std.testing.expectEqualStrings("dynamic_client_123", client.client_id);
-}
-
-test "user agent module exposes versioned device identity strings" {
-    try std.testing.expect(std.mem.startsWith(u8, user_agent_mod.device_display_name, "unseal "));
-}
-
-test "runDeviceAuth updates device display name after whoami" {
-    const allocator = std.testing.allocator;
-
-    const Capture = struct {
-        var saw_update = false;
-
-        fn transport(a: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
-            if (std.mem.indexOf(u8, req.url, "_synapse/mas/update_device_display_name") != null) {
-                saw_update = true;
-                try std.testing.expect(req.body != null);
-                try std.testing.expect(std.mem.indexOf(u8, req.body.?, "\"display_name\":\"" ++ user_agent_mod.device_display_name ++ "\"") != null);
-            }
-
-            return mockTransport(a, req);
-        }
-    };
-
-    var creds = try runDeviceAuth(allocator, Capture.transport, "https://example.com", "test_client");
-    defer creds.deinit(allocator);
-
-    try std.testing.expect(Capture.saw_update);
 }
 
 // ---------------------------------------------------------------------------

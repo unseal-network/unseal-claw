@@ -3671,6 +3671,62 @@ test "hasStartupProviderCredentials accepts reliability fallback credentials" {
     try std.testing.expect(yc.channel_loop.hasStartupProviderCredentials(std.testing.allocator, &cfg));
 }
 
+fn withUnsetEnvVarsForTest(
+    allocator: std.mem.Allocator,
+    names: []const []const u8,
+    body: *const fn () anyerror!void,
+) !void {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const c = @cImport({
+        @cInclude("stdlib.h");
+    });
+
+    const SavedEnv = struct {
+        name_owned: []u8,
+        value_owned: ?[]u8,
+    };
+
+    var saved = std.ArrayListUnmanaged(SavedEnv){};
+    defer {
+        for (saved.items) |entry| {
+            const name_z = allocator.dupeZ(u8, entry.name_owned) catch @panic("oom restoring env name");
+            defer allocator.free(name_z);
+            if (entry.value_owned) |value| {
+                const value_z = allocator.dupeZ(u8, value) catch @panic("oom restoring env");
+                defer allocator.free(value_z);
+                _ = c.setenv(name_z.ptr, value_z.ptr, 1);
+                allocator.free(value);
+            } else {
+                _ = c.unsetenv(name_z.ptr);
+            }
+            allocator.free(entry.name_owned);
+        }
+        saved.deinit(allocator);
+    }
+
+    for (names) |name| {
+        const name_owned = try allocator.dupe(u8, name);
+        errdefer allocator.free(name_owned);
+
+        const current = std.process.getEnvVarOwned(allocator, name) catch |err| switch (err) {
+            error.EnvironmentVariableNotFound => null,
+            else => return err,
+        };
+        errdefer if (current) |value| allocator.free(value);
+
+        try saved.append(allocator, .{
+            .name_owned = name_owned,
+            .value_owned = current,
+        });
+
+        const name_z = try allocator.dupeZ(u8, name);
+        defer allocator.free(name_z);
+        _ = c.unsetenv(name_z.ptr);
+    }
+
+    try body();
+}
+
 test "hasStartupProviderCredentials rejects blank configured key" {
     // Regression: blank API keys must not bypass channel startup credential checks.
     const providers_cfg = [_]yc.config.ProviderEntry{
@@ -3685,7 +3741,20 @@ test "hasStartupProviderCredentials rejects blank configured key" {
         .providers = &providers_cfg,
     };
 
-    try std.testing.expect(!yc.channel_loop.hasStartupProviderCredentials(std.testing.allocator, &cfg));
+    const T = struct {
+        var config: *const yc.config.Config = undefined;
+
+        fn run() !void {
+            try std.testing.expect(!yc.channel_loop.hasStartupProviderCredentials(std.testing.allocator, config));
+        }
+    };
+    T.config = &cfg;
+
+    try withUnsetEnvVarsForTest(
+        std.testing.allocator,
+        &.{ "ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN" },
+        T.run,
+    );
 }
 
 test "hasStartupProviderCredentials rejects missing provider and fallback credentials" {
@@ -3698,7 +3767,20 @@ test "hasStartupProviderCredentials rejects missing provider and fallback creden
         .allocator = std.testing.allocator,
     };
 
-    try std.testing.expect(!yc.channel_loop.hasStartupProviderCredentials(std.testing.allocator, &cfg));
+    const T = struct {
+        var config: *const yc.config.Config = undefined;
+
+        fn run() !void {
+            try std.testing.expect(!yc.channel_loop.hasStartupProviderCredentials(std.testing.allocator, config));
+        }
+    };
+    T.config = &cfg;
+
+    try withUnsetEnvVarsForTest(
+        std.testing.allocator,
+        &.{ "ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN" },
+        T.run,
+    );
 }
 
 test "parseCronAddAgentOptions preserves delivery account flag" {
