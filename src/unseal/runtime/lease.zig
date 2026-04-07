@@ -124,9 +124,15 @@ pub const RuntimeLease = struct {
         return self.expires_at_ms <= now_ms;
     }
 
+    pub fn keyMatches(self: RuntimeLease, runtime_key: RuntimeLeaseKey) bool {
+        return std.mem.eql(u8, self.sender_user_id, runtime_key.sender_user_id) and
+            std.mem.eql(u8, self.sender_device_id, runtime_key.sender_device_id) and
+            std.mem.eql(u8, self.agent_id, runtime_key.agent_id);
+    }
+
     pub fn computeContentHash(allocator: std.mem.Allocator, lease: RuntimeLease) ![]u8 {
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        hasher.update("unseal.runtime.lease.v1");
+        hasher.update("unseal.runtime.lease.v2");
         updateBytes(&hasher, lease.sender_user_id);
         updateBytes(&hasher, lease.sender_device_id);
         updateBytes(&hasher, lease.agent_id);

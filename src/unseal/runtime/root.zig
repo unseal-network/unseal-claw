@@ -66,15 +66,21 @@ test "lease store isolates sender contexts with same agent" {
     try store.save(lease_a);
     try store.save(lease_b);
 
-    var count: usize = 0;
-    var iter = tmp.dir.iterate();
-    while (try iter.next()) |entry| {
-        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".json")) {
-            count += 1;
-        }
-    }
+    var loaded_a = try store.load(testing.allocator, lease_a.key(), std.time.milliTimestamp());
+    try testing.expect(loaded_a != null);
+    defer if (loaded_a) |*value| value.deinit(testing.allocator);
 
-    try testing.expectEqual(@as(usize, 2), count);
+    var loaded_b = try store.load(testing.allocator, lease_b.key(), std.time.milliTimestamp());
+    try testing.expect(loaded_b != null);
+    defer if (loaded_b) |*value| value.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("@alice:example.com", loaded_a.?.sender_user_id);
+    try testing.expectEqualStrings("device-a", loaded_a.?.sender_device_id);
+    try testing.expectEqualStrings("agent-a", loaded_a.?.agent_id);
+
+    try testing.expectEqualStrings("@bob:example.com", loaded_b.?.sender_user_id);
+    try testing.expectEqualStrings("device-b", loaded_b.?.sender_device_id);
+    try testing.expectEqualStrings("agent-a", loaded_b.?.agent_id);
 }
 
 test "lease store round trips lease storage" {

@@ -9,6 +9,15 @@ fn updateBytes(hasher: anytype, bytes: []const u8) void {
     hasher.update(bytes);
 }
 
+fn updateOptionalBytes(hasher: anytype, bytes: ?[]const u8) void {
+    if (bytes) |slice| {
+        hasher.update(&[_]u8{1});
+        updateBytes(hasher, slice);
+    } else {
+        hasher.update(&[_]u8{0});
+    }
+}
+
 fn leaseFileName(allocator: std.mem.Allocator, key: lease_mod.RuntimeLeaseKey) ![]u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -115,9 +124,18 @@ pub const LeaseStore = struct {
         var lease = try loadLease(allocator, file);
         errdefer lease.deinit(allocator);
 
+        if (!lease.keyMatches(key)) {
+            std.fs.deleteFileAbsolute(path) catch {};
+            return error.InvalidLeaseKey;
+        }
+
         const expected_hash = try lease_mod.RuntimeLease.computeContentHash(allocator, lease);
         defer allocator.free(expected_hash);
-        if (!std.mem.eql(u8, expected_hash, lease.content_hash)) return error.InvalidLeaseHash;
+        if (!std.mem.eql(u8, expected_hash, lease.content_hash)) {
+            lease.deinit(allocator);
+            std.fs.deleteFileAbsolute(path) catch {};
+            return null;
+        }
 
         if (lease.isExpired(now_ms)) {
             lease.deinit(allocator);
@@ -152,7 +170,11 @@ pub const LeaseStore = struct {
 
             const expected_hash = lease_mod.RuntimeLease.computeContentHash(self.allocator, lease) catch continue;
             defer self.allocator.free(expected_hash);
-            if (!std.mem.eql(u8, expected_hash, lease.content_hash)) continue;
+            if (!std.mem.eql(u8, expected_hash, lease.content_hash)) {
+                std.fs.deleteFileAbsolute(path) catch continue;
+                removed += 1;
+                continue;
+            }
             if (!lease.isExpired(now_ms)) continue;
 
             std.fs.deleteFileAbsolute(path) catch continue;
@@ -286,4 +308,147 @@ test "LeaseStore overwrites when content hash changes" {
     try testing.expect(loaded != null);
     try testing.expectEqualStrings("very helpful", loaded.?.soul.?);
     try testing.expectEqualStrings(hash_b, loaded.?.content_hash);
+}
+
+fn computeLegacyContentHash(allocator: std.mem.Allocator, lease: lease_mod.RuntimeLease) ![]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("unseal.runtime.lease.v1");
+    updateBytes(&hasher, lease.sender_user_id);
+    updateBytes(&hasher, lease.sender_device_id);
+    updateBytes(&hasher, lease.agent_id);
+    updateBytes(&hasher, lease.provider);
+    updateBytes(&hasher, lease.model);
+    updateBytes(&hasher, lease.api_key);
+    updateOptionalBytes(&hasher, lease.base_url);
+    updateOptionalBytes(&hasher, lease.soul);
+    updateOptionalBytes(&hasher, lease.sts);
+
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return allocator.dupe(u8, hex[0..]);
+}
+
+test "LeaseStore rejects mismatched sender context at lookup path" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var lease_a = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+        .sts = null,
+        .assigned_at_ms = 100,
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder-a"),
+    };
+    defer lease_a.deinit(testing.allocator);
+
+    var lease_b = try lease_a.clone(testing.allocator);
+    defer lease_b.deinit(testing.allocator);
+    testing.allocator.free(lease_b.content_hash);
+    lease_b.content_hash = &.{};
+    testing.allocator.free(lease_b.sender_user_id);
+    lease_b.sender_user_id = try testing.allocator.dupe(u8, "@bob:example.com");
+
+    const path = try leasePath(testing.allocator, lease_dir, lease_a.key());
+    defer testing.allocator.free(path);
+
+    lease_b.content_hash = try lease_mod.RuntimeLease.computeContentHash(testing.allocator, lease_b);
+
+    try writeLeaseFile(testing.allocator, path, lease_b.toRecord());
+
+    try testing.expectError(error.InvalidLeaseKey, store.load(testing.allocator, lease_a.key(), std.time.milliTimestamp()));
+    try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
+}
+
+test "LeaseStore prunes stale hash-version records" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var lease = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+        .sts = null,
+        .assigned_at_ms = 100,
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer lease.deinit(testing.allocator);
+
+    const stale_hash = try computeLegacyContentHash(testing.allocator, lease);
+    testing.allocator.free(lease.content_hash);
+    lease.content_hash = stale_hash;
+
+    const path = try leasePath(testing.allocator, lease_dir, lease.key());
+    defer testing.allocator.free(path);
+    try writeLeaseFile(testing.allocator, path, lease.toRecord());
+
+    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
+    try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
+}
+
+test "LeaseStore treats stale hash-version records as cache misses" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var lease = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+        .sts = null,
+        .assigned_at_ms = 100,
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer lease.deinit(testing.allocator);
+
+    const stale_hash = try computeLegacyContentHash(testing.allocator, lease);
+    testing.allocator.free(lease.content_hash);
+    lease.content_hash = stale_hash;
+
+    const path = try leasePath(testing.allocator, lease_dir, lease.key());
+    defer testing.allocator.free(path);
+    try writeLeaseFile(testing.allocator, path, lease.toRecord());
+
+    const loaded = try store.load(testing.allocator, lease.key(), std.time.milliTimestamp());
+    try testing.expect(loaded == null);
+    try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
 }
