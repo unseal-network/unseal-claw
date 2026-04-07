@@ -2,15 +2,27 @@ const std = @import("std");
 const lease_mod = @import("lease.zig");
 const LeaseRecord = lease_mod.RuntimeLeaseRecord;
 
-fn leaseFileName(allocator: std.mem.Allocator, agent_id: []const u8) ![]u8 {
+fn updateBytes(hasher: anytype, bytes: []const u8) void {
+    var len_buf: [@sizeOf(u64)]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, @intCast(bytes.len), .little);
+    hasher.update(&len_buf);
+    hasher.update(bytes);
+}
+
+fn leaseFileName(allocator: std.mem.Allocator, key: lease_mod.RuntimeLeaseKey) ![]u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(agent_id, &digest, .{});
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("unseal.runtime.lease.key.v1");
+    updateBytes(&hasher, key.sender_user_id);
+    updateBytes(&hasher, key.sender_device_id);
+    updateBytes(&hasher, key.agent_id);
+    hasher.final(&digest);
     const hex = std.fmt.bytesToHex(digest, .lower);
     return std.fmt.allocPrint(allocator, "lease-{s}.json", .{hex[0..]});
 }
 
-fn leasePath(allocator: std.mem.Allocator, lease_dir: []const u8, agent_id: []const u8) ![]u8 {
-    const filename = try leaseFileName(allocator, agent_id);
+fn leasePath(allocator: std.mem.Allocator, lease_dir: []const u8, key: lease_mod.RuntimeLeaseKey) ![]u8 {
+    const filename = try leaseFileName(allocator, key);
     defer allocator.free(filename);
     return std.fs.path.join(allocator, &.{ lease_dir, filename });
 }
@@ -78,7 +90,7 @@ pub const LeaseStore = struct {
     }
 
     pub fn save(self: *LeaseStore, lease: lease_mod.RuntimeLease) !void {
-        const path = try leasePath(self.allocator, self.lease_dir, lease.agent_id);
+        const path = try leasePath(self.allocator, self.lease_dir, lease.key());
         defer self.allocator.free(path);
 
         var lease_copy = try lease.clone(self.allocator);
@@ -90,8 +102,8 @@ pub const LeaseStore = struct {
         try writeLeaseFile(self.allocator, path, record);
     }
 
-    pub fn load(self: *LeaseStore, allocator: std.mem.Allocator, agent_id: []const u8, now_ms: i64) !?lease_mod.RuntimeLease {
-        const path = leasePath(self.allocator, self.lease_dir, agent_id) catch return null;
+    pub fn load(self: *LeaseStore, allocator: std.mem.Allocator, key: lease_mod.RuntimeLeaseKey, now_ms: i64) !?lease_mod.RuntimeLease {
+        const path = leasePath(self.allocator, self.lease_dir, key) catch return null;
         defer self.allocator.free(path);
 
         const file = std.fs.openFileAbsolute(path, .{}) catch |err| switch (err) {
@@ -183,7 +195,7 @@ test "LeaseStore round trips lease storage" {
 
     try store.save(lease);
 
-    var loaded = try store.load(testing.allocator, "agent-a", std.time.milliTimestamp());
+    var loaded = try store.load(testing.allocator, lease.key(), std.time.milliTimestamp());
     try testing.expect(loaded != null);
     defer if (loaded) |*value| value.deinit(testing.allocator);
 
@@ -223,7 +235,7 @@ test "LeaseStore prunes expired lease entries" {
 
     try store.save(lease);
     try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
-    var loaded = try store.load(testing.allocator, "agent-a", std.time.milliTimestamp());
+    var loaded = try store.load(testing.allocator, lease.key(), std.time.milliTimestamp());
     defer if (loaded) |*value| value.deinit(testing.allocator);
     try testing.expect(loaded == null);
 }
@@ -269,7 +281,7 @@ test "LeaseStore overwrites when content hash changes" {
     try store.save(lease_a);
     try store.save(lease_b);
 
-    var loaded = try store.load(testing.allocator, "agent-a", std.time.milliTimestamp());
+    var loaded = try store.load(testing.allocator, lease_b.key(), std.time.milliTimestamp());
     defer if (loaded) |*value| value.deinit(testing.allocator);
     try testing.expect(loaded != null);
     try testing.expectEqualStrings("very helpful", loaded.?.soul.?);

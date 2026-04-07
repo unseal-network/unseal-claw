@@ -27,6 +27,12 @@ fn updateOptionalBytes(hasher: anytype, bytes: ?[]const u8) void {
     }
 }
 
+fn updateInt64(hasher: anytype, value: i64) void {
+    var buf: [@sizeOf(i64)]u8 = undefined;
+    std.mem.writeInt(i64, &buf, value, .little);
+    hasher.update(&buf);
+}
+
 pub const RuntimeLeaseKey = struct {
     sender_user_id: []const u8,
     sender_device_id: []const u8,
@@ -130,6 +136,8 @@ pub const RuntimeLease = struct {
         updateOptionalBytes(&hasher, lease.base_url);
         updateOptionalBytes(&hasher, lease.soul);
         updateOptionalBytes(&hasher, lease.sts);
+        updateInt64(&hasher, lease.assigned_at_ms);
+        updateInt64(&hasher, lease.expires_at_ms);
 
         var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
         hasher.final(&digest);
@@ -202,4 +210,66 @@ test "RuntimeLease content hash changes when lease content changes" {
     defer testing.allocator.free(changed_hash);
 
     try testing.expect(!std.mem.eql(u8, base_hash, changed_hash));
+}
+
+test "RuntimeLease content hash changes when assigned_at changes" {
+    const testing = std.testing;
+
+    var lease_a = RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+        .sts = null,
+        .assigned_at_ms = 100,
+        .expires_at_ms = 200,
+        .content_hash = &.{},
+    };
+    defer lease_a.deinit(testing.allocator);
+
+    var lease_b = try lease_a.clone(testing.allocator);
+    defer lease_b.deinit(testing.allocator);
+    lease_b.assigned_at_ms = 101;
+
+    const hash_a = try RuntimeLease.computeContentHash(testing.allocator, lease_a);
+    defer testing.allocator.free(hash_a);
+    const hash_b = try RuntimeLease.computeContentHash(testing.allocator, lease_b);
+    defer testing.allocator.free(hash_b);
+
+    try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
+}
+
+test "RuntimeLease content hash changes when expires_at changes" {
+    const testing = std.testing;
+
+    var lease_a = RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+        .sts = null,
+        .assigned_at_ms = 100,
+        .expires_at_ms = 200,
+        .content_hash = &.{},
+    };
+    defer lease_a.deinit(testing.allocator);
+
+    var lease_b = try lease_a.clone(testing.allocator);
+    defer lease_b.deinit(testing.allocator);
+    lease_b.expires_at_ms = 201;
+
+    const hash_a = try RuntimeLease.computeContentHash(testing.allocator, lease_a);
+    defer testing.allocator.free(hash_a);
+    const hash_b = try RuntimeLease.computeContentHash(testing.allocator, lease_b);
+    defer testing.allocator.free(hash_b);
+
+    try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
 }
