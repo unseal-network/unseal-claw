@@ -212,9 +212,35 @@ fn clientRegPath(allocator: std.mem.Allocator, creds_path: []const u8) ![]u8 {
     return std.fs.path.join(allocator, &.{ dir, "unseal_client.json" });
 }
 
-fn matrixDbPath(allocator: std.mem.Allocator, credentials_path: []const u8) ![]u8 {
+fn matrixProfileKey(allocator: std.mem.Allocator, creds: Credentials) ![]u8 {
+    const tuple = try std.fmt.allocPrint(allocator, "{s}\x00{s}\x00{s}", .{
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+    });
+    defer allocator.free(tuple);
+
+    const Encoder = std.base64.url_safe_no_pad.Encoder;
+    const encoded_len = Encoder.calcSize(tuple.len);
+    const encoded = try allocator.alloc(u8, encoded_len);
+    _ = Encoder.encode(encoded, tuple);
+    return encoded;
+}
+
+/// Derive the profile-scoped Matrix store path from the credentials tuple.
+pub fn matrixDbPath(
+    allocator: std.mem.Allocator,
+    credentials_path: []const u8,
+    creds: Credentials,
+) ![]u8 {
     const dir = std.fs.path.dirname(credentials_path) orelse ".";
-    return std.fs.path.join(allocator, &.{ dir, "matrix.db" });
+    const profile_key = try matrixProfileKey(allocator, creds);
+    defer allocator.free(profile_key);
+
+    const file_name = try std.fmt.allocPrint(allocator, "matrix-{s}.db", .{profile_key});
+    defer allocator.free(file_name);
+
+    return std.fs.path.join(allocator, &.{ dir, file_name });
 }
 
 fn matrixServerName(homeserver: []const u8) []const u8 {
@@ -256,7 +282,7 @@ fn bootstrapMatrixRuntime(
     creds: Credentials,
     credentials_path: []const u8,
 ) !void {
-    const db_path = try matrixDbPath(allocator, credentials_path);
+    const db_path = try matrixDbPath(allocator, credentials_path, creds);
     defer allocator.free(db_path);
 
     runtime.store = try store_mod.MatrixStore.open(allocator, db_path);
@@ -1535,7 +1561,7 @@ test "saveCredentials and loadCredentials round-trip" {
     try std.testing.expectEqualStrings("@alice:example.com", loaded.user_id);
 }
 
-test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into matrix.db" {
+test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into the profile-scoped matrix db" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

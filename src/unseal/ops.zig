@@ -162,12 +162,15 @@ fn writeRuntimeHealth(writer: anytype, health: runtime_read_mod.MatrixRuntimeHea
     try writer.print("consecutive_sync_failures: {d}\n", .{health.consecutive_sync_failures});
 }
 
-fn renderRuntimeHealthForDbPath(
+fn renderRuntimeHealthForCredentialsPath(
     allocator: std.mem.Allocator,
-    db_path: []const u8,
+    creds_path: []const u8,
     writer: anytype,
 ) !void {
-    var store = try store_mod.MatrixStore.open(allocator, db_path);
+    var creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
+    defer creds.deinit(allocator);
+
+    var store = try openStoreForCredentials(allocator, creds_path, creds);
     defer store.close();
 
     const health = try runtime_read_mod.readMatrixRuntimeHealth(&store, allocator);
@@ -224,12 +227,12 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
     const creds_path = try credentialsPath(allocator);
     defer allocator.free(creds_path);
 
-    const db_path = try matrixDbPath(allocator, creds_path);
-    defer allocator.free(db_path);
-
     switch (parsed.command) {
         .rooms => {
-            var store = try store_mod.MatrixStore.open(allocator, db_path);
+            var creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
+            defer creds.deinit(allocator);
+
+            var store = try openStoreForCredentials(allocator, creds_path, creds);
             defer store.close();
 
             const rooms = try runtime_read_mod.listJoinedRooms(&store, allocator);
@@ -240,7 +243,10 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             try writeJoinedRooms(out, rooms);
         },
         .members => |members| {
-            var store = try store_mod.MatrixStore.open(allocator, db_path);
+            var creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
+            defer creds.deinit(allocator);
+
+            var store = try openStoreForCredentials(allocator, creds_path, creds);
             defer store.close();
 
             const rows = try runtime_read_mod.listRoomMembers(&store, allocator, members.room_id);
@@ -251,7 +257,10 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             try writeRoomMembers(out, rows);
         },
         .history => |history| {
-            var store = try store_mod.MatrixStore.open(allocator, db_path);
+            var creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
+            defer creds.deinit(allocator);
+
+            var store = try openStoreForCredentials(allocator, creds_path, creds);
             defer store.close();
 
             const events = try runtime_read_mod.readRecentRoomHistory(&store, allocator, history.room_id, history.limit);
@@ -262,12 +271,12 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             try writeRoomHistory(out, events);
         },
         .runtime_health => {
-            try renderRuntimeHealthForDbPath(allocator, db_path, out);
+            try renderRuntimeHealthForCredentialsPath(allocator, creds_path, out);
         },
         .send_room => |send_room| {
             var ops_client = try loadOpsClient(allocator, creds_path);
             defer ops_client.deinit(allocator);
-            var store = try openStoreForCredentials(allocator, creds_path);
+            var store = try openStoreForCredentials(allocator, creds_path, ops_client.creds);
             defer store.close();
             var key_manager = try key_manager_mod.KeyManager.init(
                 allocator,
@@ -294,7 +303,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
         .send_to_device => |send_to_device| {
             var ops_client = try loadOpsClient(allocator, creds_path);
             defer ops_client.deinit(allocator);
-            var store = try openStoreForCredentials(allocator, creds_path);
+            var store = try openStoreForCredentials(allocator, creds_path, ops_client.creds);
             defer store.close();
             var key_manager = try key_manager_mod.KeyManager.init(
                 allocator,
@@ -332,7 +341,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
         .request_config => |request_config| {
             var ops_client = try loadOpsClient(allocator, creds_path);
             defer ops_client.deinit(allocator);
-            var store = try openStoreForCredentials(allocator, creds_path);
+            var store = try openStoreForCredentials(allocator, creds_path, ops_client.creds);
             defer store.close();
             var key_manager = try key_manager_mod.KeyManager.init(
                 allocator,
@@ -462,13 +471,12 @@ fn credentialsPath(allocator: std.mem.Allocator) ![]u8 {
     return std.fs.path.join(allocator, &.{ home, ".config/nullclaw/credentials.json" });
 }
 
-fn matrixDbPath(allocator: std.mem.Allocator, creds_path: []const u8) ![]u8 {
-    const dir = std.fs.path.dirname(creds_path) orelse ".";
-    return std.fs.path.join(allocator, &.{ dir, "matrix.db" });
-}
-
-fn openStoreForCredentials(allocator: std.mem.Allocator, creds_path: []const u8) !store_mod.MatrixStore {
-    const db_path = try matrixDbPath(allocator, creds_path);
+fn openStoreForCredentials(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    creds: unseal_setup.Credentials,
+) !store_mod.MatrixStore {
+    const db_path = try unseal_setup.matrixDbPath(allocator, creds_path, creds);
     defer allocator.free(db_path);
     return store_mod.MatrixStore.open(allocator, db_path);
 }
@@ -613,27 +621,87 @@ test "ops read commands render persisted state through runtime read surface" {
 test "ops runtime-health reads local store without Matrix client access" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const home = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
-    defer std.testing.allocator.free(home);
+    const dir = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir);
 
-    try tmp.dir.makePath(".config/nullclaw");
-    const db_path = try std.fs.path.join(std.testing.allocator, &.{ home, ".config/nullclaw/matrix.db" });
-    defer std.testing.allocator.free(db_path);
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
 
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
+        .access_token = try std.testing.allocator.dupe(u8, "token"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEV1"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:hs.example"),
+        .device_session_token = null,
+    };
+    defer creds.deinit(std.testing.allocator);
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const profile_db_path = try unseal_setup.matrixDbPath(std.testing.allocator, creds_path, creds);
+    defer std.testing.allocator.free(profile_db_path);
     {
-        var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+        var store = try store_mod.MatrixStore.open(std.testing.allocator, profile_db_path);
         defer store.close();
-        try store.recordSyncFailure("TestTransientSyncFailure", "syncOnce: TestTransientSyncFailure");
+        try store.recordSyncSuccess();
+    }
+
+    const flat_db_path = try std.fs.path.join(std.testing.allocator, &.{ dir, "matrix.db" });
+    defer std.testing.allocator.free(flat_db_path);
+    {
+        var store = try store_mod.MatrixStore.open(std.testing.allocator, flat_db_path);
+        defer store.close();
+        try store.recordSyncFailure("FlatDbError", "syncOnce: FlatDbError");
     }
 
     var stdout_buffer: std.ArrayListUnmanaged(u8) = .empty;
     defer stdout_buffer.deinit(std.testing.allocator);
 
-    try renderRuntimeHealthForDbPath(std.testing.allocator, db_path, stdout_buffer.writer(std.testing.allocator));
+    try renderRuntimeHealthForCredentialsPath(std.testing.allocator, creds_path, stdout_buffer.writer(std.testing.allocator));
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buffer.items, 1, "status: degraded"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buffer.items, 1, "last_sync_failure_error_name: TestTransientSyncFailure"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buffer.items, 1, "consecutive_sync_failures: 1"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buffer.items, 1, "status: healthy"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buffer.items, 1, "last_sync_success_at:"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, stdout_buffer.items, 1, "FlatDbError"));
+}
+
+test "ops runtime-health resolves a profile-scoped matrix db path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const base_creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
+        .access_token = try std.testing.allocator.dupe(u8, "token"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEV1"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:hs.example"),
+        .device_session_token = null,
+    };
+    defer base_creds.deinit(std.testing.allocator);
+
+    const other_creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
+        .access_token = try std.testing.allocator.dupe(u8, "token"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEV2"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:hs.example"),
+        .device_session_token = null,
+    };
+    defer other_creds.deinit(std.testing.allocator);
+
+    const db_path_one = try unseal_setup.matrixDbPath(std.testing.allocator, creds_path, base_creds);
+    defer std.testing.allocator.free(db_path_one);
+    const db_path_two = try unseal_setup.matrixDbPath(std.testing.allocator, creds_path, other_creds);
+    defer std.testing.allocator.free(db_path_two);
+
+    try std.testing.expect(!std.mem.eql(u8, db_path_one, db_path_two));
+    try std.testing.expect(std.mem.startsWith(u8, db_path_one, dir));
+    try std.testing.expect(std.mem.startsWith(u8, db_path_two, dir));
+    try std.testing.expect(std.mem.indexOf(u8, db_path_one, "matrix-") != null);
+    try std.testing.expect(std.mem.indexOf(u8, db_path_two, "matrix-") != null);
+    try std.testing.expect(std.mem.endsWith(u8, db_path_one, ".db"));
+    try std.testing.expect(std.mem.endsWith(u8, db_path_two, ".db"));
 }
 
 const CaptureState = struct {

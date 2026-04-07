@@ -1,7 +1,7 @@
 //! MatrixStore — SQLite persistence for Matrix runtime state.
 //!
 //! Stores sync token, sync health markers, rooms, events, Olm/Megolm sessions, device keys.
-//! DB path: ~/.nullclaw/matrix.db
+//! DB path: profile-scoped under the credentials directory.
 
 const builtin = @import("builtin");
 const std = @import("std");
