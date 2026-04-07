@@ -7,7 +7,7 @@ const events_mod = @import("matrix/events.zig");
 const store_mod = @import("matrix/store.zig");
 const key_manager_mod = @import("crypto/key_manager.zig");
 const olm_mod = @import("crypto/olm.zig");
-const a2d_mod = @import("protocol/a2d.zig");
+const runtime_send_mod = @import("runtime/send.zig");
 const unseal_setup = @import("setup.zig");
 
 pub const Command = union(enum) {
@@ -139,6 +139,24 @@ pub fn listJoinedRooms(store: *store_mod.MatrixStore, allocator: std.mem.Allocat
     return try rooms.toOwnedSlice(allocator);
 }
 
+pub fn sendRoomEvent(
+    allocator: std.mem.Allocator,
+    sender_user_id: []const u8,
+    key_manager: *key_manager_mod.KeyManager,
+    room_id: []const u8,
+    event_type: []const u8,
+    content_json: []const u8,
+) ![]u8 {
+    return runtime_send_mod.sendRoomEvent(
+        allocator,
+        key_manager,
+        sender_user_id,
+        room_id,
+        event_type,
+        content_json,
+    );
+}
+
 pub fn requestConfigForSelectedAgent(
     allocator: std.mem.Allocator,
     client: OpsClient,
@@ -147,26 +165,13 @@ pub fn requestConfigForSelectedAgent(
     sender_user_id: []const u8,
     key_manager: *key_manager_mod.KeyManager,
 ) !void {
-    const agents_json = try client.unseal_api.listAgents();
-    defer allocator.free(agents_json);
-
-    const target_user_id = try api_unseal_mod.selectAgentUserId(allocator, agents_json, selector);
-    defer allocator.free(target_user_id);
-
-    const content_json = try a2d_mod.serializeContextRequest(allocator, reason);
-    defer allocator.free(content_json);
-
-    const txn_id = try std.fmt.allocPrint(allocator, "ctx-req-{d}", .{std.time.timestamp()});
-    defer allocator.free(txn_id);
-
-    try key_manager.sendEncryptedToUserDevices(
+    try runtime_send_mod.requestConfigForSelectedAgent(
         allocator,
+        client.unseal_api,
+        key_manager,
+        selector,
+        reason,
         sender_user_id,
-        target_user_id,
-        null,
-        events_mod.EVENT_A2D,
-        content_json,
-        txn_id,
     );
 }
 
@@ -179,18 +184,24 @@ pub fn sendEncryptedToMatrixTarget(
     event_type: []const u8,
     content_json: []const u8,
 ) !void {
-    const txn_id = try std.fmt.allocPrint(allocator, "ops-td-{d}", .{std.time.timestamp()});
-    defer allocator.free(txn_id);
-
-    try key_manager.sendEncryptedToUserDevices(
+    try runtime_send_mod.sendEncryptedToDevice(
         allocator,
+        key_manager,
         sender_user_id,
         target_user_id,
         target_device_id,
         event_type,
         content_json,
-        txn_id,
     );
+}
+
+pub fn sendToDeviceRaw(
+    matrix: *client_mod.MatrixClient,
+    event_type: []const u8,
+    txn_id: []const u8,
+    messages_json: []const u8,
+) !void {
+    try runtime_send_mod.sendToDeviceRaw(matrix, event_type, txn_id, messages_json);
 }
 
 pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !void {
@@ -273,16 +284,13 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             defer key_manager.deinit();
             try key_manager.loadFromStore();
 
-            const txn_id = try std.fmt.allocPrint(allocator, "ops-room-{d}", .{std.time.timestamp()});
-            defer allocator.free(txn_id);
-
-            const event_id = try key_manager.sendRoomEvent(
+            const event_id = try sendRoomEvent(
                 allocator,
                 ops_client.creds.user_id,
+                &key_manager,
                 send_room.room_id,
                 send_room.event_type,
                 send_room.content_json,
-                txn_id,
             );
             defer allocator.free(event_id);
 
@@ -318,7 +326,8 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             var ops_client = try loadOpsClient(allocator, creds_path);
             defer ops_client.deinit(allocator);
 
-            try ops_client.matrix.sendToDevice(
+            try sendToDeviceRaw(
+                &ops_client.matrix,
                 send_to_device_raw.event_type,
                 send_to_device_raw.txn_id,
                 send_to_device_raw.messages_json,
@@ -342,10 +351,14 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
 
             var api = api_unseal_mod.UnsealApiClient.init(allocator, &ops_client.matrix);
 
-            try requestConfigForSelectedAgent(allocator, .{
-                .matrix = &ops_client.matrix,
-                .unseal_api = &api,
-            }, request_config.selector, request_config.reason, ops_client.creds.user_id, &key_manager);
+            try requestConfigForSelectedAgent(
+                allocator,
+                .{ .matrix = &ops_client.matrix, .unseal_api = &api },
+                request_config.selector,
+                request_config.reason,
+                ops_client.creds.user_id,
+                &key_manager,
+            );
             try out.writeAll("ok\n");
         },
     }
@@ -651,6 +664,17 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
         };
     }
 
+    if (std.mem.indexOf(u8, req.url, "/rooms/") != null) {
+        if (state.send_url) |value| allocator.free(value);
+        if (state.send_body) |value| allocator.free(value);
+        state.send_url = try allocator.dupe(u8, req.url);
+        state.send_body = if (req.body) |value| try allocator.dupe(u8, value) else null;
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{\"event_id\":\"$event\"}"),
+        };
+    }
+
     if (std.mem.indexOf(u8, req.url, "/sendToDevice/m.room.encrypted/") != null) {
         if (state.send_url) |value| allocator.free(value);
         if (state.send_body) |value| allocator.free(value);
@@ -663,6 +687,50 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
     }
 
     return error.UnexpectedRequest;
+}
+
+test "sendRoomEvent uses immediate Matrix send path" {
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var matrix = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, ":memory:");
+    defer store.close();
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        std.testing.allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const event_id = try sendRoomEvent(
+        std.testing.allocator,
+        "@local:hs.example",
+        &key_manager,
+        "!ops-room:hs.example",
+        "m.room.message",
+        "{\"body\":\"hello\"}",
+    );
+    defer std.testing.allocator.free(event_id);
+
+    try std.testing.expectEqual(@as(usize, 0), state.sync_request_count);
+    try std.testing.expect(state.send_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_url.?, "/rooms/%21ops-room%3Ahs.example/send/m.room.message/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, event_id, "$") != null);
 }
 
 test "requestConfigForSelectedAgent targets selected Matrix user id" {
