@@ -13,6 +13,9 @@ pub const SQLITE_STATIC: c.sqlite3_destructor_type = null;
 const BUSY_TIMEOUT_MS: c_int = 5000;
 const log = std.log.scoped(.matrix_store);
 
+const SYNC_TOKEN_KEY = "next_batch";
+const SYNC_TOKEN_PERSISTED_AT_KEY = "next_batch_persisted_at_ms";
+
 // Row result types — all fields are owned by the caller; call deinit(allocator).
 pub const OlmAccountRow = struct {
     pickle: []u8,
@@ -172,6 +175,15 @@ pub const ToDeviceInboxEvent = struct {
     transaction_id: ?[]const u8 = null,
 };
 
+pub const SyncStatusRow = struct {
+    sync_token: ?[]u8,
+    last_successful_sync_at_ms: ?i64,
+
+    pub fn deinit(self: SyncStatusRow, allocator: std.mem.Allocator) void {
+        if (self.sync_token) |token| allocator.free(token);
+    }
+};
+
 fn bindText(stmt: ?*c.sqlite3_stmt, idx: c_int, val: []const u8) !void {
     const rc = c.sqlite3_bind_text(stmt, idx, val.ptr, @intCast(val.len), SQLITE_STATIC);
     if (rc != c.SQLITE_OK) return error.BindFailed;
@@ -216,6 +228,36 @@ fn execSql(db: ?*c.sqlite3, sql: [*:0]const u8) !void {
     defer if (err_msg) |msg| c.sqlite3_free(msg);
     const rc = c.sqlite3_exec(db, sql, null, null, &err_msg);
     if (rc != c.SQLITE_OK) return error.StepFailed;
+}
+
+fn getSyncStateValue(self: *MatrixStore, allocator: std.mem.Allocator, key: []const u8) !?[]u8 {
+    const sql = "SELECT value FROM sync_state WHERE key = ?1";
+    var stmt: ?*c.sqlite3_stmt = null;
+    const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+    if (rc != c.SQLITE_OK) return error.PrepareFailed;
+    defer _ = c.sqlite3_finalize(stmt);
+
+    try bindText(stmt, 1, key);
+    const step_rc = c.sqlite3_step(stmt);
+    if (step_rc == c.SQLITE_DONE) return null;
+    if (step_rc != c.SQLITE_ROW) return error.StepFailed;
+
+    const ptr = c.sqlite3_column_text(stmt, 0);
+    const len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+    return try allocator.dupe(u8, ptr[0..len]);
+}
+
+fn setSyncStateValue(self: *MatrixStore, key: []const u8, value: []const u8) !void {
+    const sql = "INSERT OR REPLACE INTO sync_state (key, value) VALUES (?1, ?2)";
+    var stmt: ?*c.sqlite3_stmt = null;
+    const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+    if (rc != c.SQLITE_OK) return error.PrepareFailed;
+    defer _ = c.sqlite3_finalize(stmt);
+
+    try bindText(stmt, 1, key);
+    try bindText(stmt, 2, value);
+    const step_rc = c.sqlite3_step(stmt);
+    if (step_rc != c.SQLITE_DONE) return error.StepFailed;
 }
 
 const TestHooks = if (builtin.is_test) struct {
@@ -406,31 +448,45 @@ pub const MatrixStore = struct {
     }
 
     pub fn getSyncToken(self: *MatrixStore, allocator: std.mem.Allocator) !?[]u8 {
-        const sql = "SELECT value FROM sync_state WHERE key = 'next_batch'";
-        var stmt: ?*c.sqlite3_stmt = null;
-        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
-        if (rc != c.SQLITE_OK) return error.PrepareFailed;
-        defer _ = c.sqlite3_finalize(stmt);
-        rc = c.sqlite3_step(stmt);
-        if (rc != c.SQLITE_ROW) return null;
-        const ptr = c.sqlite3_column_text(stmt, 0);
-        const len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
-        return try allocator.dupe(u8, ptr[0..len]);
+        return try getSyncStateValue(self, allocator, SYNC_TOKEN_KEY);
+    }
+
+    pub fn getSyncStatus(self: *MatrixStore, allocator: std.mem.Allocator) !SyncStatusRow {
+        const sync_token = try self.getSyncToken(allocator);
+        errdefer if (sync_token) |token| allocator.free(token);
+        const last_successful_sync_at_ms = if (try getSyncStateValue(self, allocator, SYNC_TOKEN_PERSISTED_AT_KEY)) |value| blk: {
+            defer allocator.free(value);
+            break :blk try std.fmt.parseInt(i64, value, 10);
+        } else null;
+        return .{
+            .sync_token = sync_token,
+            .last_successful_sync_at_ms = last_successful_sync_at_ms,
+        };
     }
 
     pub fn setSyncToken(self: *MatrixStore, token: []const u8) !void {
+        try self.setSyncTokenAt(token, std.time.milliTimestamp());
+    }
+
+    pub fn setSyncTokenAt(self: *MatrixStore, token: []const u8, persisted_at_ms: i64) !void {
         if (builtin.is_test and self.test_hooks.fail_next_set_sync_token) {
             self.test_hooks.fail_next_set_sync_token = false;
             return error.TestInjectedSyncTokenPersistFailure;
         }
-        const sql = "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('next_batch', ?1)";
-        var stmt: ?*c.sqlite3_stmt = null;
-        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
-        if (rc != c.SQLITE_OK) return error.PrepareFailed;
-        defer _ = c.sqlite3_finalize(stmt);
-        try bindText(stmt, 1, token);
-        rc = c.sqlite3_step(stmt);
-        if (rc != c.SQLITE_DONE) return error.StepFailed;
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        var timestamp_buf: [32]u8 = undefined;
+        const persisted_at = try std.fmt.bufPrint(&timestamp_buf, "{d}", .{persisted_at_ms});
+        try setSyncStateValue(self, SYNC_TOKEN_KEY, token);
+        try setSyncStateValue(self, SYNC_TOKEN_PERSISTED_AT_KEY, persisted_at);
+        try execSql(self.db, "COMMIT");
+        committed = true;
     }
 
     pub fn upsertRoom(
@@ -1465,10 +1521,20 @@ test "MatrixStore: sync token round-trip" {
     const missing = try store.getSyncToken(std.testing.allocator);
     try std.testing.expect(missing == null);
 
-    try store.setSyncToken("s12_34_56");
-    const got = try store.getSyncToken(std.testing.allocator);
+    try store.setSyncTokenAt("s12_34_56", 1_234);
+    store.close();
+
+    var reopened = try MatrixStore.open(std.testing.allocator, db_path);
+    defer reopened.close();
+
+    const got = try reopened.getSyncToken(std.testing.allocator);
     defer if (got) |g| std.testing.allocator.free(g);
     try std.testing.expectEqualStrings("s12_34_56", got.?);
+
+    const status = try reopened.getSyncStatus(std.testing.allocator);
+    defer status.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("s12_34_56", status.sync_token.?);
+    try std.testing.expectEqual(@as(i64, 1_234), status.last_successful_sync_at_ms.?);
 }
 
 test "MatrixStore: olm account save and load" {
