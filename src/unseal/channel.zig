@@ -49,16 +49,16 @@ const test_a2d = struct {
     };
 
     pub const ContextAssignContent = struct {
-        api_key: []u8,
-        base_url: []u8,
+        api_key: ?[]u8,
+        base_url: ?[]u8,
         provider: []u8,
         model: []u8,
         soul: ?[]u8,
         expires_at_ms: i64,
 
         pub fn deinit(self: *ContextAssignContent, allocator: std.mem.Allocator) void {
-            allocator.free(self.api_key);
-            allocator.free(self.base_url);
+            if (self.api_key) |value| allocator.free(value);
+            if (self.base_url) |value| allocator.free(value);
             allocator.free(self.provider);
             allocator.free(self.model);
             if (self.soul) |soul| allocator.free(soul);
@@ -153,10 +153,16 @@ const test_a2d = struct {
         const provider_raw = if (agent_obj) |agent| getField(agent, "provider") orelse getField(obj, "provider") else getField(obj, "provider");
         const model_raw = if (agent_obj) |agent| getField(agent, "model") orelse getField(obj, "model") else getField(obj, "model");
 
-        const api_key = try allocator.dupe(u8, api_key_raw orelse return error.MissingApiKey);
-        errdefer allocator.free(api_key);
-        const base_url = try allocator.dupe(u8, base_url_raw orelse "https://api.anthropic.com");
-        errdefer allocator.free(base_url);
+        const api_key: ?[]u8 = if (api_key_raw) |value| blk: {
+            if (value.len == 0) break :blk null;
+            break :blk try allocator.dupe(u8, value);
+        } else null;
+        errdefer if (api_key) |value| allocator.free(value);
+        const base_url: ?[]u8 = if (base_url_raw) |value| blk: {
+            if (value.len == 0) break :blk null;
+            break :blk try allocator.dupe(u8, value);
+        } else null;
+        errdefer if (base_url) |value| allocator.free(value);
         const provider = try allocator.dupe(u8, provider_raw orelse return error.MissingProvider);
         errdefer allocator.free(provider);
         const model = try allocator.dupe(u8, model_raw orelse return error.MissingModel);
@@ -406,8 +412,13 @@ pub const UnsealChannel = struct {
         };
         defer assigned.deinit(allocator);
 
+        const api_key = assigned.api_key orelse {
+            log.warn("unseal: context.assign missing api_key, skipping provider queue update", .{});
+            return;
+        };
+
         pq.push(.{
-            .api_key = assigned.api_key,
+            .api_key = api_key,
             .provider = assigned.provider,
             .model = assigned.model,
             .base_url = assigned.base_url,
@@ -611,7 +622,7 @@ fn handleA2DEvent(
         },
         .tool_execute => {
             log.warn("unseal: tool.execute is not yet supported", .{});
-            return error.NotSupported;
+            return;
         },
         else => {},
     }
@@ -757,6 +768,37 @@ test "eventHandler routes context.assign into provider queue" {
     try std.testing.expectEqualStrings("gpt-test", entry.?.model);
     try std.testing.expectEqualStrings("k", entry.?.api_key);
     try std.testing.expectEqual(@as(i64, 4102444800000), entry.?.expires_at_ms);
+}
+
+test "eventHandler rejects context.assign without usable api key" {
+    var ch = UnsealChannel.initFromConfig(std.testing.allocator, .{
+        .account_id = "default",
+        .homeserver = "https://hs",
+        .device_id = "MYDEV",
+        .user_id = "@me:hs",
+        .credentials_path = null,
+        .approval_mode = "first_task",
+        .approval_timeout_s = 300,
+        .context_request_timeout_s = 60,
+        .poll_interval_ms = 1000,
+    });
+    defer ch.deinit();
+
+    try ch.eventHandler().handleA2DEvent(
+        std.testing.allocator,
+        "@agent:hs",
+        "AGENTDEV",
+        "{\"msgtype\":\"context.assign\",\"content\":{\"agent\":{\"apiKey\":\"\",\"provider\":\"openai\",\"model\":\"gpt-test\",\"baseUrl\":\"https://api.example.com\"},\"soul\":\"sys\",\"expires_at\":4102444800000}}",
+    );
+    try std.testing.expect(try ch.provider_queue.?.peekOwned(std.testing.allocator) == null);
+
+    try ch.eventHandler().handleA2DEvent(
+        std.testing.allocator,
+        "@agent:hs",
+        "AGENTDEV",
+        "{\"msgtype\":\"context.assign\",\"content\":{\"agent\":{\"provider\":\"openai\",\"model\":\"gpt-test\",\"baseUrl\":\"https://api.example.com\"},\"soul\":\"sys\",\"expires_at\":4102444800000}}",
+    );
+    try std.testing.expect(try ch.provider_queue.?.peekOwned(std.testing.allocator) == null);
 }
 
 test "eventHandler routes task.execute through dispatch context" {
@@ -914,14 +956,11 @@ test "eventHandler tool.execute is explicit unsupported" {
     });
     defer ch.deinit();
 
-    try std.testing.expectError(
-        error.NotSupported,
-        ch.eventHandler().handleA2DEvent(
-            std.testing.allocator,
-            "@alice:hs",
-            "ALICEDEV",
-            "{\"msgtype\":\"tool.execute\",\"content\":{\"callId\":\"call-1\",\"toolName\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}}",
-        ),
+    try ch.eventHandler().handleA2DEvent(
+        std.testing.allocator,
+        "@alice:hs",
+        "ALICEDEV",
+        "{\"msgtype\":\"tool.execute\",\"content\":{\"callId\":\"call-1\",\"toolName\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}}",
     );
 }
 
