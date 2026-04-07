@@ -169,7 +169,16 @@ pub const ContextAssignContent = struct {
 };
 
 fn parseIso8601ToMs(s: []const u8) !i64 {
-    if (s.len < 20) return error.InvalidIso8601;
+    if (s.len != 20) return error.InvalidIso8601;
+    if (s[4] != '-' or
+        s[7] != '-' or
+        s[10] != 'T' or
+        s[13] != ':' or
+        s[16] != ':' or
+        s[19] != 'Z')
+    {
+        return error.InvalidIso8601;
+    }
     const year = std.fmt.parseInt(i32, s[0..4], 10) catch return error.InvalidIso8601;
     const month = std.fmt.parseInt(u8, s[5..7], 10) catch return error.InvalidIso8601;
     const day = std.fmt.parseInt(u8, s[8..10], 10) catch return error.InvalidIso8601;
@@ -187,6 +196,59 @@ fn parseIso8601ToMs(s: []const u8) !i64 {
 
     const unix_s: i64 = days * 86400 + @as(i64, hour) * 3600 + @as(i64, minute) * 60 + @as(i64, second);
     return unix_s * 1000;
+}
+
+fn parseStsPayload(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !?StsPayload {
+    const sts_val = obj.get("sts") orelse return null;
+    const sts_obj = switch (sts_val) {
+        .object => |value| value,
+        else => return error.InvalidStsPayload,
+    };
+
+    const creds_val = sts_obj.get("credentials") orelse return error.InvalidStsPayload;
+    const creds_obj = switch (creds_val) {
+        .object => |value| value,
+        else => return error.InvalidStsPayload,
+    };
+
+    const s3_val = sts_obj.get("s3Config") orelse return error.InvalidStsPayload;
+    const s3_obj = switch (s3_val) {
+        .object => |value| value,
+        else => return error.InvalidStsPayload,
+    };
+
+    const access_key_id = try allocator.dupe(u8, getStringField(creds_obj, "accessKeyId") orelse "");
+    errdefer allocator.free(access_key_id);
+    const secret_access_key = try allocator.dupe(u8, getStringField(creds_obj, "secretAccessKey") orelse "");
+    errdefer allocator.free(secret_access_key);
+    const session_token = try allocator.dupe(u8, getStringField(creds_obj, "sessionToken") orelse "");
+    errdefer allocator.free(session_token);
+    const expiration = try allocator.dupe(u8, getStringField(creds_obj, "expiration") orelse "");
+    errdefer allocator.free(expiration);
+
+    const endpoint = try allocator.dupe(u8, getStringField(s3_obj, "endpoint") orelse "");
+    errdefer allocator.free(endpoint);
+    const region = try allocator.dupe(u8, getStringField(s3_obj, "region") orelse "");
+    errdefer allocator.free(region);
+    const bucket = try allocator.dupe(u8, getStringField(s3_obj, "bucket") orelse "");
+    errdefer allocator.free(bucket);
+    const prefix = try allocator.dupe(u8, getStringField(s3_obj, "prefix") orelse "");
+    errdefer allocator.free(prefix);
+
+    return .{
+        .credentials = .{
+            .access_key_id = access_key_id,
+            .secret_access_key = secret_access_key,
+            .session_token = session_token,
+            .expiration = expiration,
+        },
+        .s3_config = .{
+            .endpoint = endpoint,
+            .region = region,
+            .bucket = bucket,
+            .prefix = prefix,
+        },
+    };
 }
 
 pub fn parseContextAssignContent(allocator: std.mem.Allocator, content_json: []const u8) !ContextAssignContent {
@@ -230,67 +292,17 @@ pub fn parseContextAssignContent(allocator: std.mem.Allocator, content_json: []c
     } else null;
     errdefer if (soul) |s| allocator.free(s);
 
-    const sts: ?StsPayload = blk: {
-        const sts_val = obj.get("sts") orelse break :blk null;
-        const sts_obj = switch (sts_val) {
-            .object => |o| o,
-            else => break :blk null,
-        };
-        const creds_val = sts_obj.get("credentials") orelse break :blk null;
-        const creds_obj = switch (creds_val) {
-            .object => |o| o,
-            else => break :blk null,
-        };
-        const s3_val = sts_obj.get("s3Config") orelse break :blk null;
-        const s3_obj = switch (s3_val) {
-            .object => |o| o,
-            else => break :blk null,
-        };
-
-        const access_key_id = try allocator.dupe(u8, getStringField(creds_obj, "accessKeyId") orelse "");
-        errdefer allocator.free(access_key_id);
-        const secret_access_key = try allocator.dupe(u8, getStringField(creds_obj, "secretAccessKey") orelse "");
-        errdefer allocator.free(secret_access_key);
-        const session_token = try allocator.dupe(u8, getStringField(creds_obj, "sessionToken") orelse "");
-        errdefer allocator.free(session_token);
-        const expiration = try allocator.dupe(u8, getStringField(creds_obj, "expiration") orelse "");
-        errdefer allocator.free(expiration);
-
-        const endpoint = try allocator.dupe(u8, getStringField(s3_obj, "endpoint") orelse "");
-        errdefer allocator.free(endpoint);
-        const region = try allocator.dupe(u8, getStringField(s3_obj, "region") orelse "");
-        errdefer allocator.free(region);
-        const bucket = try allocator.dupe(u8, getStringField(s3_obj, "bucket") orelse "");
-        errdefer allocator.free(bucket);
-        const prefix = try allocator.dupe(u8, getStringField(s3_obj, "prefix") orelse "");
-        errdefer allocator.free(prefix);
-
-        break :blk StsPayload{
-            .credentials = .{
-                .access_key_id = access_key_id,
-                .secret_access_key = secret_access_key,
-                .session_token = session_token,
-                .expiration = expiration,
-            },
-            .s3_config = .{
-                .endpoint = endpoint,
-                .region = region,
-                .bucket = bucket,
-                .prefix = prefix,
-            },
-        };
-    };
+    var sts = try parseStsPayload(allocator, obj);
     errdefer if (sts) |*s| {
-        var mut_sts = s;
-        mut_sts.deinit(allocator);
+        s.deinit(allocator);
     };
 
     const expires_at_ms: i64 = blk: {
         const expires_at = obj.get("expires_at") orelse break :blk 0;
         switch (expires_at) {
             .integer => |value| break :blk value,
-            .string => |value| break :blk parseIso8601ToMs(value) catch 0,
-            else => break :blk 0,
+            .string => |value| break :blk try parseIso8601ToMs(value),
+            else => return error.InvalidIso8601,
         }
     };
 
@@ -451,5 +463,27 @@ test "runtime a2d_protocol parses only the top-level envelope msgtype" {
     const testing = std.testing;
     try testing.expectEqual(A2DMsgtype.task_execute, try parseMsgtype(testing.allocator,
         \\{"content":{"msgtype":"tool.execute","prompt":"nested"},"msgtype":"task.execute"}
+    ));
+}
+
+test "parseContextAssignContent rejects malformed expires_at delimiters and timezone" {
+    const testing = std.testing;
+
+    try testing.expectError(error.InvalidIso8601, parseContextAssignContent(testing.allocator,
+        \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"expires_at":"2026/04/07 12:30:00"}
+    ));
+    try testing.expectError(error.InvalidIso8601, parseContextAssignContent(testing.allocator,
+        \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"expires_at":"2026-04-07T12:30:00+01:00"}
+    ));
+}
+
+test "parseContextAssignContent rejects malformed sts shapes" {
+    const testing = std.testing;
+
+    try testing.expectError(error.InvalidStsPayload, parseContextAssignContent(testing.allocator,
+        \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"sts":"bad-shape","expires_at":"2026-04-07T12:30:00Z"}
+    ));
+    try testing.expectError(error.InvalidStsPayload, parseContextAssignContent(testing.allocator,
+        \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"sts":{"s3Config":{"endpoint":"https://s3.example.com","region":"us-east-1","bucket":"agents","prefix":"agents/agent-a/"}},"expires_at":"2026-04-07T12:30:00Z"}
     ));
 }

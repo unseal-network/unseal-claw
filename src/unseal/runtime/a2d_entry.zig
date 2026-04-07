@@ -239,6 +239,25 @@ fn leaseAssignedOutcomeFromLease(
     return outcome;
 }
 
+fn contextRequestNeededOutcome(
+    allocator: std.mem.Allocator,
+    sender: SenderIdentity,
+    requested_msgtype: protocol.A2DMsgtype,
+    reason: []const u8,
+) !ContextRequestNeededOutcome {
+    var outcome = ContextRequestNeededOutcome{
+        .requested_msgtype = requested_msgtype,
+        .sender_user_id = try allocator.dupe(u8, sender.sender_user_id),
+        .sender_device_id = undefined,
+        .reason = undefined,
+    };
+    errdefer allocator.free(outcome.sender_user_id);
+    outcome.sender_device_id = try allocator.dupe(u8, sender.sender_device_id);
+    errdefer allocator.free(outcome.sender_device_id);
+    outcome.reason = try allocator.dupe(u8, reason);
+    return outcome;
+}
+
 fn contextAssignFailureImpl(allocator: std.mem.Allocator) !void {
     const testing = std.testing;
 
@@ -340,9 +359,13 @@ pub const ExecutionOutcome = struct {
 
 pub const ContextRequestNeededOutcome = struct {
     requested_msgtype: protocol.A2DMsgtype,
+    sender_user_id: []u8,
+    sender_device_id: []u8,
     reason: []u8,
 
     pub fn deinit(self: *ContextRequestNeededOutcome, allocator: std.mem.Allocator) void {
+        allocator.free(self.sender_user_id);
+        allocator.free(self.sender_device_id);
         allocator.free(self.reason);
     }
 };
@@ -413,10 +436,12 @@ pub const A2DEntry = struct {
                     sender.sender_device_id,
                     now_ms,
                 )) orelse return .{
-                    .context_request_needed = .{
-                        .requested_msgtype = .task_execute,
-                        .reason = try allocator.dupe(u8, "request context.assign before task.execute"),
-                    },
+                    .context_request_needed = try contextRequestNeededOutcome(
+                        allocator,
+                        sender,
+                        .task_execute,
+                        "request context.assign before task.execute",
+                    ),
                 };
                 defer lease.deinit(allocator);
 
@@ -450,10 +475,12 @@ pub const A2DEntry = struct {
                     sender.sender_device_id,
                     now_ms,
                 )) orelse return .{
-                    .context_request_needed = .{
-                        .requested_msgtype = .tool_execute,
-                        .reason = try allocator.dupe(u8, "request context.assign before tool.execute"),
-                    },
+                    .context_request_needed = try contextRequestNeededOutcome(
+                        allocator,
+                        sender,
+                        .tool_execute,
+                        "request context.assign before tool.execute",
+                    ),
                 };
                 defer lease.deinit(allocator);
 
@@ -1079,6 +1106,8 @@ test "task.execute without valid lease yields context-request-needed outcome" {
     switch (outcome) {
         .context_request_needed => |value| {
             try testing.expectEqual(protocol.A2DMsgtype.task_execute, value.requested_msgtype);
+            try testing.expectEqualStrings("@alice:example.com", value.sender_user_id);
+            try testing.expectEqualStrings("device-a", value.sender_device_id);
         },
         else => return error.UnexpectedOutcome,
     }
@@ -1110,6 +1139,8 @@ test "tool.execute without valid lease yields context-request-needed outcome" {
     switch (outcome) {
         .context_request_needed => |value| {
             try testing.expectEqual(protocol.A2DMsgtype.tool_execute, value.requested_msgtype);
+            try testing.expectEqualStrings("@alice:example.com", value.sender_user_id);
+            try testing.expectEqualStrings("device-a", value.sender_device_id);
         },
         else => return error.UnexpectedOutcome,
     }
