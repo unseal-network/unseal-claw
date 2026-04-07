@@ -42,12 +42,6 @@ const SkillCase = struct {
     expected_local_refs: []const []const u8,
 };
 
-const BoundaryCase = struct {
-    name: []const u8,
-    requires_gateway_first_caller: bool,
-    legacy_execution_files_untouched: bool,
-};
-
 const SpecSeed = struct {
     provider: []const u8,
     model: []const u8,
@@ -318,10 +312,8 @@ test "compatibility fixture dynamic skill discovery" {
         .local_allowlist = null,
     });
     defer listed.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 1), listed.cloud_skill_refs.len);
-    try testing.expectEqual(@as(usize, 1), listed.local_skill_refs.len);
-    try testing.expect(std.mem.endsWith(u8, listed.cloud_skill_refs[0], "skill.md"));
-    try testing.expect(std.mem.endsWith(u8, listed.local_skill_refs[0], "SKILL.md"));
+    try expectStringSlicesEqual(&.{"cloud-planner/skill.md"}, listed.cloud_skill_refs);
+    try expectStringSlicesEqual(&.{"local-notes/SKILL.md"}, listed.local_skill_refs);
 
     var previous = try makeSpec(testing.allocator, .{
         .provider = "openai",
@@ -399,12 +391,6 @@ test "compatibility fixture session history and working memory separation" {
 test "compatibility fixture additive phase-1 boundary assumptions" {
     const testing = std.testing;
 
-    const boundary = BoundaryCase{
-        .name = "gateway-first caller path without matrix parsing",
-        .requires_gateway_first_caller = true,
-        .legacy_execution_files_untouched = true,
-    };
-
     var executor = executor_mod.Executor.init(testing.allocator);
     defer executor.deinit();
 
@@ -429,8 +415,8 @@ test "compatibility fixture additive phase-1 boundary assumptions" {
     var result = try executor.executeConversationTurn(spec, request);
     defer result.deinit();
 
-    try testing.expect(boundary.requires_gateway_first_caller);
-    try testing.expect(boundary.legacy_execution_files_untouched);
+    try testing.expect(!@hasField(execution_request_mod.ExecutionRequest, "session_key"));
+    try testing.expect(!@hasField(execution_request_mod.ExecutionRequest, "working_memory_scope"));
     try testing.expectEqual(@as(usize, 1), result.session_turn_index);
     try testing.expectEqualStrings("matrix:room:!room:gateway:agent:agent-a", result.session_key);
     try testing.expectEqualStrings("agent:agent-a:working-memory", result.working_memory_scope);
