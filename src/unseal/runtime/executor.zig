@@ -51,17 +51,7 @@ pub const Executor = struct {
         try spec.validate();
         try request.validate();
 
-        var runtime_identity = try execution_planner_mod.ExecutionPlanner.deriveRuntimeIdentity(self.allocator, spec);
-        defer runtime_identity.deinit(self.allocator);
-        var session_key = try execution_planner_mod.ExecutionPlanner.deriveSessionKey(self.allocator, request);
-        defer session_key.deinit(self.allocator);
-        var working_memory_scope = try execution_planner_mod.ExecutionPlanner.deriveWorkingMemoryScope(self.allocator, request);
-        defer working_memory_scope.deinit(self.allocator);
-
         var runtime = try self.ensureRuntime(spec);
-        if (!std.mem.eql(u8, runtime.runtimeIdentity(), runtime_identity.hash)) {
-            return error.RuntimeIdentityMismatch;
-        }
         return try runtime.executeConversationTurn(request);
     }
 
@@ -70,9 +60,11 @@ pub const Executor = struct {
         spec: runtime_spec_mod.RuntimeSpec,
         request: execution_request_mod.ExecutionRequest,
     ) !runtime_mod.ConversationTurnResult {
+        try spec.validate();
+        try request.validate();
+        if (request.mode != .tool_call) return error.UnsupportedExecutionMode;
+
         _ = self;
-        _ = spec;
-        _ = request;
         return error.DelegatedTaskDeferred;
     }
 };
@@ -257,4 +249,81 @@ test "executor exposes deferred behavior for unimplemented surfaces" {
     defer tool_request.deinit(testing.allocator);
 
     try testing.expectError(error.DelegatedTaskDeferred, executor.executeDelegatedTask(spec, tool_request));
+}
+
+test "executor delegated task rejects invalid spec before deferral" {
+    const testing = std.testing;
+
+    var executor = Executor.init(testing.allocator);
+    defer executor.deinit();
+
+    const invalid_spec = runtime_spec_mod.RuntimeSpec{
+        .provider = &.{},
+        .model = "gpt-4.1",
+        .api_key = "test-key",
+        .base_url = "https://api.example.com",
+        .soul = null,
+    };
+
+    var request = try makeToolRequest(testing.allocator, "agent-a", "!room:a");
+    defer request.deinit(testing.allocator);
+
+    try testing.expectError(error.InvalidRuntimeSpec, executor.executeDelegatedTask(invalid_spec, request));
+}
+
+test "executor delegated task rejects invalid request before deferral" {
+    const testing = std.testing;
+
+    var spec = try makeSpec(
+        testing.allocator,
+        "openai",
+        "gpt-4.1",
+        "test-key",
+        "https://api.example.com",
+        "helpful",
+    );
+    defer spec.deinit(testing.allocator);
+
+    var executor = Executor.init(testing.allocator);
+    defer executor.deinit();
+
+    const invalid_request = execution_request_mod.ExecutionRequest{
+        .sender_user_id = @constCast("@alice:example.com"),
+        .sender_device_id = @constCast("device-a"),
+        .agent_id = @constCast("agent-a"),
+        .mode = .tool_call,
+        .room_id = @constCast("!room:a"),
+        .thread_id = null,
+        .payload = .{
+            .tool_call = .{
+                .call_id = null,
+                .tool_name = @constCast(""),
+                .arguments_json = @constCast("{\"command\":\"pwd\"}"),
+            },
+        },
+    };
+
+    try testing.expectError(error.MissingToolName, executor.executeDelegatedTask(spec, invalid_request));
+}
+
+test "executor delegated task rejects unsupported request modes explicitly" {
+    const testing = std.testing;
+
+    var spec = try makeSpec(
+        testing.allocator,
+        "openai",
+        "gpt-4.1",
+        "test-key",
+        "https://api.example.com",
+        "helpful",
+    );
+    defer spec.deinit(testing.allocator);
+
+    var executor = Executor.init(testing.allocator);
+    defer executor.deinit();
+
+    var request = try makeConversationRequest(testing.allocator, "agent-a", "!room:a", "prompt");
+    defer request.deinit(testing.allocator);
+
+    try testing.expectError(error.UnsupportedExecutionMode, executor.executeDelegatedTask(spec, request));
 }
