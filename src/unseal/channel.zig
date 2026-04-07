@@ -1,8 +1,9 @@
 const builtin = @import("builtin");
 const std = @import("std");
+const yc = @import("nullclaw");
 
-const root_channel = @import("../channels/root.zig");
-const config_types = if (builtin.is_test) test_config_types else @import("../config_types.zig");
+const root_channel = yc.channels;
+const config_types = if (builtin.is_test) test_config_types else yc.config.config_types;
 const a2d_mod = if (builtin.is_test) test_a2d else @import("protocol/a2d.zig");
 const api_unseal_mod = @import("matrix/api_unseal.zig");
 const client_mod = @import("matrix/client.zig");
@@ -11,7 +12,7 @@ const events_mod = @import("matrix/events.zig");
 const approval_mod = @import("approval.zig");
 const key_manager_mod = @import("crypto/key_manager.zig");
 const store_mod = @import("matrix/store.zig");
-const provider_queue_mod = @import("provider_queue.zig");
+const provider_queue_mod = yc.provider_queue;
 
 const log = std.log.scoped(.unseal);
 
@@ -257,11 +258,9 @@ pub const UnsealChannel = struct {
             self.allocator.destroy(store);
             self.store = null;
         }
-        if (self.matrix_client) |client| {
-            client.deinit();
-            self.allocator.destroy(client);
-            self.matrix_client = null;
-        }
+        // The live Matrix client is owned by MatrixRuntimeSession; this channel
+        // only borrows it for ingress dispatch.
+        self.matrix_client = null;
         if (self.access_token) |token| {
             self.allocator.free(token);
             self.access_token = null;

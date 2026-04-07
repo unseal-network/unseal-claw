@@ -1,8 +1,8 @@
 const std = @import("std");
 const yc = @import("nullclaw");
 
-const config_bridge = @import("config_bridge.zig");
 const ops = @import("ops.zig");
+const unseal_runtime = @import("runtime/ingress.zig");
 const unseal_setup = @import("setup.zig");
 const daemon = yc.daemon;
 
@@ -162,16 +162,16 @@ fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
     var login = try ensureLoggedIn(allocator, homeserver, creds_path, debug_verify);
     defer login.deinit(allocator);
 
-    var matrix_session = try unseal_setup.startMatrixRuntimeSession(
+    var runtime = try unseal_runtime.IngressRuntime.initFromLogin(
         allocator,
-        unseal_setup.stdTransport,
         login.creds.homeserver,
+        creds_path,
+        unseal_setup.stdTransport,
         login.creds.access_token,
         login.creds.device_id,
         login.creds.user_id,
-        creds_path,
     );
-    defer matrix_session.deinit();
+    defer runtime.deinit();
 
     // NOTE: No unit test for this full entry wiring. Exercising it would require
     // process-level HOME env setup, interactive verification UI, and the long-lived
@@ -181,7 +181,7 @@ fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
         try unseal_setup.runVerificationIfNeeded(
             allocator,
             unseal_setup.stdTransport,
-            &matrix_session,
+            runtime.sessionPtr(),
             login.creds,
             debug_verify,
         );
@@ -198,7 +198,7 @@ fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
         unseal_setup.runVerificationIfNeeded(
             allocator,
             unseal_setup.stdTransport,
-            &matrix_session,
+            runtime.sessionPtr(),
             login.creds,
             debug_verify,
         ) catch |err| {
@@ -206,15 +206,13 @@ fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
         };
     }
 
-    var cfg = try config_bridge.buildUnsealConfig(allocator, login.creds.homeserver, creds_path);
-    defer cfg.deinit();
-
     var bw_buf: [256]u8 = undefined;
     var bw = std.fs.File.stdout().writer(&bw_buf);
     try bw.interface.print("unseal runtime starting (homeserver={s})\n", .{login.creds.homeserver});
     try bw.interface.flush();
 
-    try daemon.run(allocator, &cfg, cfg.gateway.host, cfg.gateway.port);
+    const runtime_config = runtime.configPtr();
+    try daemon.run(allocator, runtime_config, runtime_config.gateway.host, runtime_config.gateway.port);
 }
 
 pub fn run(allocator: std.mem.Allocator) !void {

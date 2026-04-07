@@ -292,6 +292,10 @@ pub const MatrixRuntimeSession = struct {
         return &self.runtime.key_manager;
     }
 
+    pub fn client(self: *MatrixRuntimeSession) *matrix_client_mod.MatrixClient {
+        return &self.runtime.client;
+    }
+
     pub fn deinit(self: *MatrixRuntimeSession) void {
         if (self.daemon_thread) |thread| {
             self.runtime.daemon.stop();
