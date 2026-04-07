@@ -1,5 +1,5 @@
 const std = @import("std");
-const yc = @import("nullclaw");
+const build_options = @import("build_options");
 
 const api_unseal_mod = @import("matrix/api_unseal.zig");
 const client_mod = @import("matrix/client.zig");
@@ -204,12 +204,9 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
     const creds_path = try credentialsPath(allocator);
     defer allocator.free(creds_path);
 
-    const db_path = try matrixDbPath(allocator, creds_path);
-    defer allocator.free(db_path);
-
     switch (parsed.command) {
         .rooms => {
-            var store = try store_mod.MatrixStore.open(allocator, db_path);
+            var store = try openStoreForCredentials(allocator, creds_path);
             defer store.close();
 
             const rooms = try listJoinedRooms(&store, allocator);
@@ -226,7 +223,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             }
         },
         .members => |members| {
-            var store = try store_mod.MatrixStore.open(allocator, db_path);
+            var store = try openStoreForCredentials(allocator, creds_path);
             defer store.close();
 
             const rows = try store.getRoomMembers(allocator, members.room_id);
@@ -242,7 +239,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             }
         },
         .history => |history| {
-            var store = try store_mod.MatrixStore.open(allocator, db_path);
+            var store = try openStoreForCredentials(allocator, creds_path);
             defer store.close();
 
             const events = try store.getRecentRoomEvents(allocator, history.room_id, history.limit);
@@ -421,11 +418,13 @@ fn credentialsPath(allocator: std.mem.Allocator) ![]u8 {
 }
 
 fn matrixDbPath(allocator: std.mem.Allocator, creds_path: []const u8) ![]u8 {
-    const dir = std.fs.path.dirname(creds_path) orelse ".";
-    return std.fs.path.join(allocator, &.{ dir, "matrix.db" });
+    const creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
+    defer creds.deinit(allocator);
+    return unseal_setup.matrixDbPath(allocator, creds.homeserver, creds.user_id, creds.device_id, creds_path);
 }
 
 fn openStoreForCredentials(allocator: std.mem.Allocator, creds_path: []const u8) !store_mod.MatrixStore {
+    std.debug.assert(build_options.enable_sqlite);
     const db_path = try matrixDbPath(allocator, creds_path);
     defer allocator.free(db_path);
     return store_mod.MatrixStore.open(allocator, db_path);
@@ -526,6 +525,66 @@ test "listJoinedRooms reads persisted store state" {
     try std.testing.expectEqualStrings("!beta:hs", rooms[1].room_id);
     try std.testing.expect(rooms[1].name == null);
     try std.testing.expect(rooms[1].encryption_algorithm == null);
+}
+
+test "openStoreForCredentials reads the profile-scoped Matrix store" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(build_options.enable_sqlite);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try allocator.dupe(u8, "https://example.com"),
+        .access_token = try allocator.dupe(u8, "tok_abc"),
+        .device_id = try allocator.dupe(u8, "DEVTEST"),
+        .user_id = try allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var c = creds;
+        c.deinit(allocator);
+    }
+
+    try unseal_setup.saveCredentials(allocator, creds_path, creds);
+
+    const profile_db_path = try unseal_setup.matrixDbPath(
+        allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer allocator.free(profile_db_path);
+
+    const flat_db_path = try std.fs.path.join(allocator, &.{ tmp_path, "matrix.db" });
+    defer allocator.free(flat_db_path);
+
+    var flat_store = try store_mod.MatrixStore.open(allocator, flat_db_path);
+    defer flat_store.close();
+    try flat_store.upsertRoom("!flat:hs", "Flat", null);
+
+    var profile_store = try store_mod.MatrixStore.open(allocator, profile_db_path);
+    defer profile_store.close();
+    try profile_store.upsertRoom("!profile:hs", "Profile", null);
+
+    // Regression: read/send commands must use the same profile-scoped store as bootstrap.
+    var store = try openStoreForCredentials(allocator, creds_path);
+    defer store.close();
+
+    const rooms = try listJoinedRooms(&store, allocator);
+    defer {
+        for (rooms) |*room| room.deinit(allocator);
+        allocator.free(rooms);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), rooms.len);
+    try std.testing.expectEqualStrings("!profile:hs", rooms[0].room_id);
+    try std.testing.expectEqualStrings("Profile", rooms[0].name.?);
 }
 
 const CaptureState = struct {

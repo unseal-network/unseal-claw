@@ -226,7 +226,7 @@ fn encodePathComponentHex(allocator: std.mem.Allocator, value: []const u8) ![]u8
 /// Derive a profile-scoped Matrix runtime DB path under the credentials dir.
 /// The raw profile tuple is hex-encoded so the result is filesystem-safe and
 /// stable across restarts.
-fn matrixDbPath(
+pub fn matrixDbPath(
     allocator: std.mem.Allocator,
     homeserver: []const u8,
     user_id: []const u8,
