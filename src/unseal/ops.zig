@@ -610,6 +610,12 @@ test "ops sync-status command renders persisted sync freshness without matrix tr
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
 
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
     const creds = unseal_setup.Credentials{
         .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
         .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
@@ -640,7 +646,15 @@ test "ops sync-status command renders persisted sync freshness without matrix tr
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
     try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
-    defer _ = c.unsetenv("HOME");
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
 
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer stdout_buf.deinit(std.testing.allocator);

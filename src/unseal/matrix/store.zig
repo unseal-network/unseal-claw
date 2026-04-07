@@ -452,12 +452,32 @@ pub const MatrixStore = struct {
     }
 
     pub fn getSyncStatus(self: *MatrixStore, allocator: std.mem.Allocator) !SyncStatusRow {
-        const sync_token = try self.getSyncToken(allocator);
+        const sql =
+            "SELECT " ++
+            "  (SELECT value FROM sync_state WHERE key = 'next_batch'), " ++
+            "  (SELECT value FROM sync_state WHERE key = 'next_batch_persisted_at_ms')";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_ROW) return error.StepFailed;
+
+        const sync_token: ?[]u8 = if (c.sqlite3_column_type(stmt, 0) == c.SQLITE_NULL) null else blk: {
+            const ptr = c.sqlite3_column_text(stmt, 0);
+            const len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+            break :blk try allocator.dupe(u8, ptr[0..len]);
+        };
         errdefer if (sync_token) |token| allocator.free(token);
-        const last_successful_sync_at_ms = if (try getSyncStateValue(self, allocator, SYNC_TOKEN_PERSISTED_AT_KEY)) |value| blk: {
+
+        const last_successful_sync_at_ms = if (c.sqlite3_column_type(stmt, 1) == c.SQLITE_NULL) null else blk: {
+            const ptr = c.sqlite3_column_text(stmt, 1);
+            const len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+            const value = try allocator.dupe(u8, ptr[0..len]);
             defer allocator.free(value);
             break :blk try std.fmt.parseInt(i64, value, 10);
-        } else null;
+        };
         return .{
             .sync_token = sync_token,
             .last_successful_sync_at_ms = last_successful_sync_at_ms,

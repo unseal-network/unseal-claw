@@ -46,7 +46,7 @@ pub fn readSyncStatus(
         .sync_token = persisted.sync_token,
         .last_successful_sync_at_ms = persisted.last_successful_sync_at_ms,
         .freshness_age_ms = if (persisted.last_successful_sync_at_ms) |last_sync_ms| blk: {
-            break :blk if (now_ms >= last_sync_ms) now_ms - last_sync_ms else 0;
+            break :blk if (now_ms >= last_sync_ms) now_ms - last_sync_ms else null;
         } else null,
     };
 }
@@ -117,6 +117,12 @@ test "Matrix read runtime helpers read persisted store state" {
     try std.testing.expectEqualStrings("s1", initial_status.sync_token.?);
     try std.testing.expectEqual(@as(i64, 1_000), initial_status.last_successful_sync_at_ms.?);
     try std.testing.expectEqual(@as(i64, 500), initial_status.freshness_age_ms.?);
+
+    const skewed_status = try readSyncStatus(&reopened, allocator, 900);
+    defer skewed_status.deinit(allocator);
+    try std.testing.expectEqualStrings("s1", skewed_status.sync_token.?);
+    try std.testing.expectEqual(@as(i64, 1_000), skewed_status.last_successful_sync_at_ms.?);
+    try std.testing.expect(skewed_status.freshness_age_ms == null);
 
     try reopened.setSyncTokenAt("s2", 2_000);
     reopened.close();
