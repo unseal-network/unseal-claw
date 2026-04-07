@@ -276,7 +276,7 @@ pub fn parseContextAssignContent(allocator: std.mem.Allocator, content_json: []c
     const agent_obj: ?std.json.ObjectMap = if (obj.get("agent")) |a|
         switch (a) {
             .object => |o| o,
-            else => null,
+            else => return error.InvalidAgentShape,
         }
     else
         null;
@@ -301,7 +301,8 @@ pub fn parseContextAssignContent(allocator: std.mem.Allocator, content_json: []c
 
     const soul: ?[]u8 = if (obj.get("soul")) |sv| switch (sv) {
         .string => |s| try allocator.dupe(u8, s),
-        else => null,
+        .null => null,
+        else => return error.InvalidSoulShape,
     } else null;
     errdefer if (soul) |s| allocator.free(s);
 
@@ -479,6 +480,18 @@ test "runtime a2d_protocol parses only the top-level envelope msgtype" {
     ));
 }
 
+fn expectContextAssignParseError(content_json: []const u8, expected_error: anytype) !void {
+    const testing = std.testing;
+    const result = parseContextAssignContent(testing.allocator, content_json);
+    if (result) |content| {
+        var mutable = content;
+        mutable.deinit(testing.allocator);
+        return error.TestExpectedError;
+    } else |err| {
+        try testing.expectEqual(expected_error, err);
+    }
+}
+
 test "parseContextAssignContent rejects malformed expires_at delimiters and timezone" {
     const testing = std.testing;
 
@@ -516,4 +529,20 @@ test "parseContextAssignContent rejects malformed sts shapes" {
     try testing.expectError(error.InvalidStsPayload, parseContextAssignContent(testing.allocator,
         \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"sts":{"s3Config":{"endpoint":"https://s3.example.com","region":"us-east-1","bucket":"agents","prefix":"agents/agent-a/"}},"expires_at":"2026-04-07T12:30:00Z"}
     ));
+}
+
+test "parseContextAssignContent rejects malformed agent shape" {
+    try expectContextAssignParseError(
+        \\{"agent":"not-an-object","agentId":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1","expires_at":"2026-04-07T12:30:00Z"}
+    ,
+        error.InvalidAgentShape,
+    );
+}
+
+test "parseContextAssignContent rejects malformed soul shape" {
+    try expectContextAssignParseError(
+        \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"soul":{"text":"not-a-string"},"expires_at":"2026-04-07T12:30:00Z"}
+    ,
+        error.InvalidSoulShape,
+    );
 }
