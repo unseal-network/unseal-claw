@@ -10,6 +10,7 @@ const a2d_protocol_mod = @import("a2d_protocol.zig");
 const memory_client_mod = @import("memory_client.zig");
 const skill_client_mod = @import("skill_client.zig");
 const reply_bridge_mod = @import("reply_bridge.zig");
+const compat_cases_mod = @import("compat_cases.zig");
 
 pub const RuntimeLeaseKey = lease_mod.RuntimeLeaseKey;
 pub const RuntimeLease = lease_mod.RuntimeLease;
@@ -228,4 +229,5 @@ test "runtime root includes imported runtime module tests" {
     _ = memory_client_mod;
     _ = skill_client_mod;
     _ = reply_bridge_mod;
+    _ = compat_cases_mod;
 }
