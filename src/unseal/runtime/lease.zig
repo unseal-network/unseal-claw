@@ -1,0 +1,205 @@
+const std = @import("std");
+
+fn dupeOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
+    if (value) |slice| {
+        return try allocator.dupe(u8, slice);
+    }
+    return null;
+}
+
+fn freeOptional(allocator: std.mem.Allocator, value: ?[]u8) void {
+    if (value) |slice| allocator.free(slice);
+}
+
+fn updateBytes(hasher: anytype, bytes: []const u8) void {
+    var len_buf: [@sizeOf(u64)]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, @intCast(bytes.len), .little);
+    hasher.update(&len_buf);
+    hasher.update(bytes);
+}
+
+fn updateOptionalBytes(hasher: anytype, bytes: ?[]const u8) void {
+    if (bytes) |slice| {
+        hasher.update(&[_]u8{1});
+        updateBytes(hasher, slice);
+    } else {
+        hasher.update(&[_]u8{0});
+    }
+}
+
+pub const RuntimeLeaseKey = struct {
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+    agent_id: []const u8,
+};
+
+pub const RuntimeLeaseRecord = struct {
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+    agent_id: []const u8,
+    provider: []const u8,
+    model: []const u8,
+    api_key: []const u8,
+    base_url: ?[]const u8 = null,
+    soul: ?[]const u8 = null,
+    sts: ?[]const u8 = null,
+    assigned_at_ms: i64,
+    expires_at_ms: i64,
+    content_hash: []const u8,
+};
+
+pub const RuntimeLease = struct {
+    sender_user_id: []u8,
+    sender_device_id: []u8,
+    agent_id: []u8,
+    provider: []u8,
+    model: []u8,
+    api_key: []u8,
+    base_url: ?[]u8,
+    soul: ?[]u8,
+    sts: ?[]u8,
+    assigned_at_ms: i64,
+    expires_at_ms: i64,
+    content_hash: []u8,
+
+    pub fn deinit(self: *RuntimeLease, allocator: std.mem.Allocator) void {
+        allocator.free(self.sender_user_id);
+        allocator.free(self.sender_device_id);
+        allocator.free(self.agent_id);
+        allocator.free(self.provider);
+        allocator.free(self.model);
+        allocator.free(self.api_key);
+        freeOptional(allocator, self.base_url);
+        freeOptional(allocator, self.soul);
+        freeOptional(allocator, self.sts);
+        allocator.free(self.content_hash);
+        self.* = .{
+            .sender_user_id = &.{},
+            .sender_device_id = &.{},
+            .agent_id = &.{},
+            .provider = &.{},
+            .model = &.{},
+            .api_key = &.{},
+            .base_url = null,
+            .soul = null,
+            .sts = null,
+            .assigned_at_ms = 0,
+            .expires_at_ms = 0,
+            .content_hash = &.{},
+        };
+    }
+
+    pub fn clone(self: RuntimeLease, allocator: std.mem.Allocator) !RuntimeLease {
+        return .{
+            .sender_user_id = try allocator.dupe(u8, self.sender_user_id),
+            .sender_device_id = try allocator.dupe(u8, self.sender_device_id),
+            .agent_id = try allocator.dupe(u8, self.agent_id),
+            .provider = try allocator.dupe(u8, self.provider),
+            .model = try allocator.dupe(u8, self.model),
+            .api_key = try allocator.dupe(u8, self.api_key),
+            .base_url = try dupeOptional(allocator, self.base_url),
+            .soul = try dupeOptional(allocator, self.soul),
+            .sts = try dupeOptional(allocator, self.sts),
+            .assigned_at_ms = self.assigned_at_ms,
+            .expires_at_ms = self.expires_at_ms,
+            .content_hash = try allocator.dupe(u8, self.content_hash),
+        };
+    }
+
+    pub fn key(self: RuntimeLease) RuntimeLeaseKey {
+        return .{
+            .sender_user_id = self.sender_user_id,
+            .sender_device_id = self.sender_device_id,
+            .agent_id = self.agent_id,
+        };
+    }
+
+    pub fn isExpired(self: RuntimeLease, now_ms: i64) bool {
+        return self.expires_at_ms <= now_ms;
+    }
+
+    pub fn computeContentHash(allocator: std.mem.Allocator, lease: RuntimeLease) ![]u8 {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update("unseal.runtime.lease.v1");
+        updateBytes(&hasher, lease.sender_user_id);
+        updateBytes(&hasher, lease.sender_device_id);
+        updateBytes(&hasher, lease.agent_id);
+        updateBytes(&hasher, lease.provider);
+        updateBytes(&hasher, lease.model);
+        updateBytes(&hasher, lease.api_key);
+        updateOptionalBytes(&hasher, lease.base_url);
+        updateOptionalBytes(&hasher, lease.soul);
+        updateOptionalBytes(&hasher, lease.sts);
+
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        hasher.final(&digest);
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        return allocator.dupe(u8, hex[0..]);
+    }
+
+    pub fn toRecord(self: RuntimeLease) RuntimeLeaseRecord {
+        return .{
+            .sender_user_id = self.sender_user_id,
+            .sender_device_id = self.sender_device_id,
+            .agent_id = self.agent_id,
+            .provider = self.provider,
+            .model = self.model,
+            .api_key = self.api_key,
+            .base_url = self.base_url,
+            .soul = self.soul,
+            .sts = self.sts,
+            .assigned_at_ms = self.assigned_at_ms,
+            .expires_at_ms = self.expires_at_ms,
+            .content_hash = self.content_hash,
+        };
+    }
+
+    pub fn fromRecord(allocator: std.mem.Allocator, record: RuntimeLeaseRecord) !RuntimeLease {
+        return .{
+            .sender_user_id = try allocator.dupe(u8, record.sender_user_id),
+            .sender_device_id = try allocator.dupe(u8, record.sender_device_id),
+            .agent_id = try allocator.dupe(u8, record.agent_id),
+            .provider = try allocator.dupe(u8, record.provider),
+            .model = try allocator.dupe(u8, record.model),
+            .api_key = try allocator.dupe(u8, record.api_key),
+            .base_url = try dupeOptional(allocator, record.base_url),
+            .soul = try dupeOptional(allocator, record.soul),
+            .sts = try dupeOptional(allocator, record.sts),
+            .assigned_at_ms = record.assigned_at_ms,
+            .expires_at_ms = record.expires_at_ms,
+            .content_hash = try allocator.dupe(u8, record.content_hash),
+        };
+    }
+};
+
+test "RuntimeLease content hash changes when lease content changes" {
+    const testing = std.testing;
+
+    var base = RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+        .sts = try testing.allocator.dupe(u8, "{\"role\":\"device\"}"),
+        .assigned_at_ms = 100,
+        .expires_at_ms = 200,
+        .content_hash = &.{},
+    };
+    defer base.deinit(testing.allocator);
+
+    var changed = try base.clone(testing.allocator);
+    defer changed.deinit(testing.allocator);
+    testing.allocator.free(changed.soul.?);
+    changed.soul = try testing.allocator.dupe(u8, "very helpful");
+
+    const base_hash = try RuntimeLease.computeContentHash(testing.allocator, base);
+    defer testing.allocator.free(base_hash);
+    const changed_hash = try RuntimeLease.computeContentHash(testing.allocator, changed);
+    defer testing.allocator.free(changed_hash);
+
+    try testing.expect(!std.mem.eql(u8, base_hash, changed_hash));
+}

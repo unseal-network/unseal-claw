@@ -1,0 +1,125 @@
+const lease_mod = @import("lease.zig");
+const lease_store = @import("lease_store.zig");
+
+pub const RuntimeLeaseKey = lease_mod.RuntimeLeaseKey;
+pub const RuntimeLease = lease_mod.RuntimeLease;
+pub const LeaseStore = lease_store.LeaseStore;
+
+const std = @import("std");
+
+fn makeLease(allocator: std.mem.Allocator, soul: []const u8, expires_at_ms: i64) !RuntimeLease {
+    return .{
+        .sender_user_id = try allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try allocator.dupe(u8, "device-a"),
+        .agent_id = try allocator.dupe(u8, "agent-a"),
+        .provider = try allocator.dupe(u8, "openai"),
+        .model = try allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try allocator.dupe(u8, "test-key"),
+        .base_url = try allocator.dupe(u8, "https://api.example.com"),
+        .soul = try allocator.dupe(u8, soul),
+        .sts = try allocator.dupe(u8, "{\"role\":\"device\"}"),
+        .assigned_at_ms = 100,
+        .expires_at_ms = expires_at_ms,
+        .content_hash = try allocator.dupe(u8, "placeholder"),
+    };
+}
+
+test "runtime lease hash changes when content changes" {
+    const testing = std.testing;
+
+    var lease_a = try makeLease(testing.allocator, "helpful", 200);
+    defer lease_a.deinit(testing.allocator);
+    var lease_b = try makeLease(testing.allocator, "very helpful", 200);
+    defer lease_b.deinit(testing.allocator);
+
+    const hash_a = try RuntimeLease.computeContentHash(testing.allocator, lease_a);
+    defer testing.allocator.free(hash_a);
+    const hash_b = try RuntimeLease.computeContentHash(testing.allocator, lease_b);
+    defer testing.allocator.free(hash_b);
+
+    try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
+}
+
+test "lease store round trips lease storage" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var runtime_lease = try makeLease(testing.allocator, "helpful", std.time.milliTimestamp() + 60_000);
+    defer runtime_lease.deinit(testing.allocator);
+
+    const expected_hash = try RuntimeLease.computeContentHash(testing.allocator, runtime_lease);
+    defer testing.allocator.free(expected_hash);
+
+    try store.save(runtime_lease);
+    var loaded = try store.load(testing.allocator, "agent-a", std.time.milliTimestamp());
+    try testing.expect(loaded != null);
+    defer if (loaded) |*value| value.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("agent-a", loaded.?.agent_id);
+    try testing.expectEqualStrings("openai", loaded.?.provider);
+    try testing.expectEqualStrings("gpt-4.1", loaded.?.model);
+    try testing.expectEqualStrings("test-key", loaded.?.api_key);
+    try testing.expectEqualStrings(expected_hash, loaded.?.content_hash);
+}
+
+test "lease store prunes expired lease entries" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var runtime_lease = try makeLease(testing.allocator, "helpful", std.time.milliTimestamp() - 1);
+    defer runtime_lease.deinit(testing.allocator);
+
+    try store.save(runtime_lease);
+    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
+
+    var loaded = try store.load(testing.allocator, "agent-a", std.time.milliTimestamp());
+    defer if (loaded) |*value| value.deinit(testing.allocator);
+    try testing.expect(loaded == null);
+}
+
+test "lease store overwrites when content hash changes" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var lease_a = try makeLease(testing.allocator, "helpful", std.time.milliTimestamp() + 60_000);
+    defer lease_a.deinit(testing.allocator);
+    var lease_b = try makeLease(testing.allocator, "very helpful", std.time.milliTimestamp() + 60_000);
+    defer lease_b.deinit(testing.allocator);
+
+    const hash_a = try RuntimeLease.computeContentHash(testing.allocator, lease_a);
+    defer testing.allocator.free(hash_a);
+    const hash_b = try RuntimeLease.computeContentHash(testing.allocator, lease_b);
+    defer testing.allocator.free(hash_b);
+    try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
+
+    try store.save(lease_a);
+    try store.save(lease_b);
+
+    var loaded = try store.load(testing.allocator, "agent-a", std.time.milliTimestamp());
+    try testing.expect(loaded != null);
+    defer if (loaded) |*value| value.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("very helpful", loaded.?.soul.?);
+    try testing.expectEqualStrings(hash_b, loaded.?.content_hash);
+}

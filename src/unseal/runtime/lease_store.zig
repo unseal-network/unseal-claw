@@ -1,0 +1,277 @@
+const std = @import("std");
+const lease_mod = @import("lease.zig");
+const LeaseRecord = lease_mod.RuntimeLeaseRecord;
+
+fn leaseFileName(allocator: std.mem.Allocator, agent_id: []const u8) ![]u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(agent_id, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return std.fmt.allocPrint(allocator, "lease-{s}.json", .{hex[0..]});
+}
+
+fn leasePath(allocator: std.mem.Allocator, lease_dir: []const u8, agent_id: []const u8) ![]u8 {
+    const filename = try leaseFileName(allocator, agent_id);
+    defer allocator.free(filename);
+    return std.fs.path.join(allocator, &.{ lease_dir, filename });
+}
+
+fn loadLease(allocator: std.mem.Allocator, file: std.fs.File) !lease_mod.RuntimeLease {
+    const content = try file.readToEndAlloc(allocator, 64 * 1024);
+    defer allocator.free(content);
+
+    const parsed = try std.json.parseFromSlice(LeaseRecord, allocator, content, .{
+        .ignore_unknown_fields = true,
+    });
+    defer parsed.deinit();
+    return lease_mod.RuntimeLease.fromRecord(allocator, parsed.value);
+}
+
+fn writeLeaseFile(allocator: std.mem.Allocator, path: []const u8, record: LeaseRecord) !void {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+
+    const json = try std.json.Stringify.valueAlloc(allocator, record, .{});
+    defer allocator.free(json);
+    try buf.appendSlice(allocator, json);
+    try buf.append(allocator, '\n');
+
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    defer allocator.free(tmp_path);
+
+    const tmp_file = try std.fs.createFileAbsolute(tmp_path, .{});
+    defer tmp_file.close();
+    try tmp_file.writeAll(buf.items);
+    tmp_file.sync() catch {};
+
+    std.fs.renameAbsolute(tmp_path, path) catch |err| switch (err) {
+        error.FileNotFound => {
+            // Final path may not exist yet; direct write below handles that.
+            const file = try std.fs.createFileAbsolute(path, .{});
+            defer file.close();
+            try file.writeAll(buf.items);
+        },
+        else => {
+            std.fs.deleteFileAbsolute(tmp_path) catch {};
+            return err;
+        },
+    };
+}
+
+pub const LeaseStore = struct {
+    allocator: std.mem.Allocator,
+    lease_dir: []u8,
+
+    pub fn init(allocator: std.mem.Allocator, lease_dir: []const u8) !LeaseStore {
+        try std.fs.cwd().makePath(lease_dir);
+        return .{
+            .allocator = allocator,
+            .lease_dir = try allocator.dupe(u8, lease_dir),
+        };
+    }
+
+    pub fn deinit(self: *LeaseStore) void {
+        self.allocator.free(self.lease_dir);
+        self.* = .{
+            .allocator = self.allocator,
+            .lease_dir = &.{},
+        };
+    }
+
+    pub fn save(self: *LeaseStore, lease: lease_mod.RuntimeLease) !void {
+        const path = try leasePath(self.allocator, self.lease_dir, lease.agent_id);
+        defer self.allocator.free(path);
+
+        var lease_copy = try lease.clone(self.allocator);
+        defer lease_copy.deinit(self.allocator);
+        self.allocator.free(lease_copy.content_hash);
+        lease_copy.content_hash = try lease_mod.RuntimeLease.computeContentHash(self.allocator, lease_copy);
+
+        const record = lease_copy.toRecord();
+        try writeLeaseFile(self.allocator, path, record);
+    }
+
+    pub fn load(self: *LeaseStore, allocator: std.mem.Allocator, agent_id: []const u8, now_ms: i64) !?lease_mod.RuntimeLease {
+        const path = leasePath(self.allocator, self.lease_dir, agent_id) catch return null;
+        defer self.allocator.free(path);
+
+        const file = std.fs.openFileAbsolute(path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer file.close();
+
+        var lease = try loadLease(allocator, file);
+        errdefer lease.deinit(allocator);
+
+        const expected_hash = try lease_mod.RuntimeLease.computeContentHash(allocator, lease);
+        defer allocator.free(expected_hash);
+        if (!std.mem.eql(u8, expected_hash, lease.content_hash)) return error.InvalidLeaseHash;
+
+        if (lease.isExpired(now_ms)) {
+            lease.deinit(allocator);
+            std.fs.deleteFileAbsolute(path) catch {};
+            return null;
+        }
+
+        return lease;
+    }
+
+    pub fn pruneExpired(self: *LeaseStore, now_ms: i64) !u64 {
+        var dir = std.fs.openDirAbsolute(self.lease_dir, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return 0,
+            else => return err,
+        };
+        defer dir.close();
+
+        var removed: u64 = 0;
+        var iterator = dir.iterate();
+        while (try iterator.next()) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+
+            const path = try std.fs.path.join(self.allocator, &.{ self.lease_dir, entry.name });
+            defer self.allocator.free(path);
+
+            const file = std.fs.openFileAbsolute(path, .{}) catch continue;
+            defer file.close();
+
+            var lease = loadLease(self.allocator, file) catch continue;
+            defer lease.deinit(self.allocator);
+
+            const expected_hash = lease_mod.RuntimeLease.computeContentHash(self.allocator, lease) catch continue;
+            defer self.allocator.free(expected_hash);
+            if (!std.mem.eql(u8, expected_hash, lease.content_hash)) continue;
+            if (!lease.isExpired(now_ms)) continue;
+
+            std.fs.deleteFileAbsolute(path) catch continue;
+            removed += 1;
+        }
+
+        return removed;
+    }
+};
+
+test "LeaseStore round trips lease storage" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var lease = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+        .sts = try testing.allocator.dupe(u8, "{\"role\":\"device\"}"),
+        .assigned_at_ms = 100,
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer lease.deinit(testing.allocator);
+
+    const expected_hash = try lease_mod.RuntimeLease.computeContentHash(testing.allocator, lease);
+    defer testing.allocator.free(expected_hash);
+
+    try store.save(lease);
+
+    var loaded = try store.load(testing.allocator, "agent-a", std.time.milliTimestamp());
+    try testing.expect(loaded != null);
+    defer if (loaded) |*value| value.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("agent-a", loaded.?.agent_id);
+    try testing.expectEqualStrings("openai", loaded.?.provider);
+    try testing.expectEqualStrings("gpt-4.1", loaded.?.model);
+    try testing.expectEqualStrings("test-key", loaded.?.api_key);
+    try testing.expectEqualStrings(expected_hash, loaded.?.content_hash);
+}
+
+test "LeaseStore prunes expired lease entries" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var lease = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+        .sts = null,
+        .assigned_at_ms = 100,
+        .expires_at_ms = std.time.milliTimestamp() - 1,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer lease.deinit(testing.allocator);
+
+    try store.save(lease);
+    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
+    var loaded = try store.load(testing.allocator, "agent-a", std.time.milliTimestamp());
+    defer if (loaded) |*value| value.deinit(testing.allocator);
+    try testing.expect(loaded == null);
+}
+
+test "LeaseStore overwrites when content hash changes" {
+    const testing = std.testing;
+
+    var lease_a = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+        .sts = null,
+        .assigned_at_ms = 100,
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder-a"),
+    };
+    defer lease_a.deinit(testing.allocator);
+
+    var lease_b = try lease_a.clone(testing.allocator);
+    defer lease_b.deinit(testing.allocator);
+    testing.allocator.free(lease_b.soul.?);
+    lease_b.soul = try testing.allocator.dupe(u8, "very helpful");
+
+    const hash_a = try lease_mod.RuntimeLease.computeContentHash(testing.allocator, lease_a);
+    defer testing.allocator.free(hash_a);
+    const hash_b = try lease_mod.RuntimeLease.computeContentHash(testing.allocator, lease_b);
+    defer testing.allocator.free(hash_b);
+    try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    try store.save(lease_a);
+    try store.save(lease_b);
+
+    var loaded = try store.load(testing.allocator, "agent-a", std.time.milliTimestamp());
+    defer if (loaded) |*value| value.deinit(testing.allocator);
+    try testing.expect(loaded != null);
+    try testing.expectEqualStrings("very helpful", loaded.?.soul.?);
+    try testing.expectEqualStrings(hash_b, loaded.?.content_hash);
+}
