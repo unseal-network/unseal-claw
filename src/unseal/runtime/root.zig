@@ -1,9 +1,18 @@
 const lease_mod = @import("lease.zig");
 const lease_store = @import("lease_store.zig");
+const runtime_spec_mod = @import("runtime_spec.zig");
+const execution_request_mod = @import("execution_request.zig");
+const a2d_entry_mod = @import("a2d_entry.zig");
 
 pub const RuntimeLeaseKey = lease_mod.RuntimeLeaseKey;
 pub const RuntimeLease = lease_mod.RuntimeLease;
 pub const LeaseStore = lease_store.LeaseStore;
+pub const RuntimeSpec = runtime_spec_mod.RuntimeSpec;
+pub const ExecutionMode = execution_request_mod.ExecutionMode;
+pub const ExecutionRequest = execution_request_mod.ExecutionRequest;
+pub const A2DEntry = a2d_entry_mod.A2DEntry;
+pub const SenderIdentity = a2d_entry_mod.SenderIdentity;
+pub const EntryOutcome = a2d_entry_mod.EntryOutcome;
 
 const std = @import("std");
 
@@ -165,4 +174,10 @@ test "lease store overwrites when content hash changes" {
 
     try testing.expectEqualStrings("very helpful", loaded.?.soul.?);
     try testing.expectEqualStrings(hash_b, loaded.?.content_hash);
+}
+
+test "runtime root includes imported runtime module tests" {
+    _ = runtime_spec_mod;
+    _ = execution_request_mod;
+    _ = a2d_entry_mod;
 }
