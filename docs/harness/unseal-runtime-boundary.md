@@ -285,6 +285,8 @@ Before merging `unseal` runtime-related changes, check:
    rather than harness docs?
 8. Did this change modify existing `src/unseal/*.zig` files when the same work
    could live as a new file under `src/unseal/runtime/`?
+9. If this change touched lease freshness, did it avoid treating local
+   `assigned_at_ms` as authoritative cloud freshness metadata?
 
 If any answer is uncomfortable, stop and narrow the seam.
 

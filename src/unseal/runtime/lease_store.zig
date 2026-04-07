@@ -139,6 +139,12 @@ fn compareLeaseFreshness(
     incoming: lease_mod.RuntimeLease,
     current: lease_mod.RuntimeLease,
 ) FreshnessDecision {
+    // Phase 1 only gets cloud-issued expires_at plus behavior/config fields.
+    // assigned_at_ms is stamped from local receipt time, so it cannot
+    // distinguish a legitimate same-expiry refresh from a stale replay that
+    // arrives later. Until the protocol carries a remote monotonic revision,
+    // equal-expiry different-content leases stay ambiguous and we choose to
+    // preserve legitimate refreshes instead of pinning stale runtime config.
     if (incoming.expires_at_ms > current.expires_at_ms) return .replace_current;
     if (incoming.expires_at_ms < current.expires_at_ms) return .keep_current;
     if (std.mem.eql(u8, incoming.content_hash, current.content_hash)) return .idempotent;

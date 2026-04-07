@@ -145,6 +145,23 @@ Phase 1 should not add:
 Runtime lifetime should stay explicit so the first implementation remains easy
 to reason about and test.
 
+### Decision: Equal-expiry lease ties remain a protocol limitation in phase 1
+
+Phase 1 receives `context.assign` leases with behavior fields plus
+`expires_at`, but no cloud-issued monotonic revision such as `issued_at_ms` or
+`lease_version`.
+
+That means equal-expiry but different-content leases are fundamentally
+ambiguous:
+
+- they may be a legitimate refresh that rotated config without extending expiry
+- they may be a replay of older config that arrived later
+
+The runtime must pick one failure mode. Phase 1 intentionally preserves
+legitimate same-expiry refreshes instead of pinning stale runtime config.
+`assigned_at_ms` is device-local receipt time and is not a valid substitute for
+cloud freshness metadata.
+
 ### Decision: Defer direct tool execution
 
 Direct tool execution needs a clearer router abstraction for:
