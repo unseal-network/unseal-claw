@@ -48,6 +48,56 @@ pub const RequestPayload = union(enum) {
     }
 };
 
+fn emptyRequestPayload() RequestPayload {
+    return .{
+        .conversational_turn = .{
+            .task_id = null,
+            .prompt = &.{},
+        },
+    };
+}
+
+fn emptyExecutionRequest() ExecutionRequest {
+    return .{
+        .sender_user_id = &.{},
+        .sender_device_id = &.{},
+        .agent_id = &.{},
+        .mode = .conversational_turn,
+        .room_id = null,
+        .thread_id = null,
+        .payload = emptyRequestPayload(),
+    };
+}
+
+fn clonePayload(payload: RequestPayload, allocator: std.mem.Allocator) !RequestPayload {
+    return switch (payload) {
+        .conversational_turn => |turn| blk: {
+            var cloned_turn = ConversationalTurn{
+                .task_id = null,
+                .prompt = &.{},
+            };
+            errdefer cloned_turn.deinit(allocator);
+
+            cloned_turn.task_id = if (turn.task_id) |value| try allocator.dupe(u8, value) else null;
+            cloned_turn.prompt = try allocator.dupe(u8, turn.prompt);
+            break :blk .{ .conversational_turn = cloned_turn };
+        },
+        .tool_call => |call| blk: {
+            var cloned_call = ToolCall{
+                .call_id = null,
+                .tool_name = &.{},
+                .arguments_json = &.{},
+            };
+            errdefer cloned_call.deinit(allocator);
+
+            cloned_call.call_id = if (call.call_id) |value| try allocator.dupe(u8, value) else null;
+            cloned_call.tool_name = try allocator.dupe(u8, call.tool_name);
+            cloned_call.arguments_json = try allocator.dupe(u8, call.arguments_json);
+            break :blk .{ .tool_call = cloned_call };
+        },
+    };
+}
+
 pub const ExecutionRequest = struct {
     sender_user_id: []u8,
     sender_device_id: []u8,
@@ -97,34 +147,43 @@ pub const ExecutionRequest = struct {
     }
 
     pub fn clone(self: ExecutionRequest, allocator: std.mem.Allocator) !ExecutionRequest {
-        var payload = switch (self.payload) {
-            .conversational_turn => |turn| RequestPayload{
-                .conversational_turn = .{
-                    .task_id = if (turn.task_id) |value| try allocator.dupe(u8, value) else null,
-                    .prompt = try allocator.dupe(u8, turn.prompt),
-                },
-            },
-            .tool_call => |call| RequestPayload{
-                .tool_call = .{
-                    .call_id = if (call.call_id) |value| try allocator.dupe(u8, value) else null,
-                    .tool_name = try allocator.dupe(u8, call.tool_name),
-                    .arguments_json = try allocator.dupe(u8, call.arguments_json),
-                },
-            },
-        };
-        errdefer payload.deinit(allocator);
+        var cloned = emptyExecutionRequest();
+        errdefer cloned.deinit(allocator);
 
-        return .{
-            .sender_user_id = try allocator.dupe(u8, self.sender_user_id),
-            .sender_device_id = try allocator.dupe(u8, self.sender_device_id),
-            .agent_id = try allocator.dupe(u8, self.agent_id),
-            .mode = self.mode,
-            .room_id = try dupeOptional(allocator, self.room_id),
-            .thread_id = try dupeOptional(allocator, self.thread_id),
-            .payload = payload,
-        };
+        cloned.sender_user_id = try allocator.dupe(u8, self.sender_user_id);
+        cloned.sender_device_id = try allocator.dupe(u8, self.sender_device_id);
+        cloned.agent_id = try allocator.dupe(u8, self.agent_id);
+        cloned.mode = self.mode;
+        cloned.room_id = try dupeOptional(allocator, self.room_id);
+        cloned.thread_id = try dupeOptional(allocator, self.thread_id);
+        cloned.payload = try clonePayload(self.payload, allocator);
+        return cloned;
     }
 };
+
+fn cloneFailureImpl(allocator: std.mem.Allocator) !void {
+    const testing = std.testing;
+
+    var request = ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .tool_call,
+        .room_id = try testing.allocator.dupe(u8, "!room:test"),
+        .thread_id = try testing.allocator.dupe(u8, "$thread"),
+        .payload = .{
+            .tool_call = .{
+                .call_id = try testing.allocator.dupe(u8, "call-1"),
+                .tool_name = try testing.allocator.dupe(u8, "shell"),
+                .arguments_json = try testing.allocator.dupe(u8, "{\"command\":\"pwd\"}"),
+            },
+        },
+    };
+    defer request.deinit(testing.allocator);
+
+    var cloned = try request.clone(allocator);
+    defer cloned.deinit(allocator);
+}
 
 test "ExecutionRequest clone preserves only canonical execution facts" {
     const testing = std.testing;
@@ -152,4 +211,9 @@ test "ExecutionRequest clone preserves only canonical execution facts" {
     try testing.expectEqualStrings("!room:test", cloned.room_id.?);
     try testing.expectEqualStrings("$thread", cloned.thread_id.?);
     try testing.expectEqualStrings("agent-a", cloned.agent_id);
+}
+
+test "ExecutionRequest clone releases partial allocations on failure" {
+    const testing = std.testing;
+    try testing.checkAllAllocationFailures(testing.allocator, cloneFailureImpl, .{});
 }

@@ -30,19 +30,25 @@ fn roomIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol.D2DPayl
 
 fn transportContextFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol.D2DPayload) !?A2DTransportContext {
     if (payload) |value| {
-        return .{
+        var context = A2DTransportContext{
             .event_type = try allocator.dupe(u8, value.event_type),
-            .content_json = try allocator.dupe(u8, value.content_json),
+            .content_json = undefined,
         };
+        errdefer allocator.free(context.event_type);
+        context.content_json = try allocator.dupe(u8, value.content_json);
+        return context;
     }
     return null;
 }
 
 fn deriveThreadIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol.D2DPayload) !?[]u8 {
     const value = payload orelse return null;
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, value.content_json, .{
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, value.content_json, .{
         .ignore_unknown_fields = true,
-    });
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
     defer parsed.deinit();
 
     const obj = switch (parsed.value) {
@@ -62,27 +68,57 @@ fn deriveThreadIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol
     return null;
 }
 
+fn emptyExecutionRequest(mode: execution_request_mod.ExecutionMode) execution_request_mod.ExecutionRequest {
+    return .{
+        .sender_user_id = &.{},
+        .sender_device_id = &.{},
+        .agent_id = &.{},
+        .mode = mode,
+        .room_id = null,
+        .thread_id = null,
+        .payload = switch (mode) {
+            .conversational_turn => .{
+                .conversational_turn = .{
+                    .task_id = null,
+                    .prompt = &.{},
+                },
+            },
+            .tool_call => .{
+                .tool_call = .{
+                    .call_id = null,
+                    .tool_name = &.{},
+                    .arguments_json = &.{},
+                },
+            },
+        },
+    };
+}
+
 fn executionRequestFromTaskExecute(
     allocator: std.mem.Allocator,
     sender: SenderIdentity,
     agent_id: []const u8,
     content: protocol.TaskExecuteContent,
 ) !execution_request_mod.ExecutionRequest {
-    var request = execution_request_mod.ExecutionRequest{
-        .sender_user_id = try allocator.dupe(u8, sender.sender_user_id),
-        .sender_device_id = try allocator.dupe(u8, sender.sender_device_id),
-        .agent_id = try allocator.dupe(u8, agent_id),
-        .mode = .conversational_turn,
-        .room_id = try roomIdFromD2DPayload(allocator, content.d2d_payload),
-        .thread_id = try deriveThreadIdFromD2DPayload(allocator, content.d2d_payload),
-        .payload = .{
-            .conversational_turn = .{
-                .task_id = try dupeOptional(allocator, content.task_id),
-                .prompt = try allocator.dupe(u8, content.prompt),
-            },
+    const task_id = try dupeOptional(allocator, content.task_id);
+    errdefer if (task_id) |value| allocator.free(value);
+    const prompt = try allocator.dupe(u8, content.prompt);
+    errdefer allocator.free(prompt);
+
+    var request = emptyExecutionRequest(.conversational_turn);
+    errdefer request.deinit(allocator);
+
+    request.sender_user_id = try allocator.dupe(u8, sender.sender_user_id);
+    request.sender_device_id = try allocator.dupe(u8, sender.sender_device_id);
+    request.agent_id = try allocator.dupe(u8, agent_id);
+    request.room_id = try roomIdFromD2DPayload(allocator, content.d2d_payload);
+    request.thread_id = try deriveThreadIdFromD2DPayload(allocator, content.d2d_payload);
+    request.payload = .{
+        .conversational_turn = .{
+            .task_id = task_id,
+            .prompt = prompt,
         },
     };
-    errdefer request.deinit(allocator);
     try request.validate();
     return request;
 }
@@ -93,22 +129,28 @@ fn executionRequestFromToolExecute(
     agent_id: []const u8,
     content: protocol.ToolExecuteContent,
 ) !execution_request_mod.ExecutionRequest {
-    var request = execution_request_mod.ExecutionRequest{
-        .sender_user_id = try allocator.dupe(u8, sender.sender_user_id),
-        .sender_device_id = try allocator.dupe(u8, sender.sender_device_id),
-        .agent_id = try allocator.dupe(u8, agent_id),
-        .mode = .tool_call,
-        .room_id = try roomIdFromD2DPayload(allocator, content.d2d_payload),
-        .thread_id = try deriveThreadIdFromD2DPayload(allocator, content.d2d_payload),
-        .payload = .{
-            .tool_call = .{
-                .call_id = try allocator.dupe(u8, content.call_id),
-                .tool_name = try allocator.dupe(u8, content.tool_name),
-                .arguments_json = try allocator.dupe(u8, content.arguments_json),
-            },
+    const call_id = try allocator.dupe(u8, content.call_id);
+    errdefer allocator.free(call_id);
+    const tool_name = try allocator.dupe(u8, content.tool_name);
+    errdefer allocator.free(tool_name);
+    const arguments_json = try allocator.dupe(u8, content.arguments_json);
+    errdefer allocator.free(arguments_json);
+
+    var request = emptyExecutionRequest(.tool_call);
+    errdefer request.deinit(allocator);
+
+    request.sender_user_id = try allocator.dupe(u8, sender.sender_user_id);
+    request.sender_device_id = try allocator.dupe(u8, sender.sender_device_id);
+    request.agent_id = try allocator.dupe(u8, agent_id);
+    request.room_id = try roomIdFromD2DPayload(allocator, content.d2d_payload);
+    request.thread_id = try deriveThreadIdFromD2DPayload(allocator, content.d2d_payload);
+    request.payload = .{
+        .tool_call = .{
+            .call_id = call_id,
+            .tool_name = tool_name,
+            .arguments_json = arguments_json,
         },
     };
-    errdefer request.deinit(allocator);
     try request.validate();
     return request;
 }
@@ -119,20 +161,100 @@ fn runtimeLeaseFromContextAssign(
     content: protocol.ContextAssignContent,
     now_ms: i64,
 ) !lease_mod.RuntimeLease {
-    return .{
-        .sender_user_id = try allocator.dupe(u8, sender.sender_user_id),
-        .sender_device_id = try allocator.dupe(u8, sender.sender_device_id),
-        .agent_id = try allocator.dupe(u8, content.agent_id),
-        .provider = try allocator.dupe(u8, content.provider),
-        .model = try allocator.dupe(u8, content.model),
-        .api_key = try allocator.dupe(u8, content.api_key orelse ""),
-        .base_url = try dupeOptional(allocator, content.base_url),
-        .soul = try dupeOptional(allocator, content.soul),
-        .sts = try normalizeStsJson(allocator, content.sts),
+    var lease = lease_mod.RuntimeLease{
+        .sender_user_id = &.{},
+        .sender_device_id = &.{},
+        .agent_id = &.{},
+        .provider = &.{},
+        .model = &.{},
+        .api_key = &.{},
+        .base_url = null,
+        .soul = null,
+        .sts = null,
         .assigned_at_ms = now_ms,
         .expires_at_ms = content.expires_at_ms,
-        .content_hash = try allocator.dupe(u8, ""),
+        .content_hash = &.{},
     };
+    errdefer lease.deinit(allocator);
+
+    lease.sender_user_id = try allocator.dupe(u8, sender.sender_user_id);
+    lease.sender_device_id = try allocator.dupe(u8, sender.sender_device_id);
+    lease.agent_id = try allocator.dupe(u8, content.agent_id);
+    lease.provider = try allocator.dupe(u8, content.provider);
+    lease.model = try allocator.dupe(u8, content.model);
+    lease.api_key = try allocator.dupe(u8, content.api_key orelse "");
+    lease.base_url = try dupeOptional(allocator, content.base_url);
+    lease.soul = try dupeOptional(allocator, content.soul);
+    lease.sts = try normalizeStsJson(allocator, content.sts);
+    lease.content_hash = try allocator.dupe(u8, "");
+    return lease;
+}
+
+fn replaceContentHash(allocator: std.mem.Allocator, lease: *lease_mod.RuntimeLease) !void {
+    const new_hash = try lease_mod.RuntimeLease.computeContentHash(allocator, lease.*);
+    allocator.free(lease.content_hash);
+    lease.content_hash = new_hash;
+}
+
+fn contextAssignFailureImpl(allocator: std.mem.Allocator) !void {
+    const testing = std.testing;
+
+    const content_json =
+        \\{"agent":{"id":"agent-a","apiKey":"sk-live","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","sts":{"credentials":{"accessKeyId":"AKIA","secretAccessKey":"SECRET","sessionToken":"TOKEN","expiration":"2026-04-07T12:00:00Z"},"s3Config":{"endpoint":"https://s3.example.com","region":"us-east-1","bucket":"agents","prefix":"agents/agent-a/"}},"expires_at":"2026-04-07T12:30:00Z"}
+    ;
+    var content = try protocol.parseContextAssignContent(testing.allocator, content_json);
+    defer content.deinit(testing.allocator);
+
+    var lease = try runtimeLeaseFromContextAssign(
+        allocator,
+        .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        content,
+        1_700_000_000_000,
+    );
+    defer lease.deinit(allocator);
+}
+
+fn taskRequestFailureImpl(allocator: std.mem.Allocator) !void {
+    const testing = std.testing;
+
+    const content_json =
+        \\{"taskId":"task-1","prompt":"Reply in room","d2d_payload":{"room_id":"!room:test","event_type":"m.room.message","content":{"body":"hi","m.relates_to":{"event_id":"$thread"}}}}
+    ;
+    var content = try protocol.parseTaskExecuteContent(testing.allocator, content_json);
+    defer content.deinit(testing.allocator);
+
+    var request = try executionRequestFromTaskExecute(
+        allocator,
+        .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        "agent-a",
+        content,
+    );
+    defer request.deinit(allocator);
+}
+
+fn handleContextAssignFailureImpl(allocator: std.mem.Allocator) !void {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var entry = A2DEntry.init(&store);
+    const content_json =
+        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-live","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","sts":{"credentials":{"accessKeyId":"AKIA","secretAccessKey":"SECRET","sessionToken":"TOKEN","expiration":"2026-04-07T12:00:00Z"},"s3Config":{"endpoint":"https://s3.example.com","region":"us-east-1","bucket":"agents","prefix":"agents/agent-a/"}},"expires_at":"2026-04-07T12:30:00Z"}}
+    ;
+
+    var outcome = try entry.handle(
+        allocator,
+        .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        content_json,
+        1_700_000_000_000,
+    );
+    defer outcome.deinit(allocator);
 }
 
 pub const SenderIdentity = struct {
@@ -221,16 +343,18 @@ pub const A2DEntry = struct {
 
                 var lease = try runtimeLeaseFromContextAssign(allocator, sender, content, now_ms);
                 defer lease.deinit(allocator);
-                allocator.free(lease.content_hash);
-                lease.content_hash = try lease_mod.RuntimeLease.computeContentHash(allocator, lease);
+                try replaceContentHash(allocator, &lease);
 
                 try self.lease_store.save(lease);
+                var lease_assigned = LeaseAssignedOutcome{
+                    .agent_id = try allocator.dupe(u8, lease.agent_id),
+                    .content_hash = &.{},
+                    .expires_at_ms = lease.expires_at_ms,
+                };
+                errdefer lease_assigned.deinit(allocator);
+                lease_assigned.content_hash = try allocator.dupe(u8, lease.content_hash);
                 return .{
-                    .lease_assigned = .{
-                        .agent_id = try allocator.dupe(u8, lease.agent_id),
-                        .content_hash = try allocator.dupe(u8, lease.content_hash),
-                        .expires_at_ms = lease.expires_at_ms,
-                    },
+                    .lease_assigned = lease_assigned,
                 };
             },
             .task_execute => {
@@ -511,6 +635,127 @@ test "task.execute derives thread binding from d2d payload in A2D entry" {
         },
         else => return error.UnexpectedOutcome,
     }
+}
+
+test "task.execute tolerates malformed d2d payload content when deriving thread binding" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var lease = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+        .sts = null,
+        .assigned_at_ms = 200,
+        .expires_at_ms = 1_700_000_100_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer lease.deinit(testing.allocator);
+    try store.save(lease);
+
+    var entry = A2DEntry.init(&store);
+    const content_json =
+        \\{"msgtype":"task.execute","content":{"taskId":"task-1","prompt":"Reply in room","d2d_payload":{"room_id":"!room:test","event_type":"m.room.message","content":"not-json"}}}
+    ;
+    var outcome = try entry.handle(
+        testing.allocator,
+        .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        content_json,
+        1_700_000_000_500,
+    );
+    defer outcome.deinit(testing.allocator);
+
+    switch (outcome) {
+        .execution_ready => |value| {
+            try testing.expectEqualStrings("!room:test", value.execution_request.room_id.?);
+            try testing.expect(value.execution_request.thread_id == null);
+            switch (value.execution_request.payload) {
+                .conversational_turn => |turn| try testing.expectEqualStrings("Reply in room", turn.prompt),
+                else => return error.UnexpectedOutcome,
+            }
+        },
+        else => return error.UnexpectedOutcome,
+    }
+}
+
+test "tool.execute tolerates malformed d2d payload content when deriving thread binding" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var lease = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+        .sts = null,
+        .assigned_at_ms = 200,
+        .expires_at_ms = 1_700_000_100_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer lease.deinit(testing.allocator);
+    try store.save(lease);
+
+    var entry = A2DEntry.init(&store);
+    const content_json =
+        \\{"msgtype":"tool.execute","content":{"callId":"call-1","toolName":"shell","arguments":{"command":"pwd"},"d2d_payload":{"room_id":"!room:test","event_type":"m.room.message","content":"not-json"}}}
+    ;
+    var outcome = try entry.handle(
+        testing.allocator,
+        .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        content_json,
+        1_700_000_000_500,
+    );
+    defer outcome.deinit(testing.allocator);
+
+    switch (outcome) {
+        .execution_ready => |value| {
+            try testing.expectEqualStrings("!room:test", value.execution_request.room_id.?);
+            try testing.expect(value.execution_request.thread_id == null);
+            switch (value.execution_request.payload) {
+                .tool_call => |call| try testing.expectEqualStrings("shell", call.tool_name),
+                else => return error.UnexpectedOutcome,
+            }
+        },
+        else => return error.UnexpectedOutcome,
+    }
+}
+
+test "A2DEntry context.assign releases partial allocations on failure" {
+    const testing = std.testing;
+    try testing.checkAllAllocationFailures(testing.allocator, contextAssignFailureImpl, .{});
+}
+
+test "A2DEntry task request builder releases partial allocations on failure" {
+    const testing = std.testing;
+    try testing.checkAllAllocationFailures(testing.allocator, taskRequestFailureImpl, .{});
+}
+
+test "A2DEntry context.assign handles content hash allocation failure safely" {
+    const testing = std.testing;
+    try testing.checkAllAllocationFailures(testing.allocator, handleContextAssignFailureImpl, .{});
 }
 
 test "task.execute without valid lease yields context-request-needed outcome" {

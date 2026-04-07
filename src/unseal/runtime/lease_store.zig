@@ -88,6 +88,97 @@ fn writeRawFile(path: []const u8, contents: []const u8) !void {
     try file.writeAll(contents);
 }
 
+fn saveFailureImpl(allocator: std.mem.Allocator) !void {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(allocator, lease_dir);
+    defer store.deinit();
+
+    var lease = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+        .sts = try testing.allocator.dupe(u8, "{\"role\":\"device\"}"),
+        .assigned_at_ms = 100,
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer lease.deinit(testing.allocator);
+
+    try store.save(lease);
+}
+
+fn replaceContentHash(allocator: std.mem.Allocator, lease: *lease_mod.RuntimeLease) !void {
+    const new_hash = try lease_mod.RuntimeLease.computeContentHash(allocator, lease.*);
+    allocator.free(lease.content_hash);
+    lease.content_hash = new_hash;
+}
+
+fn loadLeaseForSenderCleanup(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    file: std.fs.File,
+) !?lease_mod.RuntimeLease {
+    var lease = loadLease(allocator, file) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            std.fs.deleteFileAbsolute(path) catch {};
+            return null;
+        },
+    };
+    errdefer lease.deinit(allocator);
+
+    const expected_hash = try lease_mod.RuntimeLease.computeContentHash(allocator, lease);
+    defer allocator.free(expected_hash);
+    if (!std.mem.eql(u8, expected_hash, lease.content_hash)) {
+        lease.deinit(allocator);
+        std.fs.deleteFileAbsolute(path) catch {};
+        return null;
+    }
+
+    return lease;
+}
+
+fn removeOlderSenderPairLeases(self: *LeaseStore, keep_key: lease_mod.RuntimeLeaseKey, now_ms: i64) !void {
+    var dir = std.fs.openDirAbsolute(self.lease_dir, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close();
+
+    var iterator = dir.iterate();
+    while (try iterator.next()) |entry| {
+        if (entry.kind != .file) continue;
+        if (!isLeaseOwnedFileName(entry.name)) continue;
+
+        const path = try std.fs.path.join(self.allocator, &.{ self.lease_dir, entry.name });
+        defer self.allocator.free(path);
+
+        const file = std.fs.openFileAbsolute(path, .{}) catch continue;
+        defer file.close();
+
+        _ = now_ms;
+        var lease = (try loadLeaseForSenderCleanup(self.allocator, path, file)) orelse continue;
+        defer lease.deinit(self.allocator);
+
+        if (lease.keyMatches(keep_key)) continue;
+        if (!std.mem.eql(u8, lease.sender_user_id, keep_key.sender_user_id)) continue;
+        if (!std.mem.eql(u8, lease.sender_device_id, keep_key.sender_device_id)) continue;
+
+        std.fs.deleteFileAbsolute(path) catch {};
+    }
+}
+
 fn loadLeaseValidated(
     allocator: std.mem.Allocator,
     path: []const u8,
@@ -95,9 +186,12 @@ fn loadLeaseValidated(
     expected_key: ?lease_mod.RuntimeLeaseKey,
     now_ms: i64,
 ) !?lease_mod.RuntimeLease {
-    var lease = loadLease(allocator, file) catch {
-        std.fs.deleteFileAbsolute(path) catch {};
-        return null;
+    var lease = loadLease(allocator, file) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            std.fs.deleteFileAbsolute(path) catch {};
+            return null;
+        },
     };
     errdefer lease.deinit(allocator);
 
@@ -153,11 +247,11 @@ pub const LeaseStore = struct {
 
         var lease_copy = try lease.clone(self.allocator);
         defer lease_copy.deinit(self.allocator);
-        self.allocator.free(lease_copy.content_hash);
-        lease_copy.content_hash = try lease_mod.RuntimeLease.computeContentHash(self.allocator, lease_copy);
+        try replaceContentHash(self.allocator, &lease_copy);
 
         const record = lease_copy.toRecord();
         try writeLeaseFile(self.allocator, path, record);
+        try removeOlderSenderPairLeases(self, lease_copy.key(), std.time.milliTimestamp());
     }
 
     pub fn load(self: *LeaseStore, allocator: std.mem.Allocator, key: lease_mod.RuntimeLeaseKey, now_ms: i64) !?lease_mod.RuntimeLease {
@@ -427,6 +521,75 @@ test "LeaseStore.loadActiveForSender chooses newest matching lease" {
 
     try testing.expect(loaded != null);
     try testing.expectEqualStrings("agent-new", loaded.?.agent_id);
+}
+
+test "LeaseStore.save removes older active leases for the same sender pair" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var older = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-old"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = try testing.allocator.dupe(u8, "old"),
+        .sts = null,
+        .assigned_at_ms = 100,
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer older.deinit(testing.allocator);
+    var newer = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-new"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = try testing.allocator.dupe(u8, "new"),
+        .sts = null,
+        .assigned_at_ms = 200,
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer newer.deinit(testing.allocator);
+
+    try store.save(older);
+    try store.save(newer);
+
+    var active = try store.loadActiveForSender(
+        testing.allocator,
+        "@alice:example.com",
+        "device-a",
+        std.time.milliTimestamp(),
+    );
+    defer if (active) |*value| value.deinit(testing.allocator);
+
+    var old_loaded = try store.load(testing.allocator, older.key(), std.time.milliTimestamp());
+    defer if (old_loaded) |*value| value.deinit(testing.allocator);
+    var new_loaded = try store.load(testing.allocator, newer.key(), std.time.milliTimestamp());
+    defer if (new_loaded) |*value| value.deinit(testing.allocator);
+
+    try testing.expect(active != null);
+    try testing.expectEqualStrings("agent-new", active.?.agent_id);
+    try testing.expect(old_loaded == null);
+    try testing.expect(new_loaded != null);
+}
+
+test "LeaseStore.save releases content hash safely on allocation failure" {
+    const testing = std.testing;
+    try testing.checkAllAllocationFailures(testing.allocator, saveFailureImpl, .{});
 }
 
 test "LeaseStore.pruneExpired leaves unrelated json files alone" {

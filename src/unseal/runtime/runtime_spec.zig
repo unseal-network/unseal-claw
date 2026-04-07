@@ -26,6 +26,17 @@ fn updateOptionalBytes(hasher: anytype, bytes: ?[]const u8) void {
     hasher.update(&[_]u8{0});
 }
 
+fn emptyRuntimeSpec() RuntimeSpec {
+    return .{
+        .agent_id = &.{},
+        .provider = &.{},
+        .model = &.{},
+        .api_key = &.{},
+        .base_url = null,
+        .soul = null,
+    };
+}
+
 pub const RuntimeSpec = struct {
     agent_id: []u8,
     provider: []u8,
@@ -45,25 +56,29 @@ pub const RuntimeSpec = struct {
     }
 
     pub fn fromLease(allocator: std.mem.Allocator, lease: lease_mod.RuntimeLease) !RuntimeSpec {
-        return .{
-            .agent_id = try allocator.dupe(u8, lease.agent_id),
-            .provider = try allocator.dupe(u8, lease.provider),
-            .model = try allocator.dupe(u8, lease.model),
-            .api_key = try allocator.dupe(u8, lease.api_key),
-            .base_url = try dupeOptional(allocator, lease.base_url),
-            .soul = try dupeOptional(allocator, lease.soul),
-        };
+        var spec = emptyRuntimeSpec();
+        errdefer spec.deinit(allocator);
+
+        spec.agent_id = try allocator.dupe(u8, lease.agent_id);
+        spec.provider = try allocator.dupe(u8, lease.provider);
+        spec.model = try allocator.dupe(u8, lease.model);
+        spec.api_key = try allocator.dupe(u8, lease.api_key);
+        spec.base_url = try dupeOptional(allocator, lease.base_url);
+        spec.soul = try dupeOptional(allocator, lease.soul);
+        return spec;
     }
 
     pub fn clone(self: RuntimeSpec, allocator: std.mem.Allocator) !RuntimeSpec {
-        return .{
-            .agent_id = try allocator.dupe(u8, self.agent_id),
-            .provider = try allocator.dupe(u8, self.provider),
-            .model = try allocator.dupe(u8, self.model),
-            .api_key = try allocator.dupe(u8, self.api_key),
-            .base_url = try dupeOptional(allocator, self.base_url),
-            .soul = try dupeOptional(allocator, self.soul),
-        };
+        var spec = emptyRuntimeSpec();
+        errdefer spec.deinit(allocator);
+
+        spec.agent_id = try allocator.dupe(u8, self.agent_id);
+        spec.provider = try allocator.dupe(u8, self.provider);
+        spec.model = try allocator.dupe(u8, self.model);
+        spec.api_key = try allocator.dupe(u8, self.api_key);
+        spec.base_url = try dupeOptional(allocator, self.base_url);
+        spec.soul = try dupeOptional(allocator, self.soul);
+        return spec;
     }
 
     pub fn computeIdentityHash(self: RuntimeSpec, allocator: std.mem.Allocator) ![]u8 {
@@ -111,6 +126,29 @@ fn makeLease(
         .expires_at_ms = expires_at_ms,
         .content_hash = try allocator.dupe(u8, "placeholder"),
     };
+}
+
+fn fromLeaseFailureImpl(allocator: std.mem.Allocator) !void {
+    const testing = std.testing;
+
+    var lease = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
+    defer lease.deinit(testing.allocator);
+
+    var spec = try RuntimeSpec.fromLease(allocator, lease);
+    defer spec.deinit(allocator);
+}
+
+fn cloneFailureImpl(allocator: std.mem.Allocator) !void {
+    const testing = std.testing;
+
+    var lease = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
+    defer lease.deinit(testing.allocator);
+
+    var spec = try RuntimeSpec.fromLease(testing.allocator, lease);
+    defer spec.deinit(testing.allocator);
+
+    var cloned = try spec.clone(allocator);
+    defer cloned.deinit(allocator);
 }
 
 test "RuntimeSpec identity ignores sts and lease timing" {
@@ -179,4 +217,14 @@ test "RuntimeSpec identity ignores agent id changes when behavior matches" {
 
     try testing.expectEqualStrings(hash_a, hash_b);
     try testing.expect(spec_a.eql(spec_b));
+}
+
+test "RuntimeSpec fromLease releases partial allocations on failure" {
+    const testing = std.testing;
+    try testing.checkAllAllocationFailures(testing.allocator, fromLeaseFailureImpl, .{});
+}
+
+test "RuntimeSpec clone releases partial allocations on failure" {
+    const testing = std.testing;
+    try testing.checkAllAllocationFailures(testing.allocator, cloneFailureImpl, .{});
 }
