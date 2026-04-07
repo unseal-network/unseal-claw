@@ -418,7 +418,7 @@ fn credentialsPath(allocator: std.mem.Allocator) ![]u8 {
 }
 
 fn matrixDbPath(allocator: std.mem.Allocator, creds_path: []const u8) ![]u8 {
-    const creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
+    var creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
     defer creds.deinit(allocator);
     return unseal_setup.matrixDbPath(allocator, creds.homeserver, creds.user_id, creds.device_id, creds_path);
 }

@@ -5,6 +5,7 @@ const channel_mod = @import("../channel.zig");
 const config_bridge = @import("../config_bridge.zig");
 const config_types = yc.config.config_types;
 const client_mod = @import("../matrix/client.zig");
+const provider_queue_mod = yc.provider_queue;
 const setup_mod = @import("../setup.zig");
 const subagent_mod = yc.subagent;
 const subagent_runner = yc.subagent_runner;
@@ -31,61 +32,77 @@ pub const TaskDispatchAdapter = struct {
     config: *const yc.config.Config,
     task_runner: subagent_mod.TaskRunnerFn = subagent_runner.runTaskWithTools,
 
+    const OwnedTaskRunRequest = struct {
+        request: subagent_mod.TaskRunRequest,
+        provider_snapshot: ?provider_queue_mod.ProviderEntry = null,
+        owned_configured_providers: ?[]config_types.ProviderEntry = null,
+
+        fn deinit(self: *OwnedTaskRunRequest, allocator: std.mem.Allocator) void {
+            if (self.provider_snapshot) |snapshot| snapshot.deinit(allocator);
+            if (self.owned_configured_providers) |providers| allocator.free(providers);
+        }
+    };
+
     pub fn init(config: *const yc.config.Config) TaskDispatchAdapter {
         return .{ .config = config };
     }
 
-    fn buildRequest(
+    fn buildOwnedRequest(
         self: *TaskDispatchAdapter,
         allocator: std.mem.Allocator,
         channel: *channel_mod.UnsealChannel,
         prompt: []const u8,
-    ) !subagent_mod.TaskRunRequest {
+    ) !OwnedTaskRunRequest {
         const provider_snapshot = if (channel.provider_queue) |*queue| try queue.peekOwned(allocator) else null;
+        errdefer if (provider_snapshot) |snapshot| snapshot.deinit(allocator);
+
         var configured_providers: []const config_types.ProviderEntry = self.config.providers;
-        var owns_configured_providers = false;
+        var owned_configured_providers: ?[]config_types.ProviderEntry = null;
 
         if (provider_snapshot) |snapshot| {
-            configured_providers = try allocator.alloc(config_types.ProviderEntry, self.config.providers.len + 1);
-            owns_configured_providers = true;
-            configured_providers[0] = providerEntryToConfig(snapshot);
+            const providers = try allocator.alloc(config_types.ProviderEntry, self.config.providers.len + 1);
+            errdefer allocator.free(providers);
+            providers[0] = providerEntryToConfig(snapshot);
             for (self.config.providers, 0..) |entry, i| {
-                configured_providers[i + 1] = entry;
+                providers[i + 1] = entry;
             }
+            configured_providers = providers;
+            owned_configured_providers = providers;
         }
-
-        defer if (provider_snapshot) |snapshot| snapshot.deinit(allocator);
-        defer if (owns_configured_providers) allocator.free(configured_providers);
 
         const default_provider = if (provider_snapshot) |snapshot| snapshot.provider else self.config.default_provider;
         const default_model = if (provider_snapshot) |snapshot| snapshot.model else self.config.default_model;
         const api_key = if (provider_snapshot) |snapshot| snapshot.api_key else self.config.defaultProviderKey();
 
         return .{
-            .task = prompt,
-            .system_prompt = DEFAULT_SYSTEM_PROMPT,
-            .api_key = api_key,
-            .default_provider = default_provider,
-            .default_model = default_model,
-            .temperature = self.config.default_temperature,
-            .workspace_dir = self.config.workspace_dir,
-            .allowed_paths = self.config.autonomy.allowed_paths,
-            .http_enabled = self.config.http_request.enabled,
-            .http_allowed_domains = self.config.http_request.allowed_domains,
-            .http_max_response_size = self.config.http_request.max_response_size,
-            .http_timeout_secs = self.config.http_request.timeout_secs,
-            .tools_config = self.config.tools,
-            .memory_config = self.config.memory,
-            .max_tool_iterations = self.config.agent.max_tool_iterations,
-            .autonomy = self.config.autonomy.level,
-            .workspace_only = self.config.autonomy.workspace_only,
-            .allowed_commands = self.config.autonomy.allowed_commands,
-            .max_actions_per_hour = self.config.autonomy.max_actions_per_hour,
-            .require_approval_for_medium_risk = self.config.autonomy.require_approval_for_medium_risk,
-            .block_high_risk_commands = self.config.autonomy.block_high_risk_commands,
-            .allow_raw_url_chars = self.config.autonomy.allow_raw_url_chars,
-            .configured_providers = configured_providers,
-            .observer = null,
+            .request = .{
+                .task = prompt,
+                .system_prompt = DEFAULT_SYSTEM_PROMPT,
+                .api_key = api_key,
+                .default_provider = default_provider,
+                .default_model = default_model,
+                .temperature = self.config.default_temperature,
+                .workspace_dir = self.config.workspace_dir,
+                .allowed_paths = self.config.autonomy.allowed_paths,
+                .http_enabled = self.config.http_request.enabled,
+                .http_allowed_domains = self.config.http_request.allowed_domains,
+                .http_max_response_size = self.config.http_request.max_response_size,
+                .http_timeout_secs = self.config.http_request.timeout_secs,
+                .tools_config = self.config.tools,
+                .memory_config = self.config.memory,
+                .max_tool_iterations = self.config.agent.max_tool_iterations,
+                .autonomy = self.config.autonomy.level,
+                .workspace_only = self.config.autonomy.workspace_only,
+                .allowed_commands = self.config.autonomy.allowed_commands,
+                .max_actions_per_hour = self.config.autonomy.max_actions_per_hour,
+                .require_approval_for_medium_risk = self.config.autonomy.require_approval_for_medium_risk,
+                .block_high_risk_commands = self.config.autonomy.block_high_risk_commands,
+                .allow_raw_url_chars = self.config.autonomy.allow_raw_url_chars,
+                .configured_providers = configured_providers,
+                .observer = null,
+            },
+            .provider_snapshot = provider_snapshot,
+            .owned_configured_providers = owned_configured_providers,
         };
     }
 
@@ -97,12 +114,13 @@ pub const TaskDispatchAdapter = struct {
         prompt: []const u8,
     ) void {
         const self: *TaskDispatchAdapter = @ptrCast(@alignCast(ptr));
-        const request = self.buildRequest(allocator, channel, prompt) catch |err| {
+        var owned_request = self.buildOwnedRequest(allocator, channel, prompt) catch |err| {
             log.warn("unseal: failed to build task.execute request for {s}: {}", .{ sender, err });
             return;
         };
+        defer owned_request.deinit(allocator);
 
-        const result = self.task_runner(allocator, request) catch |err| {
+        const result = self.task_runner(allocator, owned_request.request) catch |err| {
             log.warn("unseal: task.execute runner failed for {s}: {}", .{ sender, err });
             return;
         };
@@ -295,6 +313,78 @@ test "IngressRuntime uses the live Matrix client for context requests" {
     try std.testing.expectEqualStrings("PUT", state.last_method.?);
     try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/sendToDevice/io.unseal.a2d/") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.last_body.?, "@me:hs.example") != null);
+}
+
+test "TaskDispatchAdapter.buildOwnedRequest keeps provider override memory alive after return" {
+    const allocator = std.testing.allocator;
+    var channel = channel_mod.UnsealChannel.initFromConfig(allocator, .{
+        .account_id = "default",
+        .homeserver = "https://hs.example",
+        .device_id = "DEV",
+        .user_id = "@me:hs.example",
+        .credentials_path = null,
+        .approval_mode = "off",
+        .approval_timeout_s = 300,
+        .context_request_timeout_s = 60,
+        .poll_interval_ms = 1000,
+    });
+    defer channel.deinit();
+
+    try channel.provider_queue.?.push(.{
+        .api_key = "sk-owned",
+        .provider = "owned-provider",
+        .model = "owned-model",
+        .base_url = "https://api.example.com",
+        .soul = "system",
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+    });
+
+    const config = yc.config.Config{
+        .workspace_dir = "/tmp/nullclaw-unseal-runtime",
+        .config_path = "/tmp/nullclaw-unseal-runtime/config.json",
+        .allocator = allocator,
+        .default_provider = "fallback-provider",
+        .default_model = "fallback-model",
+        .providers = &.{
+            .{
+                .name = "fallback-provider",
+                .api_key = "fallback-key",
+            },
+        },
+        .channels = .{
+            .unseal = &.{
+                .{
+                    .account_id = "default",
+                    .homeserver = "https://hs.example",
+                    .device_id = "DEV",
+                    .user_id = "@me:hs.example",
+                    .credentials_path = "/tmp/nullclaw-unseal-runtime/credentials.json",
+                    .approval_mode = "off",
+                    .approval_timeout_s = 300,
+                    .context_request_timeout_s = 60,
+                    .poll_interval_ms = 1000,
+                },
+            },
+        },
+    };
+
+    var dispatch = TaskDispatchAdapter.init(&config);
+    var owned_request = try dispatch.buildOwnedRequest(allocator, &channel, "run owned request");
+    defer owned_request.deinit(allocator);
+
+    const heap_noise = try allocator.alloc(u8, 16 * 1024);
+    defer allocator.free(heap_noise);
+    @memset(heap_noise, 0xaa);
+
+    try std.testing.expect(owned_request.provider_snapshot != null);
+    try std.testing.expect(owned_request.owned_configured_providers != null);
+    try std.testing.expectEqualStrings("run owned request", owned_request.request.task);
+    try std.testing.expectEqualStrings("owned-provider", owned_request.request.default_provider);
+    try std.testing.expectEqualStrings("owned-model", owned_request.request.default_model.?);
+    try std.testing.expectEqualStrings("sk-owned", owned_request.request.api_key.?);
+    try std.testing.expectEqual(@as(usize, 2), owned_request.request.configured_providers.len);
+    try std.testing.expectEqualStrings("owned-provider", owned_request.request.configured_providers[0].name);
+    try std.testing.expectEqualStrings("https://api.example.com", owned_request.request.configured_providers[0].base_url.?);
 }
 
 const TestTransportState = struct {
