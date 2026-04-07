@@ -1,12 +1,12 @@
 const std = @import("std");
 const lease_mod = @import("lease.zig");
 
-fn dupeOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
+fn dupeOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]const u8 {
     if (value) |slice| return try allocator.dupe(u8, slice);
     return null;
 }
 
-fn freeOptional(allocator: std.mem.Allocator, value: ?[]u8) void {
+fn freeOptional(allocator: std.mem.Allocator, value: ?[]const u8) void {
     if (value) |slice| allocator.free(slice);
 }
 
@@ -38,10 +38,39 @@ fn validateNonEmpty(bytes: []const u8) !void {
     if (bytes.len == 0) return error.InvalidRuntimeSpec;
 }
 
+fn canonicalizeBaseUrl(allocator: std.mem.Allocator, value: []const u8) ![]const u8 {
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidRuntimeSpec;
+    if (!std.mem.startsWith(u8, trimmed, "https://")) return error.InvalidRuntimeSpec;
+    if (trimmed.len <= "https://".len) return error.InvalidRuntimeSpec;
+
+    var end: usize = trimmed.len;
+    while (end > "https://".len and trimmed[end - 1] == '/') : (end -= 1) {}
+    if (end <= "https://".len) return error.InvalidRuntimeSpec;
+
+    return try allocator.dupe(u8, trimmed[0..end]);
+}
+
+fn validateCanonicalBaseUrl(bytes: []const u8) !void {
+    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidRuntimeSpec;
+    if (trimmed.len != bytes.len) return error.InvalidRuntimeSpec;
+    if (!std.mem.startsWith(u8, trimmed, "https://")) return error.InvalidRuntimeSpec;
+    if (trimmed.len <= "https://".len) return error.InvalidRuntimeSpec;
+
+    var end: usize = trimmed.len;
+    while (end > "https://".len and trimmed[end - 1] == '/') : (end -= 1) {}
+    if (end != trimmed.len) return error.InvalidRuntimeSpec;
+}
+
 fn validateOptionalNonEmpty(bytes: ?[]const u8) !void {
     if (bytes) |slice| {
         if (slice.len == 0) return error.InvalidRuntimeSpec;
     }
+}
+
+fn validateOptionalBaseUrl(bytes: ?[]const u8) !void {
+    if (bytes) |slice| try validateCanonicalBaseUrl(slice);
 }
 
 fn emptyRuntimeSpec() RuntimeSpec {
@@ -55,16 +84,16 @@ fn emptyRuntimeSpec() RuntimeSpec {
 }
 
 pub const RuntimeSpec = struct {
-    provider: []u8,
-    model: []u8,
-    api_key: []u8,
-    base_url: ?[]u8,
-    soul: ?[]u8,
+    provider: []const u8,
+    model: []const u8,
+    api_key: []const u8,
+    base_url: ?[]const u8,
+    soul: ?[]const u8,
 
     pub fn deinit(self: *RuntimeSpec, allocator: std.mem.Allocator) void {
-        allocator.free(self.provider);
-        allocator.free(self.model);
-        allocator.free(self.api_key);
+        allocator.free(@constCast(self.provider));
+        allocator.free(@constCast(self.model));
+        allocator.free(@constCast(self.api_key));
         freeOptional(allocator, self.base_url);
         freeOptional(allocator, self.soul);
         self.* = undefined;
@@ -74,7 +103,7 @@ pub const RuntimeSpec = struct {
         try validateNonEmpty(self.provider);
         try validateNonEmpty(self.model);
         try validateNonEmpty(self.api_key);
-        try validateOptionalNonEmpty(self.base_url);
+        try validateOptionalBaseUrl(self.base_url);
         try validateOptionalNonEmpty(self.soul);
     }
 
@@ -85,7 +114,7 @@ pub const RuntimeSpec = struct {
         spec.provider = try allocator.dupe(u8, lease.provider);
         spec.model = try allocator.dupe(u8, lease.model);
         spec.api_key = try allocator.dupe(u8, lease.api_key);
-        spec.base_url = try dupeOptional(allocator, lease.base_url);
+        spec.base_url = if (lease.base_url) |value| try canonicalizeBaseUrl(allocator, value) else null;
         spec.soul = try dupeOptional(allocator, lease.soul);
         try spec.validate();
         return spec;
@@ -98,7 +127,7 @@ pub const RuntimeSpec = struct {
         spec.provider = try allocator.dupe(u8, self.provider);
         spec.model = try allocator.dupe(u8, self.model);
         spec.api_key = try allocator.dupe(u8, self.api_key);
-        spec.base_url = try dupeOptional(allocator, self.base_url);
+        spec.base_url = if (self.base_url) |value| try canonicalizeBaseUrl(allocator, value) else null;
         spec.soul = try dupeOptional(allocator, self.soul);
         try spec.validate();
         return spec;
@@ -150,6 +179,20 @@ fn makeLease(
         .expires_at_ms = expires_at_ms,
         .content_hash = try allocator.dupe(u8, "placeholder"),
     };
+}
+
+fn makeLeaseWithBaseUrl(
+    allocator: std.mem.Allocator,
+    base_url: ?[]const u8,
+    soul: []const u8,
+    sts: []const u8,
+    assigned_at_ms: i64,
+    expires_at_ms: i64,
+) !lease_mod.RuntimeLease {
+    var lease = try makeLease(allocator, soul, sts, assigned_at_ms, expires_at_ms);
+    if (lease.base_url) |value| allocator.free(value);
+    lease.base_url = if (base_url) |value| try allocator.dupe(u8, value) else null;
+    return lease;
 }
 
 fn fromLeaseFailureImpl(allocator: std.mem.Allocator) !void {
@@ -269,6 +312,76 @@ test "RuntimeSpec validate rejects empty optional fields while null remains vali
         error.InvalidRuntimeSpec,
         invalid_empty_optional.computeIdentityHash(testing.allocator),
     );
+}
+
+test "RuntimeSpec rejects non-https base_url on ingress" {
+    const testing = std.testing;
+
+    var lease = try makeLeaseWithBaseUrl(
+        testing.allocator,
+        "http://api.example.com",
+        "helpful",
+        "{\"bucket\":\"one\"}",
+        100,
+        200,
+    );
+    defer lease.deinit(testing.allocator);
+
+    try testing.expectError(error.InvalidRuntimeSpec, RuntimeSpec.fromLease(testing.allocator, lease));
+}
+
+test "RuntimeSpec rejects whitespace-only base_url on ingress" {
+    const testing = std.testing;
+
+    var lease = try makeLeaseWithBaseUrl(
+        testing.allocator,
+        "   \t\r\n  ",
+        "helpful",
+        "{\"bucket\":\"one\"}",
+        100,
+        200,
+    );
+    defer lease.deinit(testing.allocator);
+
+    try testing.expectError(error.InvalidRuntimeSpec, RuntimeSpec.fromLease(testing.allocator, lease));
+}
+
+test "RuntimeSpec canonicalizes trailing slash base_url forms" {
+    const testing = std.testing;
+
+    var lease_a = try makeLeaseWithBaseUrl(
+        testing.allocator,
+        "https://api.example.com",
+        "helpful",
+        "{\"bucket\":\"one\"}",
+        100,
+        200,
+    );
+    defer lease_a.deinit(testing.allocator);
+    var lease_b = try makeLeaseWithBaseUrl(
+        testing.allocator,
+        "https://api.example.com/",
+        "helpful",
+        "{\"bucket\":\"one\"}",
+        100,
+        200,
+    );
+    defer lease_b.deinit(testing.allocator);
+
+    var spec_a = try RuntimeSpec.fromLease(testing.allocator, lease_a);
+    defer spec_a.deinit(testing.allocator);
+    var spec_b = try RuntimeSpec.fromLease(testing.allocator, lease_b);
+    defer spec_b.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("https://api.example.com", spec_a.base_url.?);
+    try testing.expectEqualStrings("https://api.example.com", spec_b.base_url.?);
+    try testing.expect(spec_a.eql(spec_b));
+
+    const hash_a = try spec_a.computeIdentityHash(testing.allocator);
+    defer testing.allocator.free(hash_a);
+    const hash_b = try spec_b.computeIdentityHash(testing.allocator);
+    defer testing.allocator.free(hash_b);
+    try testing.expectEqualStrings(hash_a, hash_b);
 }
 
 test "RuntimeSpec validate rejects empty required and optional fields" {
