@@ -333,12 +333,15 @@ pub fn printUsage(writer: anytype) !void {
 
 const LoadedOpsClient = struct {
     creds: unseal_setup.Credentials,
-    runtime_auth: ?runtime_auth_mod.RuntimeAuth = null,
+    runtime_auth: ?*runtime_auth_mod.RuntimeAuth = null,
     matrix: client_mod.MatrixClient,
 
     fn deinit(self: *LoadedOpsClient, allocator: std.mem.Allocator) void {
         self.matrix.deinit();
-        if (self.runtime_auth) |*runtime_auth| runtime_auth.deinit();
+        if (self.runtime_auth) |runtime_auth| {
+            runtime_auth.deinit();
+            allocator.destroy(runtime_auth);
+        }
         self.creds.deinit(allocator);
     }
 };
@@ -374,7 +377,8 @@ fn loadOpsClientWithTransports(
 
     var client: LoadedOpsClient = undefined;
     client.creds = creds;
-    client.runtime_auth = runtime_auth_mod.initForCredentials(
+    client.runtime_auth = null;
+    const maybe_runtime_auth = runtime_auth_mod.initForCredentials(
         allocator,
         client.creds,
         creds_path,
@@ -383,7 +387,15 @@ fn loadOpsClientWithTransports(
         log.warn("ops runtime auth unavailable: {s}", .{@errorName(err)});
         break :blk null;
     };
-    errdefer if (client.runtime_auth) |*runtime_auth| runtime_auth.deinit();
+    if (maybe_runtime_auth) |runtime_auth| {
+        const runtime_auth_ptr = allocator.create(runtime_auth_mod.RuntimeAuth) catch |err| {
+            var owned_runtime_auth = runtime_auth;
+            owned_runtime_auth.deinit();
+            return err;
+        };
+        runtime_auth_ptr.* = runtime_auth;
+        client.runtime_auth = runtime_auth_ptr;
+    }
     client.matrix = client_mod.MatrixClient.init(
         allocator,
         client.creds.homeserver,
@@ -391,7 +403,7 @@ fn loadOpsClientWithTransports(
         client.creds.device_id,
         matrix_transport,
     );
-    if (client.runtime_auth) |*runtime_auth| {
+    if (client.runtime_auth) |runtime_auth| {
         client.matrix.runtime_auth = runtime_auth;
     }
     return client;
@@ -775,12 +787,23 @@ test "loadOpsClientWithTransports wires runtime auth onto Matrix client" {
     const creds_path = try std.fs.path.join(allocator, &.{ root, "credentials.json" });
     defer allocator.free(creds_path);
 
+    const homeserver = try allocator.dupe(u8, "https://api.example.com");
+    defer allocator.free(homeserver);
+    const access_token = try allocator.dupe(u8, "old_tok");
+    defer allocator.free(access_token);
+    const device_id = try allocator.dupe(u8, "DEV123");
+    defer allocator.free(device_id);
+    const user_id = try allocator.dupe(u8, "@alice:example.com");
+    defer allocator.free(user_id);
+    const device_session_token = try allocator.dupe(u8, "dst_123");
+    defer allocator.free(device_session_token);
+
     try unseal_setup.saveCredentials(allocator, creds_path, .{
-        .homeserver = "https://api.example.com",
-        .access_token = "old_tok",
-        .device_id = "DEV123",
-        .user_id = "@alice:example.com",
-        .device_session_token = "dst_123",
+        .homeserver = homeserver,
+        .access_token = access_token,
+        .device_id = device_id,
+        .user_id = user_id,
+        .device_session_token = device_session_token,
     });
 
     var client = try loadOpsClientWithTransports(
@@ -793,8 +816,9 @@ test "loadOpsClientWithTransports wires runtime auth onto Matrix client" {
 
     try std.testing.expect(client.runtime_auth != null);
     try std.testing.expect(client.matrix.runtime_auth != null);
+    try std.testing.expect(client.matrix.runtime_auth.? == client.runtime_auth.?);
 
-    const token = try client.runtime_auth.?.currentAccessToken();
+    const token = try client.matrix.runtime_auth.?.currentAccessToken();
     defer allocator.free(token);
     try std.testing.expectEqualStrings("old_tok", token);
 }
