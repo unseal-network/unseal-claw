@@ -26,6 +26,14 @@ fn updateOptionalBytes(hasher: anytype, bytes: ?[]const u8) void {
     hasher.update(&[_]u8{0});
 }
 
+fn eqlOptionalBytes(left: ?[]const u8, right: ?[]const u8) bool {
+    if (left) |left_bytes| {
+        if (right) |right_bytes| return std.mem.eql(u8, left_bytes, right_bytes);
+        return false;
+    }
+    return right == null;
+}
+
 fn emptyRuntimeSpec() RuntimeSpec {
     return .{
         .provider = &.{},
@@ -95,8 +103,8 @@ pub const RuntimeSpec = struct {
         return std.mem.eql(u8, self.provider, other.provider) and
             std.mem.eql(u8, self.model, other.model) and
             std.mem.eql(u8, self.api_key, other.api_key) and
-            std.mem.eql(u8, self.base_url orelse "", other.base_url orelse "") and
-            std.mem.eql(u8, self.soul orelse "", other.soul orelse "");
+            eqlOptionalBytes(self.base_url, other.base_url) and
+            eqlOptionalBytes(self.soul, other.soul);
     }
 };
 
@@ -211,6 +219,34 @@ test "RuntimeSpec identity ignores agent id changes when behavior matches" {
 
     try testing.expectEqualStrings(hash_a, hash_b);
     try testing.expect(spec_a.eql(spec_b));
+}
+
+test "RuntimeSpec identity distinguishes null and empty optional fields" {
+    const testing = std.testing;
+
+    var lease_a = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
+    defer lease_a.deinit(testing.allocator);
+    var lease_b = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
+    defer lease_b.deinit(testing.allocator);
+
+    testing.allocator.free(lease_a.base_url.?);
+    lease_a.base_url = null;
+
+    testing.allocator.free(lease_b.base_url.?);
+    lease_b.base_url = try testing.allocator.dupe(u8, "");
+
+    var spec_a = try RuntimeSpec.fromLease(testing.allocator, lease_a);
+    defer spec_a.deinit(testing.allocator);
+    var spec_b = try RuntimeSpec.fromLease(testing.allocator, lease_b);
+    defer spec_b.deinit(testing.allocator);
+
+    const hash_a = try spec_a.computeIdentityHash(testing.allocator);
+    defer testing.allocator.free(hash_a);
+    const hash_b = try spec_b.computeIdentityHash(testing.allocator);
+    defer testing.allocator.free(hash_b);
+
+    try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
+    try testing.expect(!spec_a.eql(spec_b));
 }
 
 test "RuntimeSpec fromLease releases partial allocations on failure" {
