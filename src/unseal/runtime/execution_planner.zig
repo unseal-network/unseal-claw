@@ -107,6 +107,7 @@ pub const ExecutionPlanner = struct {
         allocator: std.mem.Allocator,
         runtime_spec: runtime_spec_mod.RuntimeSpec,
     ) !RuntimeIdentity {
+        try runtime_spec.validate();
         return .{
             .hash = try runtime_spec.computeIdentityHash(allocator),
         };
@@ -115,7 +116,9 @@ pub const ExecutionPlanner = struct {
     pub fn decideRuntimeReuse(
         previous: runtime_spec_mod.RuntimeSpec,
         next: runtime_spec_mod.RuntimeSpec,
-    ) RuntimeReuseDecision {
+    ) !RuntimeReuseDecision {
+        try previous.validate();
+        try next.validate();
         return if (previous.eql(next)) .reuse else .reload;
     }
 
@@ -310,6 +313,22 @@ test "ExecutionPlanner derives agent-scoped working memory scope" {
     try testing.expectEqualStrings("agent:agent-a:working-memory", scope.value);
 }
 
+test "ExecutionPlanner rejects invalid runtime specs before identity or reuse decisions" {
+    const testing = std.testing;
+
+    var invalid_spec = runtime_spec_mod.RuntimeSpec{
+        .provider = &.{},
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+    };
+    defer invalid_spec.deinit(testing.allocator);
+
+    try testing.expectError(error.InvalidRuntimeSpec, ExecutionPlanner.deriveRuntimeIdentity(testing.allocator, invalid_spec));
+    try testing.expectError(error.InvalidRuntimeSpec, ExecutionPlanner.decideRuntimeReuse(invalid_spec, invalid_spec));
+}
+
 test "ExecutionPlanner reuses runtime when only message and room change" {
     const testing = std.testing;
 
@@ -331,7 +350,7 @@ test "ExecutionPlanner reuses runtime when only message and room change" {
     defer identity_b.deinit(testing.allocator);
 
     try testing.expectEqualStrings(identity_a.hash, identity_b.hash);
-    try testing.expectEqual(RuntimeReuseDecision.reuse, ExecutionPlanner.decideRuntimeReuse(spec_a, spec_b));
+    try testing.expectEqual(RuntimeReuseDecision.reuse, try ExecutionPlanner.decideRuntimeReuse(spec_a, spec_b));
 
     var session_a = try ExecutionPlanner.deriveSessionKey(testing.allocator, request_a);
     defer session_a.deinit(testing.allocator);
@@ -354,7 +373,7 @@ test "ExecutionPlanner reloads when behavior-defining runtime fields change" {
     defer identity_b.deinit(testing.allocator);
 
     try testing.expect(!std.mem.eql(u8, identity_a.hash, identity_b.hash));
-    try testing.expectEqual(RuntimeReuseDecision.reload, ExecutionPlanner.decideRuntimeReuse(spec_a, spec_b));
+    try testing.expectEqual(RuntimeReuseDecision.reload, try ExecutionPlanner.decideRuntimeReuse(spec_a, spec_b));
 }
 
 test "ExecutionPlanner evaluates memory freshness matrix" {
@@ -415,7 +434,7 @@ test "ExecutionPlanner derives visible skill catalog without affecting runtime i
     defer catalog_b.deinit(testing.allocator);
 
     try testing.expectEqualStrings(identity_a.hash, identity_b.hash);
-    try testing.expectEqual(RuntimeReuseDecision.reuse, ExecutionPlanner.decideRuntimeReuse(spec_a, spec_b));
+    try testing.expectEqual(RuntimeReuseDecision.reuse, try ExecutionPlanner.decideRuntimeReuse(spec_a, spec_b));
 
     try testing.expectEqual(@as(usize, 2), catalog_a.cloud_skill_refs.len);
     try testing.expectEqual(@as(usize, 1), catalog_a.local_skill_refs.len);

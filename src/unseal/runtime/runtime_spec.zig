@@ -34,6 +34,16 @@ fn eqlOptionalBytes(left: ?[]const u8, right: ?[]const u8) bool {
     return right == null;
 }
 
+fn validateNonEmpty(bytes: []const u8) !void {
+    if (bytes.len == 0) return error.InvalidRuntimeSpec;
+}
+
+fn validateOptionalNonEmpty(bytes: ?[]const u8) !void {
+    if (bytes) |slice| {
+        if (slice.len == 0) return error.InvalidRuntimeSpec;
+    }
+}
+
 fn emptyRuntimeSpec() RuntimeSpec {
     return .{
         .provider = &.{},
@@ -60,6 +70,14 @@ pub const RuntimeSpec = struct {
         self.* = undefined;
     }
 
+    pub fn validate(self: RuntimeSpec) !void {
+        try validateNonEmpty(self.provider);
+        try validateNonEmpty(self.model);
+        try validateNonEmpty(self.api_key);
+        try validateOptionalNonEmpty(self.base_url);
+        try validateOptionalNonEmpty(self.soul);
+    }
+
     pub fn fromLease(allocator: std.mem.Allocator, lease: lease_mod.RuntimeLease) !RuntimeSpec {
         var spec = emptyRuntimeSpec();
         errdefer spec.deinit(allocator);
@@ -69,6 +87,7 @@ pub const RuntimeSpec = struct {
         spec.api_key = try allocator.dupe(u8, lease.api_key);
         spec.base_url = try dupeOptional(allocator, lease.base_url);
         spec.soul = try dupeOptional(allocator, lease.soul);
+        try spec.validate();
         return spec;
     }
 
@@ -81,10 +100,12 @@ pub const RuntimeSpec = struct {
         spec.api_key = try allocator.dupe(u8, self.api_key);
         spec.base_url = try dupeOptional(allocator, self.base_url);
         spec.soul = try dupeOptional(allocator, self.soul);
+        try spec.validate();
         return spec;
     }
 
     pub fn computeIdentityHash(self: RuntimeSpec, allocator: std.mem.Allocator) ![]u8 {
+        try self.validate();
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         hasher.update("unseal.runtime.spec.v2");
         updateBytes(&hasher, self.provider);
@@ -221,32 +242,87 @@ test "RuntimeSpec identity ignores agent id changes when behavior matches" {
     try testing.expect(spec_a.eql(spec_b));
 }
 
-test "RuntimeSpec identity distinguishes null and empty optional fields" {
+test "RuntimeSpec validate rejects empty optional fields while null remains valid" {
     const testing = std.testing;
 
-    var lease_a = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
-    defer lease_a.deinit(testing.allocator);
-    var lease_b = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
-    defer lease_b.deinit(testing.allocator);
+    var valid_null_optional = RuntimeSpec{
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+    };
+    defer valid_null_optional.deinit(testing.allocator);
+    try valid_null_optional.validate();
 
-    testing.allocator.free(lease_a.base_url.?);
-    lease_a.base_url = null;
+    var invalid_empty_optional = RuntimeSpec{
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = try testing.allocator.dupe(u8, ""),
+        .soul = null,
+    };
+    defer invalid_empty_optional.deinit(testing.allocator);
 
-    testing.allocator.free(lease_b.base_url.?);
-    lease_b.base_url = try testing.allocator.dupe(u8, "");
+    try testing.expectError(error.InvalidRuntimeSpec, invalid_empty_optional.validate());
+    try testing.expectError(
+        error.InvalidRuntimeSpec,
+        invalid_empty_optional.computeIdentityHash(testing.allocator),
+    );
+}
 
-    var spec_a = try RuntimeSpec.fromLease(testing.allocator, lease_a);
-    defer spec_a.deinit(testing.allocator);
-    var spec_b = try RuntimeSpec.fromLease(testing.allocator, lease_b);
-    defer spec_b.deinit(testing.allocator);
+test "RuntimeSpec validate rejects empty required and optional fields" {
+    const testing = std.testing;
 
-    const hash_a = try spec_a.computeIdentityHash(testing.allocator);
-    defer testing.allocator.free(hash_a);
-    const hash_b = try spec_b.computeIdentityHash(testing.allocator);
-    defer testing.allocator.free(hash_b);
+    var invalid_provider = RuntimeSpec{
+        .provider = &.{},
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+    };
+    defer invalid_provider.deinit(testing.allocator);
+    try testing.expectError(error.InvalidRuntimeSpec, invalid_provider.validate());
 
-    try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
-    try testing.expect(!spec_a.eql(spec_b));
+    var invalid_model = RuntimeSpec{
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = &.{},
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+    };
+    defer invalid_model.deinit(testing.allocator);
+    try testing.expectError(error.InvalidRuntimeSpec, invalid_model.validate());
+
+    var invalid_api_key = RuntimeSpec{
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = &.{},
+        .base_url = null,
+        .soul = null,
+    };
+    defer invalid_api_key.deinit(testing.allocator);
+    try testing.expectError(error.InvalidRuntimeSpec, invalid_api_key.validate());
+
+    var invalid_base_url = RuntimeSpec{
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = try testing.allocator.dupe(u8, ""),
+        .soul = null,
+    };
+    defer invalid_base_url.deinit(testing.allocator);
+    try testing.expectError(error.InvalidRuntimeSpec, invalid_base_url.validate());
+
+    var invalid_soul = RuntimeSpec{
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
+        .soul = try testing.allocator.dupe(u8, ""),
+    };
+    defer invalid_soul.deinit(testing.allocator);
+    try testing.expectError(error.InvalidRuntimeSpec, invalid_soul.validate());
 }
 
 test "RuntimeSpec fromLease releases partial allocations on failure" {
