@@ -8,6 +8,8 @@ const olm_mod = @import("../crypto/olm.zig");
 const store_mod = @import("../matrix/store.zig");
 const a2d_mod = @import("../protocol/a2d.zig");
 
+var next_txn_nonce: u64 = 0;
+
 const TempStoreFixture = struct {
     allocator: std.mem.Allocator,
     tmp: std.testing.TmpDir,
@@ -39,6 +41,11 @@ const TempStoreFixture = struct {
     }
 };
 
+fn nextTxnId(allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
+    const nonce = @atomicRmw(u64, &next_txn_nonce, .Add, 1, .monotonic);
+    return std.fmt.allocPrint(allocator, "{s}-{d}-{d}", .{ prefix, std.time.nanoTimestamp(), nonce });
+}
+
 pub fn sendRoomEvent(
     allocator: std.mem.Allocator,
     key_manager: *key_manager_mod.KeyManager,
@@ -47,7 +54,7 @@ pub fn sendRoomEvent(
     event_type: []const u8,
     content_json: []const u8,
 ) ![]u8 {
-    const txn_id = try std.fmt.allocPrint(allocator, "ops-room-{d}", .{std.time.timestamp()});
+    const txn_id = try nextTxnId(allocator, "ops-room");
     defer allocator.free(txn_id);
 
     return key_manager.sendRoomEvent(
@@ -69,7 +76,7 @@ pub fn sendEncryptedToDevice(
     event_type: []const u8,
     content_json: []const u8,
 ) !void {
-    const txn_id = try std.fmt.allocPrint(allocator, "ops-td-{d}", .{std.time.timestamp()});
+    const txn_id = try nextTxnId(allocator, "ops-td");
     defer allocator.free(txn_id);
 
     try key_manager.sendEncryptedToUserDevices(
@@ -93,7 +100,7 @@ pub fn sendContextRequest(
     const content_json = try a2d_mod.serializeContextRequest(allocator, reason);
     defer allocator.free(content_json);
 
-    const txn_id = try std.fmt.allocPrint(allocator, "ctx-req-{d}", .{std.time.timestamp()});
+    const txn_id = try nextTxnId(allocator, "ctx-req");
     defer allocator.free(txn_id);
 
     try key_manager.sendEncryptedToUserDevices(
@@ -116,7 +123,8 @@ pub fn requestConfigForSelectedAgent(
     sender_user_id: []const u8,
 ) !void {
     const agents_json = try client.listAgents();
-    defer allocator.free(agents_json);
+    const client_allocator = client.allocator;
+    defer client_allocator.free(agents_json);
 
     const target_user_id = try api_unseal_mod.selectAgentUserId(allocator, agents_json, selector);
     defer allocator.free(target_user_id);
@@ -350,6 +358,20 @@ test "requestConfigForSelectedAgent sends context request without sync" {
     try std.testing.expect(std.mem.indexOf(u8, state.claim_body.?, "\"CLOUDDEV\":\"signed_curve25519\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/sendToDevice/m.room.encrypted/") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"context.request\"") == null);
+}
+
+test "txn ids are unique across rapid consecutive sends" {
+    const allocator = std.testing.allocator;
+
+    // Regression: timestamp-only txn ids could collide for rapid consecutive sends.
+    const first = try nextTxnId(allocator, "ops-room");
+    defer allocator.free(first);
+    const second = try nextTxnId(allocator, "ops-room");
+    defer allocator.free(second);
+
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    try std.testing.expect(std.mem.startsWith(u8, first, "ops-room-"));
+    try std.testing.expect(std.mem.startsWith(u8, second, "ops-room-"));
 }
 
 const CaptureState = struct {
