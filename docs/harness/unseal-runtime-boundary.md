@@ -118,6 +118,15 @@ The seam should stay narrow and explicit.
 
 - immutable
 - hashable/cacheable
+- byte-exact for behavior fields except where the contract explicitly defines
+  canonicalization
+
+Current phase-1 rule:
+
+- `base_url` is canonicalized and must be HTTPS
+- `provider`, `model`, `api_key`, and `soul` remain byte-exact
+- agent isolation is enforced through `ExecutionRequest` and planner-derived
+  session / memory keys, not by folding `agent_id` into runtime identity
 - free of transport payloads and per-message content
 
 ### 4.2 ExecutionRequest
