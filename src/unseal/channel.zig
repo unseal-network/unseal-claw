@@ -49,6 +49,7 @@ const test_a2d = struct {
     };
 
     pub const ContextAssignContent = struct {
+        agent_id: []u8,
         api_key: ?[]u8,
         base_url: ?[]u8,
         provider: []u8,
@@ -57,6 +58,7 @@ const test_a2d = struct {
         expires_at_ms: i64,
 
         pub fn deinit(self: *ContextAssignContent, allocator: std.mem.Allocator) void {
+            allocator.free(self.agent_id);
             if (self.api_key) |value| allocator.free(value);
             if (self.base_url) |value| allocator.free(value);
             allocator.free(self.provider);
@@ -148,6 +150,10 @@ const test_a2d = struct {
             }
         }.get;
 
+        const agent_id_raw = if (agent_obj) |agent| getField(agent, "id") else getField(obj, "agentId");
+        const agent_id = try allocator.dupe(u8, agent_id_raw orelse return error.MissingAgentId);
+        errdefer allocator.free(agent_id);
+
         const api_key_raw = if (agent_obj) |agent| getField(agent, "apiKey") orelse getField(obj, "apiKey") else getField(obj, "apiKey");
         const base_url_raw = if (agent_obj) |agent| getField(agent, "baseUrl") orelse getField(obj, "baseUrl") else getField(obj, "baseUrl");
         const provider_raw = if (agent_obj) |agent| getField(agent, "provider") orelse getField(obj, "provider") else getField(obj, "provider");
@@ -179,6 +185,7 @@ const test_a2d = struct {
         } else 0;
 
         return .{
+            .agent_id = agent_id,
             .api_key = api_key,
             .base_url = base_url,
             .provider = provider,
@@ -758,7 +765,7 @@ test "eventHandler routes context.assign into provider queue" {
         std.testing.allocator,
         "@agent:hs",
         "AGENTDEV",
-        "{\"msgtype\":\"context.assign\",\"content\":{\"agent\":{\"apiKey\":\"k\",\"provider\":\"openai\",\"model\":\"gpt-test\",\"baseUrl\":\"https://api.example.com\"},\"soul\":\"sys\",\"expires_at\":4102444800000}}",
+        "{\"msgtype\":\"context.assign\",\"content\":{\"agent\":{\"id\":\"@agent:hs\",\"apiKey\":\"k\",\"provider\":\"openai\",\"model\":\"gpt-test\",\"baseUrl\":\"https://api.example.com\"},\"soul\":\"sys\",\"expires_at\":4102444800000}}",
     );
 
     const entry = try ch.provider_queue.?.peekOwned(std.testing.allocator);
@@ -788,7 +795,7 @@ test "eventHandler rejects context.assign without usable api key" {
         std.testing.allocator,
         "@agent:hs",
         "AGENTDEV",
-        "{\"msgtype\":\"context.assign\",\"content\":{\"agent\":{\"apiKey\":\"\",\"provider\":\"openai\",\"model\":\"gpt-test\",\"baseUrl\":\"https://api.example.com\"},\"soul\":\"sys\",\"expires_at\":4102444800000}}",
+        "{\"msgtype\":\"context.assign\",\"content\":{\"agent\":{\"id\":\"@agent:hs\",\"apiKey\":\"\",\"provider\":\"openai\",\"model\":\"gpt-test\",\"baseUrl\":\"https://api.example.com\"},\"soul\":\"sys\",\"expires_at\":4102444800000}}",
     );
     try std.testing.expect(try ch.provider_queue.?.peekOwned(std.testing.allocator) == null);
 
@@ -796,7 +803,7 @@ test "eventHandler rejects context.assign without usable api key" {
         std.testing.allocator,
         "@agent:hs",
         "AGENTDEV",
-        "{\"msgtype\":\"context.assign\",\"content\":{\"agent\":{\"provider\":\"openai\",\"model\":\"gpt-test\",\"baseUrl\":\"https://api.example.com\"},\"soul\":\"sys\",\"expires_at\":4102444800000}}",
+        "{\"msgtype\":\"context.assign\",\"content\":{\"agent\":{\"id\":\"@agent:hs\",\"provider\":\"openai\",\"model\":\"gpt-test\",\"baseUrl\":\"https://api.example.com\"},\"soul\":\"sys\",\"expires_at\":4102444800000}}",
     );
     try std.testing.expect(try ch.provider_queue.?.peekOwned(std.testing.allocator) == null);
 }
