@@ -142,7 +142,7 @@ fn compareLeaseFreshness(
     if (incoming.expires_at_ms > current.expires_at_ms) return .replace_current;
     if (incoming.expires_at_ms < current.expires_at_ms) return .keep_current;
     if (std.mem.eql(u8, incoming.content_hash, current.content_hash)) return .idempotent;
-    return .keep_current;
+    return .replace_current;
 }
 
 fn loadLeaseForSenderCleanup(
@@ -685,7 +685,7 @@ test "LeaseStore.save ignores replayed older lease for the same sender pair" {
     try testing.expect(stale_loaded == null);
 }
 
-test "LeaseStore.save keeps current lease when expiry matches but content differs" {
+test "LeaseStore.save replaces lease when expiry matches but content differs" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -711,19 +711,25 @@ test "LeaseStore.save keeps current lease when expiry matches but content differ
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer current.deinit(testing.allocator);
-    var ambiguous = try current.clone(testing.allocator);
-    defer ambiguous.deinit(testing.allocator);
-    ambiguous.assigned_at_ms = 200;
-    testing.allocator.free(ambiguous.soul.?);
-    ambiguous.soul = try testing.allocator.dupe(u8, "different");
+    var updated = try current.clone(testing.allocator);
+    defer updated.deinit(testing.allocator);
+    updated.assigned_at_ms = 200;
+    testing.allocator.free(updated.provider);
+    updated.provider = try testing.allocator.dupe(u8, "anthropic");
+    testing.allocator.free(updated.api_key);
+    updated.api_key = try testing.allocator.dupe(u8, "test-key-2");
+    testing.allocator.free(updated.soul.?);
+    updated.soul = try testing.allocator.dupe(u8, "different");
 
     try testing.expectEqual(SaveDecision.saved, try store.save(current));
-    try testing.expectEqual(SaveDecision.kept_existing, try store.save(ambiguous));
+    try testing.expectEqual(SaveDecision.saved, try store.save(updated));
 
-    var loaded = try store.load(testing.allocator, ambiguous.key(), std.time.milliTimestamp());
+    var loaded = try store.load(testing.allocator, updated.key(), std.time.milliTimestamp());
     defer if (loaded) |*value| value.deinit(testing.allocator);
     try testing.expect(loaded != null);
-    try testing.expectEqualStrings("current", loaded.?.soul.?);
+    try testing.expectEqualStrings("anthropic", loaded.?.provider);
+    try testing.expectEqualStrings("test-key-2", loaded.?.api_key);
+    try testing.expectEqualStrings("different", loaded.?.soul.?);
 }
 
 test "LeaseStore.save releases content hash safely on allocation failure" {

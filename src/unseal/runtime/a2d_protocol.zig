@@ -369,20 +369,7 @@ pub const A2DMsgtype = enum {
     unknown,
 };
 
-pub fn parseMsgtype(content_json: []const u8) A2DMsgtype {
-    const needle = "\"msgtype\"";
-    const idx = std.mem.indexOf(u8, content_json, needle) orelse return .unknown;
-    const after = content_json[idx + needle.len ..];
-
-    var i: usize = 0;
-    while (i < after.len and (after[i] == ' ' or after[i] == ':' or after[i] == '\t')) : (i += 1) {}
-    if (i >= after.len or after[i] != '"') return .unknown;
-
-    i += 1;
-    const start = i;
-    while (i < after.len and after[i] != '"') : (i += 1) {}
-    const value = after[start..i];
-
+fn parseMsgtypeString(value: []const u8) A2DMsgtype {
     if (std.mem.eql(u8, value, "task.execute")) return .task_execute;
     if (std.mem.eql(u8, value, "tool.execute")) return .tool_execute;
     if (std.mem.eql(u8, value, "task.result")) return .task_result;
@@ -393,7 +380,20 @@ pub fn parseMsgtype(content_json: []const u8) A2DMsgtype {
     return .unknown;
 }
 
-pub fn extractInnerContent(allocator: std.mem.Allocator, content_json: []const u8) ![]u8 {
+pub const ParsedEnvelope = struct {
+    msgtype: A2DMsgtype,
+    inner_content_json: []u8,
+
+    pub fn deinit(self: *ParsedEnvelope, allocator: std.mem.Allocator) void {
+        allocator.free(self.inner_content_json);
+        self.* = .{
+            .msgtype = .unknown,
+            .inner_content_json = &.{},
+        };
+    }
+};
+
+pub fn parseEnvelope(allocator: std.mem.Allocator, content_json: []const u8) !ParsedEnvelope {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content_json, .{});
     defer parsed.deinit();
 
@@ -402,11 +402,32 @@ pub fn extractInnerContent(allocator: std.mem.Allocator, content_json: []const u
         else => return error.InvalidA2DEnvelope,
     };
 
-    if (obj.get("content")) |content_value| {
-        return std.json.Stringify.valueAlloc(allocator, content_value, .{});
-    }
+    const msgtype = if (getStringField(obj, "msgtype")) |value|
+        parseMsgtypeString(value)
+    else
+        .unknown;
 
-    return allocator.dupe(u8, content_json);
+    const inner_content_json = if (obj.get("content")) |content_value|
+        try std.json.Stringify.valueAlloc(allocator, content_value, .{})
+    else
+        try allocator.dupe(u8, content_json);
+    errdefer allocator.free(inner_content_json);
+
+    return .{
+        .msgtype = msgtype,
+        .inner_content_json = inner_content_json,
+    };
+}
+
+pub fn extractInnerContent(allocator: std.mem.Allocator, content_json: []const u8) ![]u8 {
+    const envelope = try parseEnvelope(allocator, content_json);
+    return envelope.inner_content_json;
+}
+
+pub fn parseMsgtype(allocator: std.mem.Allocator, content_json: []const u8) !A2DMsgtype {
+    var envelope = try parseEnvelope(allocator, content_json);
+    defer envelope.deinit(allocator);
+    return envelope.msgtype;
 }
 
 test "runtime a2d_protocol rejects valid-json non-object envelopes" {
@@ -424,4 +445,11 @@ test "runtime a2d_protocol still supports legacy flat envelopes" {
     defer testing.allocator.free(inner);
 
     try testing.expectEqualStrings("{\"msgtype\":\"task.execute\",\"prompt\":\"hello\"}", inner);
+}
+
+test "runtime a2d_protocol parses only the top-level envelope msgtype" {
+    const testing = std.testing;
+    try testing.expectEqual(A2DMsgtype.task_execute, try parseMsgtype(testing.allocator,
+        \\{"content":{"msgtype":"tool.execute","prompt":"nested"},"msgtype":"task.execute"}
+    ));
 }

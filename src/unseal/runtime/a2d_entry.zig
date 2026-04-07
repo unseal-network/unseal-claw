@@ -375,13 +375,12 @@ pub const A2DEntry = struct {
         content_json: []const u8,
         now_ms: i64,
     ) !EntryOutcome {
-        const msgtype = protocol.parseMsgtype(content_json);
-        const inner_content = try protocol.extractInnerContent(allocator, content_json);
-        defer allocator.free(inner_content);
+        var envelope = try protocol.parseEnvelope(allocator, content_json);
+        defer envelope.deinit(allocator);
 
-        switch (msgtype) {
+        switch (envelope.msgtype) {
             .context_assign => {
-                var content = try protocol.parseContextAssignContent(allocator, inner_content);
+                var content = try protocol.parseContextAssignContent(allocator, envelope.inner_content_json);
                 defer content.deinit(allocator);
                 try validateContextAssignContent(content);
 
@@ -421,7 +420,7 @@ pub const A2DEntry = struct {
                 };
                 defer lease.deinit(allocator);
 
-                var content = try protocol.parseTaskExecuteContent(allocator, inner_content);
+                var content = try protocol.parseTaskExecuteContent(allocator, envelope.inner_content_json);
                 defer content.deinit(allocator);
 
                 var runtime_spec = try runtime_spec_mod.RuntimeSpec.fromLease(allocator, lease);
@@ -458,7 +457,7 @@ pub const A2DEntry = struct {
                 };
                 defer lease.deinit(allocator);
 
-                var content = try protocol.parseToolExecuteContent(allocator, inner_content);
+                var content = try protocol.parseToolExecuteContent(allocator, envelope.inner_content_json);
                 defer content.deinit(allocator);
 
                 var runtime_spec = try runtime_spec_mod.RuntimeSpec.fromLease(allocator, lease);
@@ -613,6 +612,60 @@ test "context.assign replay with older expiry does not evict fresher active leas
     try testing.expectEqualStrings("current", active.?.soul.?);
 }
 
+test "context.assign same expiry different content replaces active lease" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var entry = A2DEntry.init(&store);
+    const first_json =
+        \\{"content":{"agent":{"id":"agent-a","apiKey":"sk-old","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"current","expires_at":"2026-04-07T12:30:00Z"},"msgtype":"context.assign"}
+    ;
+    const update_json =
+        \\{"content":{"agent":{"id":"agent-a","apiKey":"sk-new","baseUrl":"https://api.anthropic.example.com","provider":"anthropic","model":"claude-opus-4-5"},"soul":"updated","expires_at":"2026-04-07T12:30:00Z"},"msgtype":"context.assign"}
+    ;
+
+    var first = try entry.handle(
+        testing.allocator,
+        .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        first_json,
+        1_700_000_000_000,
+    );
+    defer first.deinit(testing.allocator);
+    var updated = try entry.handle(
+        testing.allocator,
+        .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        update_json,
+        1_700_000_000_500,
+    );
+    defer updated.deinit(testing.allocator);
+
+    switch (updated) {
+        .lease_assigned => |value| try testing.expectEqualStrings("agent-a", value.agent_id),
+        else => return error.UnexpectedOutcome,
+    }
+
+    var active = try store.loadActiveForSender(
+        testing.allocator,
+        "@alice:example.com",
+        "device-a",
+        1_700_000_000_500,
+    );
+    defer if (active) |*value| value.deinit(testing.allocator);
+    try testing.expect(active != null);
+    try testing.expectEqualStrings("anthropic", active.?.provider);
+    try testing.expectEqualStrings("claude-opus-4-5", active.?.model);
+    try testing.expectEqualStrings("sk-new", active.?.api_key);
+    try testing.expectEqualStrings("updated", active.?.soul.?);
+    try testing.expectEqualStrings("https://api.anthropic.example.com", active.?.base_url.?);
+}
+
 test "A2DEntry rejects valid-json non-object envelopes" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
@@ -721,6 +774,55 @@ test "task.execute with active lease yields execution request with resolved agen
                 .conversational_turn => |turn| try testing.expectEqualStrings("Summarize the repo", turn.prompt),
                 else => return error.UnexpectedOutcome,
             }
+        },
+        else => return error.UnexpectedOutcome,
+    }
+}
+
+test "A2DEntry routes by top-level msgtype even when nested content includes msgtype" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var lease = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+        .sts = null,
+        .assigned_at_ms = 200,
+        .expires_at_ms = 1_700_000_100_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer lease.deinit(testing.allocator);
+    _ = try store.save(lease);
+
+    var entry = A2DEntry.init(&store);
+    const content_json =
+        \\{"content":{"msgtype":"tool.execute","taskId":"task-1","prompt":"still a task"},"msgtype":"task.execute"}
+    ;
+    var outcome = try entry.handle(
+        testing.allocator,
+        .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        content_json,
+        1_700_000_000_500,
+    );
+    defer outcome.deinit(testing.allocator);
+
+    switch (outcome) {
+        .execution_ready => |value| switch (value.execution_request.payload) {
+            .conversational_turn => |turn| try testing.expectEqualStrings("still a task", turn.prompt),
+            else => return error.UnexpectedOutcome,
         },
         else => return error.UnexpectedOutcome,
     }
