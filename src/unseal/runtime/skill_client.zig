@@ -397,20 +397,46 @@ pub const SkillClient = struct {
             else => return error.InvalidStorageStsTokenResponse,
         };
 
+        var access_key_id: ?[]u8 = try parseRequiredStringValue(self.allocator, credentials_obj.get("accessKeyId"), error.MissingStorageStsAccessKeyId, error.InvalidStorageStsTokenResponse);
+        errdefer if (access_key_id) |value| self.allocator.free(value);
+        var secret_access_key: ?[]u8 = try parseRequiredStringValue(self.allocator, credentials_obj.get("secretAccessKey"), error.MissingStorageStsSecretAccessKey, error.InvalidStorageStsTokenResponse);
+        errdefer if (secret_access_key) |value| self.allocator.free(value);
+        var session_token: ?[]u8 = try parseRequiredStringValue(self.allocator, credentials_obj.get("sessionToken"), error.MissingStorageStsSessionToken, error.InvalidStorageStsTokenResponse);
+        errdefer if (session_token) |value| self.allocator.free(value);
+        var expiration: ?[]u8 = try parseRequiredStringValue(self.allocator, credentials_obj.get("expiration"), error.MissingStorageStsExpiration, error.InvalidStorageStsTokenResponse);
+        errdefer if (expiration) |value| self.allocator.free(value);
+
         var credentials = StsCredentials{
-            .access_key_id = try parseRequiredStringValue(self.allocator, credentials_obj.get("accessKeyId"), error.MissingStorageStsAccessKeyId, error.InvalidStorageStsTokenResponse),
-            .secret_access_key = try parseRequiredStringValue(self.allocator, credentials_obj.get("secretAccessKey"), error.MissingStorageStsSecretAccessKey, error.InvalidStorageStsTokenResponse),
-            .session_token = try parseRequiredStringValue(self.allocator, credentials_obj.get("sessionToken"), error.MissingStorageStsSessionToken, error.InvalidStorageStsTokenResponse),
-            .expiration = try parseRequiredStringValue(self.allocator, credentials_obj.get("expiration"), error.MissingStorageStsExpiration, error.InvalidStorageStsTokenResponse),
+            .access_key_id = access_key_id.?,
+            .secret_access_key = secret_access_key.?,
+            .session_token = session_token.?,
+            .expiration = expiration.?,
         };
+        access_key_id = null;
+        secret_access_key = null;
+        session_token = null;
+        expiration = null;
         errdefer credentials.deinit(self.allocator);
 
+        var endpoint: ?[]u8 = try parseRequiredStringValue(self.allocator, s3_config_obj.get("endpoint"), error.MissingStorageStsEndpoint, error.InvalidStorageStsTokenResponse);
+        errdefer if (endpoint) |value| self.allocator.free(value);
+        var region: ?[]u8 = try parseRequiredStringValue(self.allocator, s3_config_obj.get("region"), error.MissingStorageStsRegion, error.InvalidStorageStsTokenResponse);
+        errdefer if (region) |value| self.allocator.free(value);
+        var bucket: ?[]u8 = try parseRequiredStringValue(self.allocator, s3_config_obj.get("bucket"), error.MissingStorageStsBucket, error.InvalidStorageStsTokenResponse);
+        errdefer if (bucket) |value| self.allocator.free(value);
+        var prefix: ?[]u8 = try parseRequiredStringValue(self.allocator, s3_config_obj.get("prefix"), error.MissingStorageStsPrefix, error.InvalidStorageStsTokenResponse);
+        errdefer if (prefix) |value| self.allocator.free(value);
+
         var s3_config = S3Config{
-            .endpoint = try parseRequiredStringValue(self.allocator, s3_config_obj.get("endpoint"), error.MissingStorageStsEndpoint, error.InvalidStorageStsTokenResponse),
-            .region = try parseRequiredStringValue(self.allocator, s3_config_obj.get("region"), error.MissingStorageStsRegion, error.InvalidStorageStsTokenResponse),
-            .bucket = try parseRequiredStringValue(self.allocator, s3_config_obj.get("bucket"), error.MissingStorageStsBucket, error.InvalidStorageStsTokenResponse),
-            .prefix = try parseRequiredStringValue(self.allocator, s3_config_obj.get("prefix"), error.MissingStorageStsPrefix, error.InvalidStorageStsTokenResponse),
+            .endpoint = endpoint.?,
+            .region = region.?,
+            .bucket = bucket.?,
+            .prefix = prefix.?,
         };
+        endpoint = null;
+        region = null;
+        bucket = null;
+        prefix = null;
         errdefer s3_config.deinit(self.allocator);
 
         return .{
@@ -580,4 +606,36 @@ test "SkillClient parses storage sts token surface" {
     try testing.expectEqualStrings("AKIA", response.credentials.access_key_id);
     try testing.expect(!response.minio_mode);
     try testing.expectEqualStrings("agents", response.s3_config.bucket);
+}
+
+test "SkillClient parseSkillRecord rejects malformed s3Keys entries" {
+    const testing = std.testing;
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\{"id":"skill-1","originalSkillId":"base-1","name":"Notes","description":"Docs","visibility":"public","metadata":{"kind":"docs"},"createdAt":"2026-04-07T12:00:00Z","updatedAt":"2026-04-07T12:05:00Z","s3Keys":["https://example.com/doc.md",123]}
+    , .{});
+    defer parsed.deinit();
+
+    var skill_client = SkillClient.init(testing.allocator, captureTransport);
+    // Regression: malformed s3Keys must unwind previously duplicated fields.
+    try testing.expectError(error.InvalidSkillResponse, skill_client.parseSkillRecord(parsed.value.object, true));
+}
+
+test "SkillClient parseSkillDetail rejects malformed download refs" {
+    const testing = std.testing;
+    var skill_client = SkillClient.init(testing.allocator, captureTransport);
+
+    // Regression: malformed presignedUrls must release the already parsed skill.
+    try testing.expectError(error.InvalidSkillResponse, skill_client.parseSkillDetail(
+        \\{"skill":{"id":"skill-2","originalSkillId":"base-1","name":"Planner","description":null,"visibility":"shared","metadata":null,"createdAt":"2026-04-07T12:00:00Z","updatedAt":"2026-04-07T12:05:00Z"},"presignedUrls":["https://download.example/skill.md",123],"preuploadUrls":["https://upload.example/skill.md"],"predeleteUrls":[]}
+    ));
+}
+
+test "SkillClient parseStorageStsToken rejects malformed s3 config" {
+    const testing = std.testing;
+    var skill_client = SkillClient.init(testing.allocator, captureTransport);
+
+    // Regression: malformed s3Config fields must free partially parsed STS strings.
+    try testing.expectError(error.InvalidStorageStsTokenResponse, skill_client.parseStorageStsToken(
+        \\{"credentials":{"accessKeyId":"AKIA","secretAccessKey":"SECRET","sessionToken":"TOKEN","expiration":"2026-04-07T13:00:00Z"},"minioMode":false,"s3Config":{"endpoint":"https://s3.example.com","region":"us-east-1","bucket":"agents","prefix":123}}
+    ));
 }

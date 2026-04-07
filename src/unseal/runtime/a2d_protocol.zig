@@ -432,7 +432,26 @@ pub const TaskProgressContent = struct {
     message: ?[]const u8 = null,
 };
 
+const VALID_TASK_PROGRESS_STATUSES = [_][]const u8{
+    "pending",
+    "running",
+    "paused",
+    "retrying",
+};
+
+const MAX_TASK_PROGRESS_PERCENT: u8 = 100;
+
+fn isValidTaskProgressStatus(status: []const u8) bool {
+    for (VALID_TASK_PROGRESS_STATUSES) |allowed| {
+        if (std.mem.eql(u8, status, allowed)) return true;
+    }
+    return false;
+}
+
 pub fn serializeTaskProgress(allocator: std.mem.Allocator, content: TaskProgressContent) ![]u8 {
+    if (!isValidTaskProgressStatus(content.status)) return error.InvalidTaskProgressStatus;
+    if (content.percent > MAX_TASK_PROGRESS_PERCENT) return error.InvalidTaskProgressPercent;
+
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(allocator);
     const writer = buf.writer(allocator);
@@ -654,4 +673,26 @@ test "serializeTaskProgress emits nested task.progress payload" {
     const progress = content.get("progress").?.object;
     try testing.expectEqual(@as(i64, 45), progress.get("percent").?.integer);
     try testing.expectEqualStrings("halfway", progress.get("message").?.string);
+}
+
+test "serializeTaskProgress rejects unsupported status values" {
+    const testing = std.testing;
+    // Regression: outbound task.progress must reject terminal statuses locally.
+    try testing.expectError(error.InvalidTaskProgressStatus, serializeTaskProgress(testing.allocator, .{
+        .task_id = "task-2",
+        .status = "completed",
+        .percent = 45,
+        .message = null,
+    }));
+}
+
+test "serializeTaskProgress rejects percent above protocol range" {
+    const testing = std.testing;
+    // Regression: outbound task.progress must not emit percent values above 100.
+    try testing.expectError(error.InvalidTaskProgressPercent, serializeTaskProgress(testing.allocator, .{
+        .task_id = "task-2",
+        .status = "running",
+        .percent = 101,
+        .message = null,
+    }));
 }

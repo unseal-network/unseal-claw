@@ -12,9 +12,14 @@ pub const SendReplyFn = *const fn (
     message_json: []const u8,
 ) anyerror!void;
 
+/// Borrowed room payload callback.
+///
+/// The bridge caller retains ownership of the payload and its slices; callbacks
+/// may inspect the payload during the call and clone it if they need to retain
+/// data after return.
 pub const PersistRoomEventFn = *const fn (
     allocator: std.mem.Allocator,
-    payload: a2d_protocol_mod.D2DPayload,
+    payload: *const a2d_protocol_mod.D2DPayload,
 ) anyerror!void;
 
 pub const ReplyBridge = struct {
@@ -46,7 +51,10 @@ pub const ReplyBridge = struct {
         try self.send_reply(self.allocator, target, message_json);
     }
 
-    pub fn persistRoomPayload(self: *ReplyBridge, payload: a2d_protocol_mod.D2DPayload) !void {
+    /// Pass a borrowed payload to the persistence callback.
+    /// The callback may inspect the payload during the call and must clone it
+    /// if it needs to retain ownership after return.
+    pub fn persistRoomPayload(self: *ReplyBridge, payload: *const a2d_protocol_mod.D2DPayload) !void {
         const callback = self.persist_room_event orelse return error.RoomPersistenceNotConfigured;
         try callback(self.allocator, payload);
     }
@@ -79,15 +87,16 @@ fn captureSendReply(allocator: std.mem.Allocator, target: ReplyTarget, message_j
     _ = allocator;
 }
 
-fn captureRoomPayload(allocator: std.mem.Allocator, payload: a2d_protocol_mod.D2DPayload) !void {
+fn captureRoomPayload(allocator: std.mem.Allocator, payload: *const a2d_protocol_mod.D2DPayload) !void {
     const state = room_capture_state orelse return error.MissingCaptureState;
+    const owned = payload.*;
     if (state.room_id) |value| state.allocator.free(value);
     if (state.event_type) |value| state.allocator.free(value);
     if (state.content_json) |value| state.allocator.free(value);
 
-    state.room_id = try state.allocator.dupe(u8, payload.room_id);
-    state.event_type = try state.allocator.dupe(u8, payload.event_type);
-    state.content_json = try state.allocator.dupe(u8, payload.content_json);
+    state.room_id = try state.allocator.dupe(u8, owned.room_id);
+    state.event_type = try state.allocator.dupe(u8, owned.event_type);
+    state.content_json = try state.allocator.dupe(u8, owned.content_json);
     _ = allocator;
 }
 
@@ -167,7 +176,9 @@ test "ReplyBridge persists requested room payload through explicit callback" {
     };
     defer payload.deinit(testing.allocator);
 
-    try bridge.persistRoomPayload(payload);
+    // Regression: room persistence must borrow caller-owned payload data rather
+    // than implying ownership transfer across the bridge boundary.
+    try bridge.persistRoomPayload(&payload);
 
     try testing.expectEqualStrings("!room:hs", state.room_id.?);
     try testing.expectEqualStrings("m.room.message", state.event_type.?);
