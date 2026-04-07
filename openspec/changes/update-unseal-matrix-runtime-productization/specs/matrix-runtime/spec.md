@@ -102,6 +102,21 @@ freshness.
 - **THEN** the runtime does not report `ready`
 - **AND** it does not mark the rollout gate as passing
 
+### Requirement: Matrix Runtime Readiness Is Reflected In Shared Health
+
+The system SHALL mirror the local Matrix runtime readiness state into the
+shared daemon health registry as a named component derived from persisted
+runtime state.
+
+#### Scenario: Daemon health exposes matrix runtime status locally
+
+- **GIVEN** the Matrix runtime has persisted sync health markers
+- **WHEN** the daemon refreshes shared health state
+- **THEN** the registry exposes a `matrix-runtime` component
+- **AND** that component is marked healthy only when local readiness is ready
+- **AND** degraded, stale, and not-ready local states are surfaced as an error
+  component state without remote Matrix queries
+
 ### Requirement: Persisted State Supports Restart Recovery
 
 The system SHALL persist enough Matrix runtime state for correct restart

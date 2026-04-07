@@ -151,6 +151,11 @@ readiness command
     -> keeps stale freshness separate from failure markers
     -> treats future timestamps as not ready
     -> does not query Matrix directly
+
+shared health registry
+    -> daemon-facing component state is refreshed from local Matrix store data
+    -> uses persisted sync health and readiness only
+    -> does not query Matrix directly
 ```
 
 Post-login Matrix lifecycle rule:
