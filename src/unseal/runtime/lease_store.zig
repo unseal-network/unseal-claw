@@ -36,6 +36,10 @@ fn leasePath(allocator: std.mem.Allocator, lease_dir: []const u8, key: lease_mod
     return std.fs.path.join(allocator, &.{ lease_dir, filename });
 }
 
+fn isLeaseOwnedFileName(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "lease-") and std.mem.endsWith(u8, name, ".json");
+}
+
 fn loadLease(allocator: std.mem.Allocator, file: std.fs.File) !lease_mod.RuntimeLease {
     const content = try file.readToEndAlloc(allocator, 64 * 1024);
     defer allocator.free(content);
@@ -89,6 +93,7 @@ pub const LeaseStore = struct {
     lease_dir: []u8,
 
     pub fn init(allocator: std.mem.Allocator, lease_dir: []const u8) !LeaseStore {
+        if (!std.fs.path.isAbsolute(lease_dir)) return error.InvalidLeaseDir;
         try std.fs.cwd().makePath(lease_dir);
         return .{
             .allocator = allocator,
@@ -118,8 +123,8 @@ pub const LeaseStore = struct {
     }
 
     pub fn load(self: *LeaseStore, allocator: std.mem.Allocator, key: lease_mod.RuntimeLeaseKey, now_ms: i64) !?lease_mod.RuntimeLease {
-        const path = leasePath(self.allocator, self.lease_dir, key) catch return null;
-        defer self.allocator.free(path);
+        const path = try leasePath(allocator, self.lease_dir, key);
+        defer allocator.free(path);
 
         const file = std.fs.openFileAbsolute(path, .{}) catch |err| switch (err) {
             error.FileNotFound => return null,
@@ -167,7 +172,7 @@ pub const LeaseStore = struct {
         var iterator = dir.iterate();
         while (try iterator.next()) |entry| {
             if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+            if (!isLeaseOwnedFileName(entry.name)) continue;
 
             const path = try std.fs.path.join(self.allocator, &.{ self.lease_dir, entry.name });
             defer self.allocator.free(path);
@@ -242,6 +247,34 @@ test "LeaseStore round trips lease storage" {
     try testing.expectEqualStrings(expected_hash, loaded.?.content_hash);
 }
 
+test "LeaseStore init rejects relative lease directories" {
+    const testing = std.testing;
+    try testing.expectError(error.InvalidLeaseDir, LeaseStore.init(testing.allocator, "relative-lease-cache"));
+}
+
+test "LeaseStore.load propagates path allocation failures" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const failing_alloc = failing.allocator();
+
+    const key = lease_mod.RuntimeLeaseKey{
+        .sender_user_id = "@alice:example.com",
+        .sender_device_id = "device-a",
+        .agent_id = "agent-a",
+    };
+
+    try testing.expectError(error.OutOfMemory, store.load(failing_alloc, key, std.time.milliTimestamp()));
+}
+
 test "LeaseStore prunes expired lease entries" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
@@ -274,6 +307,48 @@ test "LeaseStore prunes expired lease entries" {
     var loaded = try store.load(testing.allocator, lease.key(), std.time.milliTimestamp());
     defer if (loaded) |*value| value.deinit(testing.allocator);
     try testing.expect(loaded == null);
+}
+
+test "LeaseStore.pruneExpired leaves unrelated json files alone" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var owned = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+        .sts = null,
+        .assigned_at_ms = 100,
+        .expires_at_ms = std.time.milliTimestamp() - 1,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer owned.deinit(testing.allocator);
+
+    const owned_path = try leasePath(testing.allocator, lease_dir, owned.key());
+    defer testing.allocator.free(owned_path);
+    try store.save(owned);
+
+    const unrelated_path = try std.fs.path.join(testing.allocator, &.{ lease_dir, "other.json" });
+    defer testing.allocator.free(unrelated_path);
+    try writeRawFile(unrelated_path,
+        \\{"sender_user_id":"@other:example.com","sender_device_id":"device-z","agent_id":"agent-z","provider":"openai","model":"gpt-4.1","api_key":"test-key","assigned_at_ms":100,"expires_at_ms":50,"content_hash":"deadbeef"}
+    );
+
+    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
+    try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(owned_path, .{}));
+    try std.fs.accessAbsolute(unrelated_path, .{});
 }
 
 test "LeaseStore overwrites when content hash changes" {
