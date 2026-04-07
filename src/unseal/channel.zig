@@ -32,6 +32,7 @@ const test_config_types = struct {
 const test_a2d = struct {
     pub const A2DMsgtype = enum {
         task_execute,
+        tool_execute,
         context_request,
         context_assign,
         unknown,
@@ -88,6 +89,7 @@ const test_a2d = struct {
             else => return .unknown,
         };
         if (std.mem.eql(u8, msgtype, "task.execute")) return .task_execute;
+        if (std.mem.eql(u8, msgtype, "tool.execute")) return .tool_execute;
         if (std.mem.eql(u8, msgtype, "context.request")) return .context_request;
         if (std.mem.eql(u8, msgtype, "context.assign")) return .context_assign;
         return .unknown;
@@ -607,6 +609,10 @@ fn handleA2DEvent(
             defer allocator.free(inner);
             self.handleTaskExecute(allocator, sender, sender_device, inner);
         },
+        .tool_execute => {
+            log.warn("unseal: tool.execute is not yet supported", .{});
+            return error.NotSupported;
+        },
         else => {},
     }
 }
@@ -892,6 +898,31 @@ test "eventHandler task.execute rolls back pending approval on send failure" {
     try std.testing.expectEqual(@as(usize, 1), ch.approval_table.?.pendingCount());
     try std.testing.expect(capture.sender == null);
     try std.testing.expect(capture.prompt == null);
+}
+
+test "eventHandler tool.execute is explicit unsupported" {
+    var ch = UnsealChannel.initFromConfig(std.testing.allocator, .{
+        .account_id = "default",
+        .homeserver = "https://hs",
+        .device_id = "MYDEV",
+        .user_id = "@me:hs",
+        .credentials_path = null,
+        .approval_mode = "off",
+        .approval_timeout_s = 300,
+        .context_request_timeout_s = 60,
+        .poll_interval_ms = 1000,
+    });
+    defer ch.deinit();
+
+    try std.testing.expectError(
+        error.NotSupported,
+        ch.eventHandler().handleA2DEvent(
+            std.testing.allocator,
+            "@alice:hs",
+            "ALICEDEV",
+            "{\"msgtype\":\"tool.execute\",\"content\":{\"callId\":\"call-1\",\"toolName\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}}",
+        ),
+    );
 }
 
 test "eventHandler routes D2D auth response into approval table" {
