@@ -78,6 +78,12 @@ fn writeLeaseFile(allocator: std.mem.Allocator, path: []const u8, record: LeaseR
     };
 }
 
+fn writeRawFile(path: []const u8, contents: []const u8) !void {
+    const file = try std.fs.createFileAbsolute(path, .{});
+    defer file.close();
+    try file.writeAll(contents);
+}
+
 pub const LeaseStore = struct {
     allocator: std.mem.Allocator,
     lease_dir: []u8,
@@ -121,12 +127,16 @@ pub const LeaseStore = struct {
         };
         defer file.close();
 
-        var lease = try loadLease(allocator, file);
+        var lease = loadLease(allocator, file) catch {
+            std.fs.deleteFileAbsolute(path) catch {};
+            return null;
+        };
         errdefer lease.deinit(allocator);
 
         if (!lease.keyMatches(key)) {
+            lease.deinit(allocator);
             std.fs.deleteFileAbsolute(path) catch {};
-            return error.InvalidLeaseKey;
+            return null;
         }
 
         const expected_hash = try lease_mod.RuntimeLease.computeContentHash(allocator, lease);
@@ -165,7 +175,11 @@ pub const LeaseStore = struct {
             const file = std.fs.openFileAbsolute(path, .{}) catch continue;
             defer file.close();
 
-            var lease = loadLease(self.allocator, file) catch continue;
+            var lease = loadLease(self.allocator, file) catch {
+                std.fs.deleteFileAbsolute(path) catch continue;
+                removed += 1;
+                continue;
+            };
             defer lease.deinit(self.allocator);
 
             const expected_hash = lease_mod.RuntimeLease.computeContentHash(self.allocator, lease) catch continue;
@@ -370,7 +384,62 @@ test "LeaseStore rejects mismatched sender context at lookup path" {
 
     try writeLeaseFile(testing.allocator, path, lease_b.toRecord());
 
-    try testing.expectError(error.InvalidLeaseKey, store.load(testing.allocator, lease_a.key(), std.time.milliTimestamp()));
+    const loaded = try store.load(testing.allocator, lease_a.key(), std.time.milliTimestamp());
+    try testing.expect(loaded == null);
+    try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
+}
+
+test "LeaseStore.load self-heals malformed lease file" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    const key = lease_mod.RuntimeLeaseKey{
+        .sender_user_id = "@alice:example.com",
+        .sender_device_id = "device-a",
+        .agent_id = "agent-a",
+    };
+
+    const path = try leasePath(testing.allocator, lease_dir, key);
+    defer testing.allocator.free(path);
+    try writeRawFile(path, "{not-json}\n");
+
+    const loaded = try store.load(testing.allocator, key, std.time.milliTimestamp());
+    try testing.expect(loaded == null);
+    try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
+}
+
+test "LeaseStore.load self-heals schema-invalid lease file" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    const key = lease_mod.RuntimeLeaseKey{
+        .sender_user_id = "@alice:example.com",
+        .sender_device_id = "device-a",
+        .agent_id = "agent-a",
+    };
+
+    const path = try leasePath(testing.allocator, lease_dir, key);
+    defer testing.allocator.free(path);
+    try writeRawFile(path,
+        \\{"sender_user_id":"@alice:example.com","sender_device_id":"device-a","agent_id":"agent-a","provider":"openai"}
+    );
+
+    const loaded = try store.load(testing.allocator, key, std.time.milliTimestamp());
+    try testing.expect(loaded == null);
     try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
 }
 
@@ -408,6 +477,58 @@ test "LeaseStore prunes stale hash-version records" {
     const path = try leasePath(testing.allocator, lease_dir, lease.key());
     defer testing.allocator.free(path);
     try writeLeaseFile(testing.allocator, path, lease.toRecord());
+
+    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
+    try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
+}
+
+test "LeaseStore.pruneExpired removes malformed lease file" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    const key = lease_mod.RuntimeLeaseKey{
+        .sender_user_id = "@alice:example.com",
+        .sender_device_id = "device-a",
+        .agent_id = "agent-a",
+    };
+
+    const path = try leasePath(testing.allocator, lease_dir, key);
+    defer testing.allocator.free(path);
+    try writeRawFile(path, "{not-json}\n");
+
+    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
+    try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
+}
+
+test "LeaseStore.pruneExpired removes schema-invalid lease file" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    const key = lease_mod.RuntimeLeaseKey{
+        .sender_user_id = "@alice:example.com",
+        .sender_device_id = "device-a",
+        .agent_id = "agent-a",
+    };
+
+    const path = try leasePath(testing.allocator, lease_dir, key);
+    defer testing.allocator.free(path);
+    try writeRawFile(path,
+        \\{"sender_user_id":"@alice:example.com","sender_device_id":"device-a","agent_id":"agent-a","provider":"openai"}
+    );
 
     try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
     try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
