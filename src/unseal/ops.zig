@@ -1026,6 +1026,77 @@ test "ops runtime-readiness command reports ready for fresh healthy sync state" 
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
+// Regression: runtime-readiness must stay local-store-only even if the homeserver
+// value would make any accidental Matrix network access fail fast.
+test "ops runtime-readiness command stays local on unreachable homeserver" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://127.0.0.1:9"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    var store = try openStoreForCredentials(std.testing.allocator, creds_path);
+    defer store.close();
+    try store.recordSyncSuccess();
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(
+        std.testing.allocator,
+        &.{"runtime-readiness"},
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: ready"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "rollout_gate: pass"));
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
 test "ops runtime-readiness command reports not-ready when sync has never succeeded" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1158,6 +1229,76 @@ test "ops runtime-readiness command reports degraded on recent sync failure" {
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: degraded"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "rollout_gate: block"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "last_sync_failure_error_name: TestSyncFailure"));
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+// Regression: readiness must remain a local-store-only read path even when the
+// profile points at a homeserver that would fail if Matrix transport were used.
+test "ops runtime-readiness command stays local with unreachable homeserver" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://127.0.0.1:9"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    var store = try openStoreForCredentials(std.testing.allocator, creds_path);
+    defer store.close();
+    try store.recordSyncSuccess();
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(
+        std.testing.allocator,
+        &.{"runtime-readiness"},
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: ready"));
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 

@@ -86,6 +86,22 @@ freshness.
   timestamps or failure counters
 - **AND** the runtime does not query Matrix remotely as part of that read path
 
+#### Scenario: Stale success is distinct from a failure
+
+- **GIVEN** the last sync succeeded but the success is older than the freshness
+  guardrail window and no sync failure is recorded
+- **WHEN** readiness diagnostics are requested
+- **THEN** the runtime reports `stale`
+- **AND** it does not collapse that stale state into a generic failure signal
+
+#### Scenario: Future success timestamps stay blocked
+
+- **GIVEN** the persisted last sync success timestamp is ahead of the local
+  clock
+- **WHEN** readiness diagnostics are requested
+- **THEN** the runtime does not report `ready`
+- **AND** it does not mark the rollout gate as passing
+
 ### Requirement: Persisted State Supports Restart Recovery
 
 The system SHALL persist enough Matrix runtime state for correct restart

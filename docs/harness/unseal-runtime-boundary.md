@@ -148,6 +148,8 @@ read command
 readiness command
     -> immediate local database read
     -> derives rollout/readiness from persisted sync health and freshness
+    -> keeps stale freshness separate from failure markers
+    -> treats future timestamps as not ready
     -> does not query Matrix directly
 ```
 
