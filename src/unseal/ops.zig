@@ -40,6 +40,7 @@ pub const Command = union(enum) {
         txn_id: []const u8,
         messages_json: []const u8,
     },
+    runtime_health,
     request_config: struct {
         selector: []const u8,
         reason: ?[]const u8,
@@ -101,6 +102,10 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
             .messages_json = args[3],
         } } };
     }
+    if (std.mem.eql(u8, cmd, "runtime-health")) {
+        if (args.len != 1) return error.InvalidArguments;
+        return .{ .command = .runtime_health };
+    }
     if (std.mem.eql(u8, cmd, "request-config")) {
         if (args.len < 2 or args.len > 3) return error.InvalidArguments;
         return .{ .command = .{ .request_config = .{
@@ -159,6 +164,41 @@ fn writeSyncStatus(writer: anytype, status: runtime_read_mod.SyncStatus) !void {
     } else {
         try writer.writeAll("sync_age_ms\t<unknown>\n");
     }
+}
+
+fn writeRuntimeHealth(writer: anytype, health: runtime_read_mod.MatrixRuntimeHealth) !void {
+    const status = switch (health.state) {
+        .unknown => "unknown",
+        .healthy => "healthy",
+        .degraded => "degraded",
+    };
+    try writer.print("status: {s}\n", .{status});
+    if (health.last_sync_success_at) |value| {
+        try writer.print("last_sync_success_at: {d}\n", .{value});
+    }
+    if (health.last_sync_failure_at) |value| {
+        try writer.print("last_sync_failure_at: {d}\n", .{value});
+    }
+    if (health.failure_error_name) |value| {
+        try writer.print("last_sync_failure_error_name: {s}\n", .{value});
+    }
+    if (health.failure_error_message) |value| {
+        try writer.print("last_sync_failure_error_message: {s}\n", .{value});
+    }
+    try writer.print("consecutive_sync_failures: {d}\n", .{health.consecutive_sync_failures});
+}
+
+fn renderRuntimeHealthForCredentialsPath(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    writer: anytype,
+) !void {
+    var store = try openStoreForCredentials(allocator, creds_path);
+    defer store.close();
+
+    const health = try runtime_read_mod.readMatrixRuntimeHealth(&store, allocator);
+    defer health.deinit(allocator);
+    try writeRuntimeHealth(writer, health);
 }
 
 pub fn sendRoomEvent(
@@ -279,6 +319,9 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             }
             try writeRoomHistory(out, events);
         },
+        .runtime_health => {
+            try renderRuntimeHealthForCredentialsPath(allocator, creds_path, out);
+        },
         .send_room => |send_room| {
             var ops_client = try loadOpsClient(allocator, creds_path);
             defer ops_client.deinit(allocator);
@@ -385,6 +428,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  unseal ops send-room <room-id> <event-type> <content-json>
         \\  unseal ops send-to-device <target-user-id> <target-device-id|*> <event-type> <content-json>
         \\  unseal ops send-to-device-raw <event-type> <txn-id> <messages-json>
+        \\  unseal ops runtime-health
         \\  unseal ops request-config <agent-selector> [reason]
         \\
     );
@@ -449,11 +493,20 @@ fn matrixDbPath(allocator: std.mem.Allocator, creds_path: []const u8) ![]u8 {
 
 fn openStoreForCredentials(allocator: std.mem.Allocator, creds_path: []const u8) !store_mod.MatrixStore {
     std.debug.assert(build_options.enable_sqlite);
-    const db_path = try matrixDbPath(allocator, creds_path);
-    defer allocator.free(db_path);
-    const db_dir = std.fs.path.dirname(db_path) orelse ".";
-    try std.fs.cwd().makePath(db_dir);
-    return store_mod.MatrixStore.open(allocator, db_path);
+    var creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
+    defer creds.deinit(allocator);
+    return unseal_setup.openMatrixStoreForCredentials(
+        allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+}
+
+fn absolutePathExists(path: []const u8) bool {
+    std.fs.accessAbsolute(path, .{}) catch return false;
+    return true;
 }
 
 fn extractServerName(user_id: []const u8) []const u8 {
@@ -477,6 +530,14 @@ test "parseCli parses sync-status with no arguments" {
     const parsed = try parseCli(&.{"sync-status"});
     switch (parsed.command) {
         .sync_status => {},
+        else => return error.UnexpectedCommand,
+    }
+}
+
+test "parseCli parses runtime-health with no arguments" {
+    const parsed = try parseCli(&.{"runtime-health"});
+    switch (parsed.command) {
+        .runtime_health => {},
         else => return error.UnexpectedCommand,
     }
 }
@@ -739,6 +800,85 @@ test "openStoreForCredentials creates the profile-scoped Matrix store on first a
     }
     try std.testing.expectEqual(@as(usize, 1), profile_rooms.len);
     try std.testing.expectEqualStrings("!profile:hs", profile_rooms[0].room_id);
+}
+
+test "ops runtime-health migrates a legacy matrix db without Matrix client access" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const flat_db_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "matrix.db" });
+    defer std.testing.allocator.free(flat_db_path);
+    {
+        var store = try store_mod.MatrixStore.open(std.testing.allocator, flat_db_path);
+        defer store.close();
+        try store.recordSyncSuccess();
+    }
+
+    const profile_db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(profile_db_path);
+    try std.testing.expect(!absolutePathExists(profile_db_path));
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(std.testing.allocator, &.{"runtime-health"}, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "status: healthy"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "last_sync_success_at:"));
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    try std.testing.expect(absolutePathExists(profile_db_path));
 }
 
 const CaptureState = struct {

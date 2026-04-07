@@ -655,11 +655,29 @@ pub const MatrixDaemon = struct {
                 if (consecutive_sync_failures == 1 or consecutive_sync_failures % 20 == 0) {
                     log.warn("syncOnce failed: {} (consecutive_failures={d})", .{ err, consecutive_sync_failures });
                 }
+                self.recordSyncFailure(err);
                 std.Thread.sleep(100 * std.time.ns_per_ms);
                 continue;
             };
             consecutive_sync_failures = 0;
+            self.recordSyncSuccess();
         }
+    }
+
+    fn recordSyncSuccess(self: *MatrixDaemon) void {
+        self.store.recordSyncSuccess() catch |err| {
+            log.warn("failed to persist sync success marker: {}", .{err});
+        };
+    }
+
+    fn recordSyncFailure(self: *MatrixDaemon, err: anyerror) void {
+        const error_name = @errorName(err);
+        var error_message_buf: [128]u8 = undefined;
+        const error_message = std.fmt.bufPrint(&error_message_buf, "syncOnce: {s}", .{error_name}) catch error_name;
+
+        self.store.recordSyncFailure(error_name, error_message) catch |record_err| {
+            log.warn("failed to persist sync failure marker: {}", .{record_err});
+        };
     }
 
     pub fn syncOnce(self: *MatrixDaemon, allocator: std.mem.Allocator) !void {
@@ -2123,6 +2141,14 @@ test "MatrixDaemon.run retries transient sync failures and eventually stops afte
     const sync_token = (try test_store.store.getSyncToken(std.testing.allocator)).?;
     defer std.testing.allocator.free(sync_token);
     try std.testing.expectEqualStrings("s-retry", sync_token);
+
+    const health = try test_store.store.loadSyncHealth(std.testing.allocator);
+    defer health.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 0), health.consecutive_failures);
+    try std.testing.expect(health.failure_error_name == null);
+    try std.testing.expect(health.failure_error_message == null);
+    try std.testing.expect(health.last_success_at != null);
+    try std.testing.expect(health.last_failure_at == null);
 }
 
 test "MatrixDaemon.syncOnce replayed joined-room batch keeps a single room-event history row" {
