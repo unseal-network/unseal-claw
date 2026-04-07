@@ -375,14 +375,17 @@ pub const LeaseStore = struct {
             const file = std.fs.openFileAbsolute(path, .{}) catch continue;
             defer file.close();
 
-            var lease = loadLease(self.allocator, file) catch {
-                std.fs.deleteFileAbsolute(path) catch continue;
-                removed += 1;
-                continue;
+            var lease = loadLease(self.allocator, file) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {
+                    std.fs.deleteFileAbsolute(path) catch continue;
+                    removed += 1;
+                    continue;
+                },
             };
             defer lease.deinit(self.allocator);
 
-            const expected_hash = lease_mod.RuntimeLease.computeContentHash(self.allocator, lease) catch continue;
+            const expected_hash = lease_mod.RuntimeLease.computeContentHash(self.allocator, lease) catch |err| return err;
             defer self.allocator.free(expected_hash);
             if (!std.mem.eql(u8, expected_hash, lease.content_hash)) {
                 std.fs.deleteFileAbsolute(path) catch continue;
@@ -502,6 +505,68 @@ test "LeaseStore prunes expired lease entries" {
     var loaded = try store.load(testing.allocator, lease.key(), std.time.milliTimestamp());
     defer if (loaded) |*value| value.deinit(testing.allocator);
     try testing.expect(loaded == null);
+}
+
+fn pruneExpiredPreservesLeaseOnOomAtFailIndex(fail_index: usize) !bool {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var lease = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+        .sts = null,
+        .assigned_at_ms = 100,
+        .expires_at_ms = std.time.milliTimestamp() - 1,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer lease.deinit(testing.allocator);
+
+    const path = try leasePath(testing.allocator, lease_dir, lease.key());
+    defer testing.allocator.free(path);
+    _ = try store.save(lease);
+
+    const original_allocator = store.allocator;
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+    store.allocator = failing.allocator();
+    defer store.allocator = original_allocator;
+
+    const pruned = store.pruneExpired(std.time.milliTimestamp()) catch |err| switch (err) {
+        error.OutOfMemory => {
+            try std.fs.accessAbsolute(path, .{});
+            return true;
+        },
+        else => return err,
+    };
+
+    _ = pruned;
+    return false;
+}
+
+test "LeaseStore.pruneExpired preserves lease files on OOM" {
+    const testing = std.testing;
+
+    var saw_oom = false;
+    for (0..16) |fail_index| {
+        if (try pruneExpiredPreservesLeaseOnOomAtFailIndex(fail_index)) {
+            saw_oom = true;
+            break;
+        }
+    }
+
+    try testing.expect(saw_oom);
 }
 
 test "LeaseStore.loadActiveForSender chooses freshest matching lease" {

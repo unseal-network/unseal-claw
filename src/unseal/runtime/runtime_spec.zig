@@ -83,7 +83,8 @@ pub const RuntimeSpec = struct {
 
     pub fn computeIdentityHash(self: RuntimeSpec, allocator: std.mem.Allocator) ![]u8 {
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        hasher.update("unseal.runtime.spec.v1");
+        hasher.update("unseal.runtime.spec.v2");
+        updateBytes(&hasher, self.agent_id);
         updateBytes(&hasher, self.provider);
         updateBytes(&hasher, self.model);
         updateBytes(&hasher, self.api_key);
@@ -97,7 +98,8 @@ pub const RuntimeSpec = struct {
     }
 
     pub fn eql(self: RuntimeSpec, other: RuntimeSpec) bool {
-        return std.mem.eql(u8, self.provider, other.provider) and
+        return std.mem.eql(u8, self.agent_id, other.agent_id) and
+            std.mem.eql(u8, self.provider, other.provider) and
             std.mem.eql(u8, self.model, other.model) and
             std.mem.eql(u8, self.api_key, other.api_key) and
             std.mem.eql(u8, self.base_url orelse "", other.base_url orelse "") and
@@ -194,7 +196,7 @@ test "RuntimeSpec identity changes on behavior fields" {
     try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
 }
 
-test "RuntimeSpec identity ignores agent id changes when behavior matches" {
+test "RuntimeSpec identity isolates agent id changes when behavior matches" {
     const testing = std.testing;
 
     var lease_a = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
@@ -215,8 +217,8 @@ test "RuntimeSpec identity ignores agent id changes when behavior matches" {
     const hash_b = try spec_b.computeIdentityHash(testing.allocator);
     defer testing.allocator.free(hash_b);
 
-    try testing.expectEqualStrings(hash_a, hash_b);
-    try testing.expect(spec_a.eql(spec_b));
+    try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
+    try testing.expect(!spec_a.eql(spec_b));
 }
 
 test "RuntimeSpec fromLease releases partial allocations on failure" {
