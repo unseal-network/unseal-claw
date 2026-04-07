@@ -69,7 +69,6 @@ pub const RuntimeSpec = struct {
     pub fn computeIdentityHash(self: RuntimeSpec, allocator: std.mem.Allocator) ![]u8 {
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         hasher.update("unseal.runtime.spec.v1");
-        updateBytes(&hasher, self.agent_id);
         updateBytes(&hasher, self.provider);
         updateBytes(&hasher, self.model);
         updateBytes(&hasher, self.api_key);
@@ -83,8 +82,7 @@ pub const RuntimeSpec = struct {
     }
 
     pub fn eql(self: RuntimeSpec, other: RuntimeSpec) bool {
-        return std.mem.eql(u8, self.agent_id, other.agent_id) and
-            std.mem.eql(u8, self.provider, other.provider) and
+        return std.mem.eql(u8, self.provider, other.provider) and
             std.mem.eql(u8, self.model, other.model) and
             std.mem.eql(u8, self.api_key, other.api_key) and
             std.mem.eql(u8, self.base_url orelse "", other.base_url orelse "") and
@@ -156,4 +154,29 @@ test "RuntimeSpec identity changes on behavior fields" {
     defer testing.allocator.free(hash_b);
 
     try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
+}
+
+test "RuntimeSpec identity ignores agent id changes when behavior matches" {
+    const testing = std.testing;
+
+    var lease_a = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
+    defer lease_a.deinit(testing.allocator);
+    var lease_b = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
+    defer lease_b.deinit(testing.allocator);
+
+    testing.allocator.free(lease_b.agent_id);
+    lease_b.agent_id = try testing.allocator.dupe(u8, "agent-b");
+
+    var spec_a = try RuntimeSpec.fromLease(testing.allocator, lease_a);
+    defer spec_a.deinit(testing.allocator);
+    var spec_b = try RuntimeSpec.fromLease(testing.allocator, lease_b);
+    defer spec_b.deinit(testing.allocator);
+
+    const hash_a = try spec_a.computeIdentityHash(testing.allocator);
+    defer testing.allocator.free(hash_a);
+    const hash_b = try spec_b.computeIdentityHash(testing.allocator);
+    defer testing.allocator.free(hash_b);
+
+    try testing.expectEqualStrings(hash_a, hash_b);
+    try testing.expect(spec_a.eql(spec_b));
 }

@@ -55,8 +55,6 @@ pub const ExecutionRequest = struct {
     mode: ExecutionMode,
     room_id: ?[]u8,
     thread_id: ?[]u8,
-    transport_event_type: ?[]u8,
-    transport_payload_json: ?[]u8,
     payload: RequestPayload,
 
     pub fn deinit(self: *ExecutionRequest, allocator: std.mem.Allocator) void {
@@ -65,8 +63,6 @@ pub const ExecutionRequest = struct {
         allocator.free(self.agent_id);
         freeOptional(allocator, self.room_id);
         freeOptional(allocator, self.thread_id);
-        freeOptional(allocator, self.transport_event_type);
-        freeOptional(allocator, self.transport_payload_json);
         self.payload.deinit(allocator);
     }
 
@@ -125,14 +121,12 @@ pub const ExecutionRequest = struct {
             .mode = self.mode,
             .room_id = try dupeOptional(allocator, self.room_id),
             .thread_id = try dupeOptional(allocator, self.thread_id),
-            .transport_event_type = try dupeOptional(allocator, self.transport_event_type),
-            .transport_payload_json = try dupeOptional(allocator, self.transport_payload_json),
             .payload = payload,
         };
     }
 };
 
-test "ExecutionRequest clone preserves transport-neutral room bindings and passthrough payload" {
+test "ExecutionRequest clone preserves only canonical execution facts" {
     const testing = std.testing;
 
     var request = ExecutionRequest{
@@ -142,8 +136,6 @@ test "ExecutionRequest clone preserves transport-neutral room bindings and passt
         .mode = .tool_call,
         .room_id = try testing.allocator.dupe(u8, "!room:test"),
         .thread_id = try testing.allocator.dupe(u8, "$thread"),
-        .transport_event_type = try testing.allocator.dupe(u8, "m.room.message"),
-        .transport_payload_json = try testing.allocator.dupe(u8, "{\"msgtype\":\"m.text\",\"body\":\"hi\"}"),
         .payload = .{
             .tool_call = .{
                 .call_id = try testing.allocator.dupe(u8, "call-1"),
@@ -157,6 +149,7 @@ test "ExecutionRequest clone preserves transport-neutral room bindings and passt
     var cloned = try request.clone(testing.allocator);
     defer cloned.deinit(testing.allocator);
 
-    try testing.expectEqualStrings("m.room.message", cloned.transport_event_type.?);
-    try testing.expectEqualStrings("{\"msgtype\":\"m.text\",\"body\":\"hi\"}", cloned.transport_payload_json.?);
+    try testing.expectEqualStrings("!room:test", cloned.room_id.?);
+    try testing.expectEqualStrings("$thread", cloned.thread_id.?);
+    try testing.expectEqualStrings("agent-a", cloned.agent_id);
 }

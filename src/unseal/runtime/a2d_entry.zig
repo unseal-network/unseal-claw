@@ -28,13 +28,13 @@ fn roomIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol.D2DPayl
     return null;
 }
 
-fn eventTypeFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol.D2DPayload) !?[]u8 {
-    if (payload) |value| return try allocator.dupe(u8, value.event_type);
-    return null;
-}
-
-fn contentJsonFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol.D2DPayload) !?[]u8 {
-    if (payload) |value| return try allocator.dupe(u8, value.content_json);
+fn transportContextFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol.D2DPayload) !?A2DTransportContext {
+    if (payload) |value| {
+        return .{
+            .event_type = try allocator.dupe(u8, value.event_type),
+            .content_json = try allocator.dupe(u8, value.content_json),
+        };
+    }
     return null;
 }
 
@@ -75,8 +75,6 @@ fn executionRequestFromTaskExecute(
         .mode = .conversational_turn,
         .room_id = try roomIdFromD2DPayload(allocator, content.d2d_payload),
         .thread_id = try deriveThreadIdFromD2DPayload(allocator, content.d2d_payload),
-        .transport_event_type = try eventTypeFromD2DPayload(allocator, content.d2d_payload),
-        .transport_payload_json = try contentJsonFromD2DPayload(allocator, content.d2d_payload),
         .payload = .{
             .conversational_turn = .{
                 .task_id = try dupeOptional(allocator, content.task_id),
@@ -102,8 +100,6 @@ fn executionRequestFromToolExecute(
         .mode = .tool_call,
         .room_id = try roomIdFromD2DPayload(allocator, content.d2d_payload),
         .thread_id = try deriveThreadIdFromD2DPayload(allocator, content.d2d_payload),
-        .transport_event_type = try eventTypeFromD2DPayload(allocator, content.d2d_payload),
-        .transport_payload_json = try contentJsonFromD2DPayload(allocator, content.d2d_payload),
         .payload = .{
             .tool_call = .{
                 .call_id = try allocator.dupe(u8, content.call_id),
@@ -155,13 +151,25 @@ pub const LeaseAssignedOutcome = struct {
     }
 };
 
+pub const A2DTransportContext = struct {
+    event_type: []u8,
+    content_json: []u8,
+
+    pub fn deinit(self: *A2DTransportContext, allocator: std.mem.Allocator) void {
+        allocator.free(self.event_type);
+        allocator.free(self.content_json);
+    }
+};
+
 pub const ExecutionOutcome = struct {
     runtime_spec: runtime_spec_mod.RuntimeSpec,
     execution_request: execution_request_mod.ExecutionRequest,
+    transport_context: ?A2DTransportContext,
 
     pub fn deinit(self: *ExecutionOutcome, allocator: std.mem.Allocator) void {
         self.runtime_spec.deinit(allocator);
         self.execution_request.deinit(allocator);
+        if (self.transport_context) |*value| value.deinit(allocator);
     }
 };
 
@@ -244,6 +252,8 @@ pub const A2DEntry = struct {
 
                 var runtime_spec = try runtime_spec_mod.RuntimeSpec.fromLease(allocator, lease);
                 errdefer runtime_spec.deinit(allocator);
+                var transport_context = try transportContextFromD2DPayload(allocator, content.d2d_payload);
+                errdefer if (transport_context) |*value| value.deinit(allocator);
                 var request = try executionRequestFromTaskExecute(
                     allocator,
                     sender,
@@ -256,6 +266,7 @@ pub const A2DEntry = struct {
                     .execution_ready = .{
                         .runtime_spec = runtime_spec,
                         .execution_request = request,
+                        .transport_context = transport_context,
                     },
                 };
             },
@@ -278,6 +289,8 @@ pub const A2DEntry = struct {
 
                 var runtime_spec = try runtime_spec_mod.RuntimeSpec.fromLease(allocator, lease);
                 errdefer runtime_spec.deinit(allocator);
+                var transport_context = try transportContextFromD2DPayload(allocator, content.d2d_payload);
+                errdefer if (transport_context) |*value| value.deinit(allocator);
                 var request = try executionRequestFromToolExecute(
                     allocator,
                     sender,
@@ -290,6 +303,7 @@ pub const A2DEntry = struct {
                     .execution_ready = .{
                         .runtime_spec = runtime_spec,
                         .execution_request = request,
+                        .transport_context = transport_context,
                     },
                 };
             },
@@ -491,8 +505,9 @@ test "task.execute derives thread binding from d2d payload in A2D entry" {
         .execution_ready => |value| {
             try testing.expectEqualStrings("!room:test", value.execution_request.room_id.?);
             try testing.expectEqualStrings("$thread", value.execution_request.thread_id.?);
-            try testing.expectEqualStrings("m.room.message", value.execution_request.transport_event_type.?);
-            try testing.expect(std.mem.indexOf(u8, value.execution_request.transport_payload_json.?, "\"body\":\"hi\"") != null);
+            try testing.expect(value.transport_context != null);
+            try testing.expectEqualStrings("m.room.message", value.transport_context.?.event_type);
+            try testing.expect(std.mem.indexOf(u8, value.transport_context.?.content_json, "\"body\":\"hi\"") != null);
         },
         else => return error.UnexpectedOutcome,
     }
