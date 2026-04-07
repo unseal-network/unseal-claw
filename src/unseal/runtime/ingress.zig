@@ -174,6 +174,8 @@ pub const IngressRuntime = struct {
             .channel = undefined,
             .dispatch = undefined,
         };
+        errdefer self.config.deinit();
+        errdefer self.session.deinit();
 
         self.dispatch = TaskDispatchAdapter.init(&self.config);
         const unseal_config = self.config.channels.unsealPrimary() orelse return error.MissingUnsealChannel;
@@ -226,7 +228,10 @@ test "IngressRuntime attaches live Matrix handler and dispatches task.execute" {
     const allocator = std.testing.allocator;
     var state = TestTransportState{};
     test_transport_state = &state;
-    defer test_transport_state = null;
+    defer {
+        state.deinit(allocator);
+        test_transport_state = null;
+    }
 
     const tmp_dir = "/tmp/nullclaw-unseal-runtime";
     const config = yc.config.Config{
@@ -282,7 +287,10 @@ test "IngressRuntime uses the live Matrix client for context requests" {
     const allocator = std.testing.allocator;
     var state = TestTransportState{};
     test_transport_state = &state;
-    defer test_transport_state = null;
+    defer {
+        state.deinit(allocator);
+        test_transport_state = null;
+    }
 
     const config = yc.config.Config{
         .workspace_dir = "/tmp/nullclaw-unseal-runtime",
@@ -359,6 +367,91 @@ test "IngressRuntime.initFromLogin overlays live identity for first-task approva
     try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/sendToDevice/io.unseal.d2d/") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.last_body.?, "@me:hs.example") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.last_body.?, "\"request_id\"") != null);
+}
+
+test "IngressRuntime.attach releases owned config and session when unseal channel is missing" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    const arena_ptr = try allocator.create(std.heap.ArenaAllocator);
+    arena_ptr.* = std.heap.ArenaAllocator.init(allocator);
+    const arena = arena_ptr.allocator();
+
+    const config = yc.config.Config{
+        .workspace_dir = try arena.dupe(u8, tmp_path),
+        .config_path = try std.fs.path.join(arena, &.{ tmp_path, "config.json" }),
+        .allocator = arena,
+        .arena = arena_ptr,
+        .channels = .{ .unseal = &.{} },
+    };
+
+    const session = try setup_mod.startMatrixRuntimeSession(
+        allocator,
+        testTransport,
+        "https://hs.example",
+        "tok",
+        "DEV",
+        "@me:hs.example",
+        creds_path,
+    );
+
+    try std.testing.expectError(error.MissingUnsealChannel, IngressRuntime.attach(allocator, config, session));
+}
+
+test "IngressRuntime.attach releases owned config and session when handler registration fails" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    const arena_ptr = try allocator.create(std.heap.ArenaAllocator);
+    arena_ptr.* = std.heap.ArenaAllocator.init(allocator);
+    const arena = arena_ptr.allocator();
+
+    const unseal_entry = yc.config.UnsealConfig{
+        .account_id = try arena.dupe(u8, "default"),
+        .homeserver = try arena.dupe(u8, "https://hs.example"),
+        .device_id = try arena.dupe(u8, "DEV"),
+        .user_id = try arena.dupe(u8, "@me:hs.example"),
+        .credentials_path = try arena.dupe(u8, creds_path),
+        .approval_mode = try arena.dupe(u8, "off"),
+    };
+    const unseal_slice = try arena.dupe(yc.config.UnsealConfig, &.{unseal_entry});
+
+    const config = yc.config.Config{
+        .workspace_dir = try arena.dupe(u8, tmp_path),
+        .config_path = try std.fs.path.join(arena, &.{ tmp_path, "config.json" }),
+        .allocator = arena,
+        .arena = arena_ptr,
+        .channels = .{ .unseal = unseal_slice },
+    };
+
+    var session = try setup_mod.startMatrixRuntimeSession(
+        allocator,
+        testTransport,
+        "https://hs.example",
+        "tok",
+        "DEV",
+        "@me:hs.example",
+        creds_path,
+    );
+
+    var failing_allocator_state = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    session.daemon().allocator = failing_allocator_state.allocator();
+
+    try std.testing.expectError(error.OutOfMemory, IngressRuntime.attach(allocator, config, session));
 }
 
 test "TaskDispatchAdapter.buildOwnedRequest keeps provider override memory alive after return" {
