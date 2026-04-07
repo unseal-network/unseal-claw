@@ -15,6 +15,18 @@ const log = std.log.scoped(.unseal_runtime);
 const DEFAULT_SYSTEM_PROMPT =
     "You are a local runtime executor for a verified cloud-agent task. Execute the task with the available tools and return the result concisely.";
 
+fn applyLiveMatrixIdentity(
+    channel: *channel_mod.UnsealChannel,
+    device_id: []const u8,
+    user_id: []const u8,
+) void {
+    // Compatibility: config_bridge intentionally leaves runtime identity blank,
+    // so the production ingress path must overlay the live Matrix identity that
+    // first-task approval and local reply routing already depend on.
+    channel.device_id = device_id;
+    channel.user_id = user_id;
+}
+
 fn providerEntryToConfig(entry: anytype) config_types.ProviderEntry {
     return .{
         .name = entry.provider,
@@ -193,11 +205,13 @@ pub const IngressRuntime = struct {
             user_id,
             creds_path,
         );
-        return attach(allocator, config, session) catch |err| {
+        var runtime = attach(allocator, config, session) catch |err| {
             session.deinit();
             config.deinit();
             return err;
         };
+        applyLiveMatrixIdentity(&runtime.channel, device_id, user_id);
+        return runtime;
     }
 
     pub fn deinit(self: *IngressRuntime) void {
@@ -313,6 +327,38 @@ test "IngressRuntime uses the live Matrix client for context requests" {
     try std.testing.expectEqualStrings("PUT", state.last_method.?);
     try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/sendToDevice/io.unseal.a2d/") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.last_body.?, "@me:hs.example") != null);
+}
+
+test "IngressRuntime.initFromLogin overlays live identity for first-task approval compatibility" {
+    const allocator = std.testing.allocator;
+    var state = TestTransportState{};
+    test_transport_state = &state;
+    defer {
+        state.deinit(allocator);
+        test_transport_state = null;
+    }
+
+    var runtime = try IngressRuntime.initFromLogin(
+        allocator,
+        "https://hs.example",
+        "/tmp/nullclaw-unseal-runtime/credentials.json",
+        testTransport,
+        "tok",
+        "DEV",
+        "@me:hs.example",
+    );
+    defer runtime.deinit();
+
+    try std.testing.expectEqualStrings("DEV", runtime.channel.device_id);
+    try std.testing.expectEqualStrings("@me:hs.example", runtime.channel.user_id);
+    try std.testing.expectEqualStrings("first_task", runtime.channel.approval_mode);
+
+    try runtime.sessionPtr().daemon().syncOnce(allocator);
+
+    try std.testing.expectEqualStrings("PUT", state.last_method.?);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/sendToDevice/io.unseal.d2d/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_body.?, "@me:hs.example") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_body.?, "\"request_id\"") != null);
 }
 
 test "TaskDispatchAdapter.buildOwnedRequest keeps provider override memory alive after return" {
