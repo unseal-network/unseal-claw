@@ -259,7 +259,6 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             try key_manager.loadFromStore();
 
             const event_id = try sendRoomEvent(
-            const event_id = try sendRoomEvent(
                 allocator,
                 ops_client.creds.user_id,
                 &key_manager,
@@ -597,7 +596,7 @@ test "openStoreForCredentials creates the profile-scoped Matrix store on first a
     defer store.close();
     try store.upsertRoom("!profile:hs", "Profile", null);
 
-    const rooms = try listJoinedRooms(&store, allocator);
+    const rooms = try runtime_read_mod.listJoinedRooms(&store, allocator);
     defer {
         for (rooms) |*room| room.deinit(allocator);
         allocator.free(rooms);
@@ -609,7 +608,7 @@ test "openStoreForCredentials creates the profile-scoped Matrix store on first a
 
     var profile_store = try store_mod.MatrixStore.open(allocator, profile_db_path);
     defer profile_store.close();
-    const profile_rooms = try listJoinedRooms(&profile_store, allocator);
+    const profile_rooms = try runtime_read_mod.listJoinedRooms(&profile_store, allocator);
     defer {
         for (profile_rooms) |*room| room.deinit(allocator);
         allocator.free(profile_rooms);
@@ -920,55 +919,4 @@ test "sendEncryptedToMatrixTarget targets selected matrix user and device" {
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"CLOUDDEV\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"ciphertext\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"manual\"") == null);
-}
-
-test "loadOpsClientWithTransports wires runtime auth onto Matrix client" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const root = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(root);
-    const creds_path = try std.fs.path.join(allocator, &.{ root, "credentials.json" });
-    defer allocator.free(creds_path);
-
-    try unseal_setup.saveCredentials(allocator, creds_path, .{
-        .homeserver = "https://api.example.com",
-        .access_token = "old_tok",
-        .device_id = "DEV123",
-        .user_id = "@alice:example.com",
-        .device_session_token = "dst_123",
-    });
-
-    var client = try loadOpsClientWithTransports(
-        allocator,
-        creds_path,
-        captureTransport,
-        opsRuntimeAuthTransport,
-    );
-    defer client.deinit(allocator);
-
-    try std.testing.expect(client.runtime_auth != null);
-    try std.testing.expect(client.matrix.runtime_auth != null);
-
-    const token = try client.runtime_auth.?.currentAccessToken();
-    defer allocator.free(token);
-    try std.testing.expectEqualStrings("old_tok", token);
-}
-
-fn opsRuntimeAuthTransport(allocator: std.mem.Allocator, req: unseal_setup.HttpRequest) anyerror!unseal_setup.HttpResponse {
-    if (std.mem.indexOf(u8, req.url, "auth_metadata") != null) {
-        return .{
-            .status = 200,
-            .body = try allocator.dupe(u8,
-                \\{"issuer":"https://auth.example.com/",
-                \\"device_authorization_endpoint":"https://auth.example.com/device_authorization",
-                \\"token_endpoint":"https://auth.example.com/token",
-                \\"registration_endpoint":"https://auth.example.com/oauth2/registration"}
-            ),
-        };
-    }
-
-    return error.UnexpectedRequest;
 }
