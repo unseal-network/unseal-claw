@@ -210,9 +210,45 @@ fn clientRegPath(allocator: std.mem.Allocator, creds_path: []const u8) ![]u8 {
     return std.fs.path.join(allocator, &.{ dir, "unseal_client.json" });
 }
 
-fn matrixDbPath(allocator: std.mem.Allocator, credentials_path: []const u8) ![]u8 {
+fn encodePathComponentHex(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
+    const encoded = try allocator.alloc(u8, value.len * 2);
+    errdefer allocator.free(encoded);
+
+    const digits = "0123456789abcdef";
+    for (value, 0..) |ch, i| {
+        encoded[i * 2] = digits[ch >> 4];
+        encoded[i * 2 + 1] = digits[ch & 0x0f];
+    }
+
+    return encoded;
+}
+
+/// Derive a profile-scoped Matrix runtime DB path under the credentials dir.
+/// The raw profile tuple is hex-encoded so the result is filesystem-safe and
+/// stable across restarts.
+fn matrixDbPath(
+    allocator: std.mem.Allocator,
+    homeserver: []const u8,
+    user_id: []const u8,
+    device_id: []const u8,
+    credentials_path: []const u8,
+) ![]u8 {
     const dir = std.fs.path.dirname(credentials_path) orelse ".";
-    return std.fs.path.join(allocator, &.{ dir, "matrix.db" });
+
+    const homeserver_component = try encodePathComponentHex(allocator, homeserver);
+    defer allocator.free(homeserver_component);
+    const user_id_component = try encodePathComponentHex(allocator, user_id);
+    defer allocator.free(user_id_component);
+    const device_id_component = try encodePathComponentHex(allocator, device_id);
+    defer allocator.free(device_id_component);
+
+    const profile_dir = try std.fs.path.join(
+        allocator,
+        &.{ dir, "matrix", homeserver_component, user_id_component, device_id_component },
+    );
+    defer allocator.free(profile_dir);
+
+    return std.fs.path.join(allocator, &.{ profile_dir, "matrix.db" });
 }
 
 fn matrixServerName(homeserver: []const u8) []const u8 {
@@ -252,10 +288,14 @@ fn bootstrapMatrixRuntime(
     homeserver: []const u8,
     access_token: []const u8,
     device_id: []const u8,
+    user_id: []const u8,
     credentials_path: []const u8,
 ) !void {
-    const db_path = try matrixDbPath(allocator, credentials_path);
+    const db_path = try matrixDbPath(allocator, homeserver, user_id, device_id, credentials_path);
     defer allocator.free(db_path);
+    if (std.fs.path.dirname(db_path)) |db_dir| {
+        try std.fs.cwd().makePath(db_dir);
+    }
 
     runtime.store = try store_mod.MatrixStore.open(allocator, db_path);
     errdefer runtime.store.close();
@@ -290,6 +330,105 @@ fn bootstrapMatrixRuntime(
         &runtime.store,
         &runtime.key_manager,
     );
+}
+
+test "matrixDbPath scopes runtime store by profile" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const credentials_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(credentials_path);
+
+    const homeserver = "https://example.com";
+    const user_id = "@alice:example.com";
+    const device_id = "DEVICE1234";
+
+    const Hex = struct {
+        fn encode(alloc: std.mem.Allocator, value: []const u8) ![]u8 {
+            const out = try alloc.alloc(u8, value.len * 2);
+            errdefer alloc.free(out);
+            const digits = "0123456789abcdef";
+            for (value, 0..) |ch, i| {
+                out[i * 2] = digits[ch >> 4];
+                out[i * 2 + 1] = digits[ch & 0x0f];
+            }
+            return out;
+        }
+    };
+
+    const homeserver_hex = try Hex.encode(allocator, homeserver);
+    defer allocator.free(homeserver_hex);
+    const user_id_hex = try Hex.encode(allocator, user_id);
+    defer allocator.free(user_id_hex);
+    const device_id_hex = try Hex.encode(allocator, device_id);
+    defer allocator.free(device_id_hex);
+
+    const expected = try std.fs.path.join(
+        allocator,
+        &.{ tmp_path, "matrix", homeserver_hex, user_id_hex, device_id_hex, "matrix.db" },
+    );
+    defer allocator.free(expected);
+
+    const actual = try matrixDbPath(allocator, homeserver, user_id, device_id, credentials_path);
+    defer allocator.free(actual);
+
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "matrixDbPath returns different files for different profiles" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const credentials_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(credentials_path);
+
+    const path_a = try matrixDbPath(
+        allocator,
+        "https://example.com",
+        "@alice:example.com",
+        "DEVICE1234",
+        credentials_path,
+    );
+    defer allocator.free(path_a);
+
+    const path_b = try matrixDbPath(
+        allocator,
+        "https://example.com",
+        "@alice:example.com",
+        "DEVICE5678",
+        credentials_path,
+    );
+    defer allocator.free(path_b);
+
+    const path_c = try matrixDbPath(
+        allocator,
+        "https://example.com",
+        "@bob:example.com",
+        "DEVICE1234",
+        credentials_path,
+    );
+    defer allocator.free(path_c);
+
+    const path_d = try matrixDbPath(
+        allocator,
+        "https://matrix.example.org",
+        "@alice:example.com",
+        "DEVICE1234",
+        credentials_path,
+    );
+    defer allocator.free(path_d);
+
+    try std.testing.expect(!std.mem.eql(u8, path_a, path_b));
+    try std.testing.expect(!std.mem.eql(u8, path_a, path_c));
+    try std.testing.expect(!std.mem.eql(u8, path_a, path_d));
 }
 
 fn saveClientRegistration(
@@ -1123,6 +1262,7 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
         homeserver,
         creds.access_token,
         creds.device_id,
+        creds.user_id,
         cfg.credentials_path,
     );
     defer runtime.deinit();
@@ -1187,8 +1327,8 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
 ///
 /// Called by `main.ensureLoggedIn` on the fast-path (existing credentials)
 /// so that re-runs after a partial first-login also complete verification.
-/// `credentials_path` is used to derive the MatrixStore path and legacy
-/// migration pickle path.
+/// `credentials_path` still anchors the legacy sidecar pickle path; the
+/// MatrixStore path is derived from the runtime profile tuple.
 pub fn runVerificationIfNeeded(
     allocator: std.mem.Allocator,
     transport_fn: matrix_client_mod.TransportFn,
@@ -1206,6 +1346,7 @@ pub fn runVerificationIfNeeded(
         creds.homeserver,
         creds.access_token,
         creds.device_id,
+        creds.user_id,
         credentials_path,
     );
     defer runtime.deinit();
@@ -1442,7 +1583,7 @@ test "saveCredentials and loadCredentials round-trip" {
     try std.testing.expectEqualStrings("@alice:example.com", loaded.user_id);
 }
 
-test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into matrix.db" {
+test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into the profile-scoped matrix.db" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1468,6 +1609,7 @@ test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into matrix.db
         "https://example.com",
         "tok_abc",
         "DEVTEST",
+        "@alice:example.com",
         creds_path,
     );
     defer runtime.deinit();
@@ -1500,6 +1642,7 @@ test "bootstrapMatrixRuntime keeps daemon and key manager pointers bound to retu
         "https://example.com",
         "tok_abc",
         "DEVTEST",
+        "@alice:example.com",
         creds_path,
     );
     defer runtime.deinit();
