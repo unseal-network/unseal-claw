@@ -220,9 +220,9 @@ pub const ExecutionPlanner = struct {
     }
 };
 
+// RuntimeSpec is behavior-only. Agent isolation belongs to ExecutionRequest and derived planner keys.
 fn makeSpec(
     allocator: std.mem.Allocator,
-    agent_id: []const u8,
     provider: []const u8,
     model: []const u8,
     api_key: []const u8,
@@ -230,7 +230,6 @@ fn makeSpec(
     soul: ?[]const u8,
 ) !runtime_spec_mod.RuntimeSpec {
     return .{
-        .agent_id = try allocator.dupe(u8, agent_id),
         .provider = try allocator.dupe(u8, provider),
         .model = try allocator.dupe(u8, model),
         .api_key = try allocator.dupe(u8, api_key),
@@ -314,9 +313,9 @@ test "ExecutionPlanner derives agent-scoped working memory scope" {
 test "ExecutionPlanner reuses runtime when only message and room change" {
     const testing = std.testing;
 
-    var spec_a = try makeSpec(testing.allocator, "agent-a", "openai", "gpt-4.1", "test-key", "https://api.example.com", "helpful");
+    var spec_a = try makeSpec(testing.allocator, "openai", "gpt-4.1", "test-key", "https://api.example.com", "helpful");
     defer spec_a.deinit(testing.allocator);
-    var spec_b = try makeSpec(testing.allocator, "agent-a", "openai", "gpt-4.1", "test-key", "https://api.example.com", "helpful");
+    var spec_b = try makeSpec(testing.allocator, "openai", "gpt-4.1", "test-key", "https://api.example.com", "helpful");
     defer spec_b.deinit(testing.allocator);
 
     var request_a = try makeRequest(testing.allocator, "agent-a", "!room:a", null, "first turn");
@@ -344,9 +343,9 @@ test "ExecutionPlanner reuses runtime when only message and room change" {
 test "ExecutionPlanner reloads when behavior-defining runtime fields change" {
     const testing = std.testing;
 
-    var spec_a = try makeSpec(testing.allocator, "agent-a", "openai", "gpt-4.1", "test-key", "https://api.example.com", "helpful");
+    var spec_a = try makeSpec(testing.allocator, "openai", "gpt-4.1", "test-key", "https://api.example.com", "helpful");
     defer spec_a.deinit(testing.allocator);
-    var spec_b = try makeSpec(testing.allocator, "agent-a", "anthropic", "claude-opus-4-5", "test-key", "https://api.example.com", "helpful");
+    var spec_b = try makeSpec(testing.allocator, "anthropic", "claude-opus-4-5", "test-key", "https://api.example.com", "helpful");
     defer spec_b.deinit(testing.allocator);
 
     var identity_a = try ExecutionPlanner.deriveRuntimeIdentity(testing.allocator, spec_a);
@@ -391,9 +390,9 @@ test "ExecutionPlanner sync policy local_only versus structured_state" {
 test "ExecutionPlanner derives visible skill catalog without affecting runtime identity" {
     const testing = std.testing;
 
-    var spec_a = try makeSpec(testing.allocator, "agent-a", "openai", "gpt-4.1", "test-key", "https://api.example.com", "helpful");
+    var spec_a = try makeSpec(testing.allocator, "openai", "gpt-4.1", "test-key", "https://api.example.com", "helpful");
     defer spec_a.deinit(testing.allocator);
-    var spec_b = try makeSpec(testing.allocator, "agent-a", "openai", "gpt-4.1", "test-key", "https://api.example.com", "helpful");
+    var spec_b = try makeSpec(testing.allocator, "openai", "gpt-4.1", "test-key", "https://api.example.com", "helpful");
     defer spec_b.deinit(testing.allocator);
 
     var identity_a = try ExecutionPlanner.deriveRuntimeIdentity(testing.allocator, spec_a);

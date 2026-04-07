@@ -28,7 +28,6 @@ fn updateOptionalBytes(hasher: anytype, bytes: ?[]const u8) void {
 
 fn emptyRuntimeSpec() RuntimeSpec {
     return .{
-        .agent_id = &.{},
         .provider = &.{},
         .model = &.{},
         .api_key = &.{},
@@ -38,7 +37,6 @@ fn emptyRuntimeSpec() RuntimeSpec {
 }
 
 pub const RuntimeSpec = struct {
-    agent_id: []u8,
     provider: []u8,
     model: []u8,
     api_key: []u8,
@@ -46,7 +44,6 @@ pub const RuntimeSpec = struct {
     soul: ?[]u8,
 
     pub fn deinit(self: *RuntimeSpec, allocator: std.mem.Allocator) void {
-        allocator.free(self.agent_id);
         allocator.free(self.provider);
         allocator.free(self.model);
         allocator.free(self.api_key);
@@ -59,7 +56,6 @@ pub const RuntimeSpec = struct {
         var spec = emptyRuntimeSpec();
         errdefer spec.deinit(allocator);
 
-        spec.agent_id = try allocator.dupe(u8, lease.agent_id);
         spec.provider = try allocator.dupe(u8, lease.provider);
         spec.model = try allocator.dupe(u8, lease.model);
         spec.api_key = try allocator.dupe(u8, lease.api_key);
@@ -72,7 +68,6 @@ pub const RuntimeSpec = struct {
         var spec = emptyRuntimeSpec();
         errdefer spec.deinit(allocator);
 
-        spec.agent_id = try allocator.dupe(u8, self.agent_id);
         spec.provider = try allocator.dupe(u8, self.provider);
         spec.model = try allocator.dupe(u8, self.model);
         spec.api_key = try allocator.dupe(u8, self.api_key);
@@ -84,7 +79,6 @@ pub const RuntimeSpec = struct {
     pub fn computeIdentityHash(self: RuntimeSpec, allocator: std.mem.Allocator) ![]u8 {
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         hasher.update("unseal.runtime.spec.v2");
-        updateBytes(&hasher, self.agent_id);
         updateBytes(&hasher, self.provider);
         updateBytes(&hasher, self.model);
         updateBytes(&hasher, self.api_key);
@@ -98,8 +92,7 @@ pub const RuntimeSpec = struct {
     }
 
     pub fn eql(self: RuntimeSpec, other: RuntimeSpec) bool {
-        return std.mem.eql(u8, self.agent_id, other.agent_id) and
-            std.mem.eql(u8, self.provider, other.provider) and
+        return std.mem.eql(u8, self.provider, other.provider) and
             std.mem.eql(u8, self.model, other.model) and
             std.mem.eql(u8, self.api_key, other.api_key) and
             std.mem.eql(u8, self.base_url orelse "", other.base_url orelse "") and
@@ -171,7 +164,6 @@ test "RuntimeSpec identity ignores sts and lease timing" {
     const hash_b = try spec_b.computeIdentityHash(testing.allocator);
     defer testing.allocator.free(hash_b);
 
-    try testing.expectEqualStrings("agent-a", spec_a.agent_id);
     try testing.expectEqualStrings(hash_a, hash_b);
 }
 
@@ -196,7 +188,7 @@ test "RuntimeSpec identity changes on behavior fields" {
     try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
 }
 
-test "RuntimeSpec identity isolates agent id changes when behavior matches" {
+test "RuntimeSpec identity ignores agent id changes when behavior matches" {
     const testing = std.testing;
 
     var lease_a = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
@@ -217,8 +209,8 @@ test "RuntimeSpec identity isolates agent id changes when behavior matches" {
     const hash_b = try spec_b.computeIdentityHash(testing.allocator);
     defer testing.allocator.free(hash_b);
 
-    try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
-    try testing.expect(!spec_a.eql(spec_b));
+    try testing.expectEqualStrings(hash_a, hash_b);
+    try testing.expect(spec_a.eql(spec_b));
 }
 
 test "RuntimeSpec fromLease releases partial allocations on failure" {
