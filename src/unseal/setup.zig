@@ -304,7 +304,7 @@ pub const MatrixRuntimeSession = struct {
 
 fn runMatrixDaemonThread(daemon: *daemon_mod.MatrixDaemon) void {
     daemon.run() catch |err| {
-        log.warn("matrix daemon stopped during verification: {}", .{err});
+        log.warn("matrix daemon stopped during runtime session: {}", .{err});
     };
 }
 
@@ -1316,10 +1316,9 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
 /// Check whether the device in `creds` is already verified.
 /// If not, display the verification menu and run the interactive flow.
 ///
-/// Called by `main.ensureLoggedIn` on the fast-path (existing credentials)
-/// so that re-runs after a partial first-login also complete verification.
-/// `credentials_path` still anchors the legacy sidecar pickle path; the
-/// MatrixStore path is derived from the runtime profile tuple.
+/// Called by the post-login runtime session path so that both fresh-login and
+/// existing-credentials flows complete verification against the same live
+/// Matrix daemon.
 pub fn runVerificationIfNeeded(
     allocator: std.mem.Allocator,
     transport_fn: matrix_client_mod.TransportFn,

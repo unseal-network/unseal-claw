@@ -1,308 +1,234 @@
 # Unseal Runtime Boundary
 
-Long-lived maintenance constraints for `unseal` work that depends on the
-shared `nullclaw` execution kernel. This document is a harness/knowledge-base
-reference for coding agents and maintainers. It is not a feature spec.
+Long-lived maintenance constraints for the `unseal` runtime. This is a harness
+document for coding agents and maintainers, not a product spec.
 
 Use this document when changing:
 
-- `src/unseal/**`
-- `src/channels/unseal*.zig`
-- shared runtime seams touched by `unseal`
+- `src/unseal/matrix/**`
+- `src/unseal/crypto/**`
+- `src/unseal/runtime/**`
+- `src/unseal/channel.zig`
+- `src/unseal/protocol/a2d.zig`
+- Matrix gateway handoff into local runtime execution
+
+Primary upstream references for this subsystem:
+
+- public HTTP contract: `https://keepsecret.io/docs/swagger.json`
+- cloud A2D wire contract: `~/go/src/unseal-agents/packages/common/src/schemas/a2d.ts`
+- cloud A2D handling: `~/go/src/unseal-agents/packages/api/src/routers/a2d.ts`
+- cloud context assembly: `~/go/src/unseal-agents/packages/api/src/services/agent-context.ts`
 
 ---
 
-## 1. Ownership Model
+## 1. Product Topology
 
-The repository has two overlapping but distinct concerns:
+The current product model is:
 
-- `nullclaw` owns the reusable execution kernel
-- `unseal` owns product-specific control-plane, transport, and cloud adaptation
+- each cloud agent already has its own cloud runtime
+- a logged-in device runs a local extension runtime for one or more cloud agents
+- Matrix A2D is the transport between cloud runtime and device runtime
+- the device runtime provides local execution space, local tools, local skills,
+  and private memory
 
-The default question for any new code is:
+The device is not a fake cloud `BOT_*` agent device. It is a user device that
+can host multiple cloud-agent extensions at once.
 
-> Is this generic execution behavior, or is it only needed for `unseal`?
+The most important practical implication is:
 
-If it is generic execution behavior, it belongs in shared runtime code.
-If it is `unseal`-specific behavior, it belongs in `src/unseal/` or
-`src/channels/unseal*.zig`.
+> A2D chooses the device; the local runtime chooses how that verified cloud
+> agent executes on the device.
 
-### 1.1 Shared Kernel Ownership
+---
 
-The shared kernel owns:
+## 2. Ownership Model
 
-- provider creation and model execution
-- memory backends and retrieval machinery
-- tool registration and generic tool execution
-- generic session management
-- generic runtime composition
-- generic observability and security policy enforcement
+### 2.1 Shared `nullclaw` Ownership
 
-### 1.2 Unseal Ownership
+Shared `nullclaw` still owns:
+
+- generic providers
+- generic tools
+- generic memory backends
+- generic session and runtime internals where they remain product-neutral
+
+### 2.2 `unseal` Ownership
 
 `unseal` owns:
 
-- Matrix and device-facing transport handling
-- cloud agent configuration retrieval and normalization
-- device verification and login/bootstrap flow
-- conversion from transport/cloud payloads into execution requests
-- product-specific orchestration above the shared runtime
+- Matrix gateway and verified A2D ingress
+- runtime lease acquisition and caching
+- per-agent local runtime hosting on device
+- cloud memory and skill integration for device execution
+- A2D reply behavior and D2D room-persistence bridging
+
+The rule is:
+
+> if the behavior only exists because `unseal` devices are acting as cloud-agent
+> extension runtimes, it belongs under `src/unseal/**`
 
 ---
 
-## 2. Rebase-Sensitive Files
+## 3. Preferred Runtime Shape
 
-These files are high-churn shared code and should trend back toward upstream
-`nullclaw` shape over time:
-
-- `src/main.zig`
-- `src/daemon.zig`
-- `src/channel_loop.zig`
-- `src/channel_manager.zig`
-- `src/config.zig`
-- `src/config_types.zig`
-- `src/session.zig`
-
-Rules:
-
-- Avoid long-lived `unseal` ownership here.
-- Keep diffs narrow, generic, and temporary where possible.
-- If `unseal` needs these files changed, treat the change as bridge code that
-  should later be extracted into a dedicated seam.
-
----
-
-## 3. Preferred Unseal-Owned Areas
-
-Long-lived `unseal` divergence should be concentrated in:
-
-- `src/unseal/**`
-- especially new runtime capability under `src/unseal/runtime/**`
-- `src/channels/unseal*.zig`
-- `src/protocol/**`
-- `src/matrix/**` when the code is truly unseal-specific
-- `docs/unseal/**`
-- `docs/harness/unseal-runtime-boundary.md`
-
-Preferred working rule:
-
-- put new `unseal` runtime-adjacent logic under `src/unseal/runtime/` first
-- only touch shared files when a generic seam does not exist yet
-
----
-
-## 4. Approved Seams
-
-The acceptable long-term seam is:
+The preferred execution seam is:
 
 ```text
-unseal transport / cloud mapping
-    -> normalized execution request
-    -> standalone unseal runtime
-    -> local execution result
+verified Matrix gateway event
+    -> decrypted io.unseal.a2d payload
+    -> src/unseal/runtime/a2d_entry.zig
+    -> local runtime manager / executor / tool executor
+    -> A2D reply bridge and optional D2D room persistence
 ```
 
-The seam should stay narrow and explicit.
+New runtime logic should be concentrated under:
 
-### 4.1 RuntimeSpec
+- `src/unseal/runtime/**`
 
-`RuntimeSpec` should contain only behavior-defining runtime fields, such as:
+Use `src/unseal/channel.zig` and other transport files as adapters, not as the
+place where runtime business logic grows.
 
-- provider selection
-- model selection
-- provider connection parameters
-- system prompt / soul
-- tool or MCP visibility references that materially change capability surface
+Reference execution flow:
 
-`RuntimeSpec` must be:
+```text
+verified A2D from cloud agent
+    -> identify sender_user_id + sender_device_id
+    -> resolve or refresh runtime lease
+    -> dispatch by msgtype
+         -> context.assign
+         -> task.execute
+         -> tool.execute
+         -> task.progress / task.result
+```
 
-- immutable
-- hashable/cacheable
-- free of transport payloads and per-message content
+Reference lease-refresh flow:
 
-### 4.2 ExecutionRequest
+```text
+verified task.execute or tool.execute
+    -> lookup lease by verified sender_user_id
+    -> if missing or stale:
+         -> send targeted context.request to verified sender_device_id
+         -> accept context.assign
+         -> update lease store
+         -> warm runtime manager
+    -> continue execution
+```
 
-`ExecutionRequest` should carry canonical execution facts only, such as:
+Reference execution split:
 
-- `agent_id`
-- room/thread identifiers
-- sender identity
-- execution mode
-- task/message payload
+```text
+task.execute
+    -> executor
+    -> local agent turn
+    -> optional reply_bridge call
 
-It should not carry pre-derived runtime-internal keys.
+tool.execute
+    -> tool_executor
+    -> structured tool result
+    -> optional reply_bridge call
+```
 
-### 4.3 ExecutionPlanner
+Reference Matrix runtime operating model:
 
-Derivations belong in a planner layer, not in transport input:
+```text
+sync daemon
+    -> long-running /sync
+    -> decrypt
+    -> project remote state into local store
+    -> advance sync token
 
-- session key derivation
-- memory scope derivation
-- runtime reuse vs reload decision
-- memory freshness action decision
+send command
+    -> immediate outbound Matrix API call
+    -> does not route through sync loop
 
-These functions should be pure where practical and unit-testable in isolation.
+read command
+    -> immediate local database read
+    -> does not query Matrix directly
+```
 
-### 4.4 Standalone Runtime
+Post-login Matrix lifecycle rule:
 
-`unseal` may maintain a standalone runtime implementation under
-`src/unseal/runtime/`.
+```text
+MAS setup
+    -> obtain usable credentials
+    -> bootstrap runtime profile
+    -> enter formal sync-daemon lifecycle
+    -> device verification subscribes to that lifecycle
+    -> later runtime ingress uses the same lifecycle
+```
 
-That runtime may reuse shared leaf abstractions or helper factories, but it does
-not need to share the same top-level runtime assembly path as upstream
-`nullclaw`.
-
-The goal is:
-
-- shared logic
-- separate code
-
-### 4.5 Compatibility Matrix
-
-When code is separate, behavior must be pinned by compatibility fixtures or
-golden cases.
-
-At minimum these should cover:
-
-- runtime identity changes
-- session derivation
-- reload / no-reload behavior
-- memory freshness decisions
-- skill visibility and loading semantics
-- sync policy semantics
-
-### 4.6 ToolRouter
-
-Direct tool invocation must eventually cross an explicit router that handles:
-
-- tool lookup
-- argument decoding
-- allowlist / visibility checks
-- reply shaping
-- cancellation / interruption integration
-- policy and memory-scope setup
-
-Do not hide direct tool execution in ad hoc bridge glue.
-
-### 4.7 MemoryReconciler
-
-Cloud-memory freshness, hydration, and incorporation logic should live behind a
-small reconciliation seam with explicit dependencies, not be smeared across
-session code.
+Once credentials exist, do not introduce a separate temporary sync model that
+diverges from the runtime's normal session-owned ingress path.
 
 ---
 
-## 5. Forbidden Patterns
+## 4. Approved Runtime Concepts
 
-### 5.1 No New Ambient Unseal Overrides In Shared Runtime State
+### 4.1 Runtime Lease
 
-Do not add new long-lived `unseal_*` mutable override fields to shared runtime
-managers such as `SessionManager`.
+The canonical local state is a per-agent runtime lease derived from
+`context.assign`.
 
-Reason:
+It must include:
 
-- ambient mutable overrides are hard to test
-- they are unsafe for concurrent multi-agent configurations
-- they keep `unseal` churn inside rebase-sensitive files
+- verified remote sender identity
+- `agent.id`
+- provider/model/apiKey/baseUrl
+- soul
+- STS payload
+- assignment time
+- expiry time
+- content hash
 
-### 5.2 No Accidental Shared-Core Entanglement
+It must not include:
 
-Do not modify shared runtime files merely to preserve structural similarity with
-upstream.
+- full working-memory contents
+- full skill bodies
+- raw Matrix event envelopes
 
-If `unseal` needs product-specific runtime behavior, prefer implementing it
-under `src/unseal/runtime/` and preserving alignment through contract tests rather than
-forcing the behavior into shared upstream files.
+### 4.2 A2D Entry
 
-### 5.3 No Transport Payloads Crossing Into Runtime Internals
+All A2D runtime work should go through one explicit entry module that handles:
 
-Do not pass raw Matrix events, login state, approval objects, or protocol
-envelopes into generic runtime code.
+- `context.assign`
+- `task.execute`
+- `tool.execute`
+- reply-oriented messages and metadata
 
-Normalize transport input first.
+Do not spread `msgtype` branching across random files.
 
-### 5.4 No Derived Session Or Memory Keys In External Request Protocols
+### 4.3 Runtime Manager
 
-External callers should pass canonical conversation facts, not trusted
-pre-derived `session_key` or memory binding fields.
+One device can host multiple remote agents. New runtime work must assume:
 
-Derived keys must be computed inside the execution layer.
+- one local runtime instance per remote cloud agent
+- no single global "current provider config"
 
-### 5.5 No Ad Hoc Direct Tool Path
+### 4.4 Memory And Skill Clients
 
-Do not introduce a direct tool execution path that bypasses shared policy,
-memory scoping, and interrupt wiring without going through an explicit shared
-router abstraction.
+Cloud working memory and cloud skill discovery are separate planes:
 
-### 5.6 No Product Policy Leakage Into Prompt Types
+- memory comes from working-memory APIs
+- skills come from skill APIs plus STS-backed file access
 
-Do not reuse generic prompt-facing types for product routing state if the names
-or responsibilities diverge.
+Do not stuff memory bodies or skill bodies into the runtime lease.
 
-Example:
+### 4.5 Reply Bridge
 
-- prompt metadata about sender/channel is not the same thing as
-  `unseal` conversation routing and memory binding state
+Replies should be explicit and structured:
 
----
+- `task.progress`
+- `task.result`
+- optional `d2d_payload`
 
-## 6. Phase 1 Shape
+The runtime may expose these as helpers or tools, but reply decisions should
+stay inside the execution model.
 
-For the current integration phase, prefer the smallest viable shape:
+### 4.6 Published API Usage
 
-- one normalized request boundary
-- one standalone `unseal` runtime under `src/unseal/runtime/`
-- one callable execution surface for conversation turns
-- delegated tasks only if they still reuse the same executor/runtime path
+Treat these public routes as the current stable HTTP dependency surface:
 
-Defer until proven necessary:
-
-- runtime registry
-- worker dispatcher
-- multi-runtime pooling
-- direct tool invocation implementation
-- transport-specific channel rewiring
-
-The burden of proof is on any new layer added before a concrete caller exists.
-
----
-
-## 7. Review Checklist
-
-Before merging `unseal` runtime-related changes, check:
-
-1. Did this change touch a rebase-sensitive shared file?
-2. If yes, is the change genuinely generic, or is it bridge code that should be
-   extracted later?
-3. Did this change introduce new ambient mutable `unseal` runtime state?
-4. Did this change unnecessarily pull `unseal` runtime behavior back into
-   shared upstream files?
-5. Did this change pass derived session/memory keys across the boundary instead
-   of canonical facts?
-6. Did this change widen remote capability or local device exposure without
-   explicit policy and audit discussion?
-7. Did this change introduce a new product concept that belongs in spec docs
-   rather than harness docs?
-8. Did this change modify existing `src/unseal/*.zig` files when the same work
-   could live as a new file under `src/unseal/runtime/`?
-
-If any answer is uncomfortable, stop and narrow the seam.
-
----
-
-## 8. Relationship To Specs
-
-Use specs for:
-
-- execution semantics
-- runtime behavior
-- session and memory model
-- feature phases and acceptance scope
-
-Use this harness for:
-
-- ownership boundaries
-- rebase policy
-- allowed seams
-- forbidden implementation patterns
-- review heuristics for maintainers and coding agents
+- `GET /chatbot/v1/agents/{agent}/working-memory`
+- `PUT /chatbot/v1/agents/{agent}/working-memory`
+- `GET /chatbot/v1/rooms/{room_id}/working-memory`
+- `PUT /chatbot/v1/rooms/{room_id}/working-memory`
