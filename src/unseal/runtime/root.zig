@@ -3,6 +3,8 @@ const lease_store = @import("lease_store.zig");
 const runtime_spec_mod = @import("runtime_spec.zig");
 const execution_request_mod = @import("execution_request.zig");
 const execution_planner_mod = @import("execution_planner.zig");
+const runtime_mod = @import("runtime.zig");
+const executor_mod = @import("executor.zig");
 const a2d_entry_mod = @import("a2d_entry.zig");
 
 pub const RuntimeLeaseKey = lease_mod.RuntimeLeaseKey;
@@ -20,6 +22,9 @@ pub const CloudSyncPolicy = execution_planner_mod.CloudSyncPolicy;
 pub const SkillVisibilityInput = execution_planner_mod.SkillVisibilityInput;
 pub const VisibleSkillCatalog = execution_planner_mod.VisibleSkillCatalog;
 pub const ExecutionPlanner = execution_planner_mod.ExecutionPlanner;
+pub const ConversationTurnResult = runtime_mod.ConversationTurnResult;
+pub const Runtime = runtime_mod.Runtime;
+pub const Executor = executor_mod.Executor;
 pub const A2DEntry = a2d_entry_mod.A2DEntry;
 pub const SenderIdentity = a2d_entry_mod.SenderIdentity;
 pub const EntryOutcome = a2d_entry_mod.EntryOutcome;
@@ -190,5 +195,7 @@ test "runtime root includes imported runtime module tests" {
     _ = runtime_spec_mod;
     _ = execution_request_mod;
     _ = execution_planner_mod;
+    _ = runtime_mod;
+    _ = executor_mod;
     _ = a2d_entry_mod;
 }
