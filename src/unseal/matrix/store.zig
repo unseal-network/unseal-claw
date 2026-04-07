@@ -1,6 +1,6 @@
 //! MatrixStore — SQLite persistence for Matrix runtime state.
 //!
-//! Stores sync token, rooms, events, Olm/Megolm sessions, device keys.
+//! Stores sync token, sync health markers, rooms, events, Olm/Megolm sessions, device keys.
 //! DB path: ~/.nullclaw/matrix.db
 
 const builtin = @import("builtin");
@@ -12,6 +12,14 @@ pub const c = @cImport({
 pub const SQLITE_STATIC: c.sqlite3_destructor_type = null;
 const BUSY_TIMEOUT_MS: c_int = 5000;
 const log = std.log.scoped(.matrix_store);
+const MAX_SYNC_FAILURE_ERROR_NAME_BYTES = 64;
+const MAX_SYNC_FAILURE_ERROR_MESSAGE_BYTES = 256;
+const SYNC_TOKEN_KEY = "next_batch";
+const LAST_SYNC_SUCCESS_AT_KEY = "last_sync_success_at";
+const LAST_SYNC_FAILURE_AT_KEY = "last_sync_failure_at";
+const LAST_SYNC_FAILURE_ERROR_NAME_KEY = "last_sync_failure_error_name";
+const LAST_SYNC_FAILURE_ERROR_MESSAGE_KEY = "last_sync_failure_error_message";
+const SYNC_FAILURE_COUNT_KEY = "sync_failure_count";
 
 // Row result types — all fields are owned by the caller; call deinit(allocator).
 pub const OlmAccountRow = struct {
@@ -223,6 +231,19 @@ const TestHooks = if (builtin.is_test) struct {
     fail_next_set_sync_token: bool = false,
 } else struct {};
 
+pub const SyncHealthSnapshot = struct {
+    last_success_at: ?i64,
+    last_failure_at: ?i64,
+    failure_error_name: ?[]u8,
+    failure_error_message: ?[]u8,
+    consecutive_failures: u32,
+
+    pub fn deinit(self: SyncHealthSnapshot, allocator: std.mem.Allocator) void {
+        if (self.failure_error_name) |value| allocator.free(value);
+        if (self.failure_error_message) |value| allocator.free(value);
+    }
+};
+
 pub const MatrixStore = struct {
     db: ?*c.sqlite3,
     allocator: std.mem.Allocator,
@@ -405,12 +426,13 @@ pub const MatrixStore = struct {
         return false;
     }
 
-    pub fn getSyncToken(self: *MatrixStore, allocator: std.mem.Allocator) !?[]u8 {
-        const sql = "SELECT value FROM sync_state WHERE key = 'next_batch'";
+    fn getSyncStateText(self: *MatrixStore, allocator: std.mem.Allocator, key: []const u8) !?[]u8 {
+        const sql = "SELECT value FROM sync_state WHERE key = ?1";
         var stmt: ?*c.sqlite3_stmt = null;
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, key);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_ROW) return null;
         const ptr = c.sqlite3_column_text(stmt, 0);
@@ -418,19 +440,118 @@ pub const MatrixStore = struct {
         return try allocator.dupe(u8, ptr[0..len]);
     }
 
+    fn setSyncStateText(self: *MatrixStore, key: []const u8, value: []const u8) !void {
+        const sql = "INSERT OR REPLACE INTO sync_state (key, value) VALUES (?1, ?2)";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, key);
+        try bindText(stmt, 2, value);
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    fn setSyncStateInt(self: *MatrixStore, key: []const u8, value: i64) !void {
+        const sql = "INSERT OR REPLACE INTO sync_state (key, value) VALUES (?1, ?2)";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, key);
+        try bindInt64(stmt, 2, value);
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    fn getSyncStateInt(self: *MatrixStore, key: []const u8) !?i64 {
+        const sql = "SELECT value FROM sync_state WHERE key = ?1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, key);
+        rc = c.sqlite3_step(stmt);
+        if (rc != c.SQLITE_ROW) return null;
+        return c.sqlite3_column_int64(stmt, 0);
+    }
+
+    fn deleteSyncStateKey(self: *MatrixStore, key: []const u8) !void {
+        const sql = "DELETE FROM sync_state WHERE key = ?1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, key);
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn getSyncToken(self: *MatrixStore, allocator: std.mem.Allocator) !?[]u8 {
+        return try self.getSyncStateText(allocator, SYNC_TOKEN_KEY);
+    }
+
     pub fn setSyncToken(self: *MatrixStore, token: []const u8) !void {
         if (builtin.is_test and self.test_hooks.fail_next_set_sync_token) {
             self.test_hooks.fail_next_set_sync_token = false;
             return error.TestInjectedSyncTokenPersistFailure;
         }
-        const sql = "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('next_batch', ?1)";
-        var stmt: ?*c.sqlite3_stmt = null;
-        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
-        if (rc != c.SQLITE_OK) return error.PrepareFailed;
-        defer _ = c.sqlite3_finalize(stmt);
-        try bindText(stmt, 1, token);
-        rc = c.sqlite3_step(stmt);
-        if (rc != c.SQLITE_DONE) return error.StepFailed;
+        try self.setSyncStateText(SYNC_TOKEN_KEY, token);
+    }
+
+    pub fn loadSyncHealth(self: *MatrixStore, allocator: std.mem.Allocator) !SyncHealthSnapshot {
+        return .{
+            .last_success_at = try self.getSyncStateInt(LAST_SYNC_SUCCESS_AT_KEY),
+            .last_failure_at = try self.getSyncStateInt(LAST_SYNC_FAILURE_AT_KEY),
+            .failure_error_name = try self.getSyncStateText(allocator, LAST_SYNC_FAILURE_ERROR_NAME_KEY),
+            .failure_error_message = try self.getSyncStateText(allocator, LAST_SYNC_FAILURE_ERROR_MESSAGE_KEY),
+            .consecutive_failures = @as(u32, @intCast((try self.getSyncStateInt(SYNC_FAILURE_COUNT_KEY)) orelse 0)),
+        };
+    }
+
+    pub fn recordSyncSuccess(self: *MatrixStore) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var needs_rollback = true;
+        defer if (needs_rollback) execSql(self.db, "ROLLBACK") catch {};
+
+        try self.setSyncStateInt(LAST_SYNC_SUCCESS_AT_KEY, std.time.milliTimestamp());
+        try self.deleteSyncStateKey(LAST_SYNC_FAILURE_AT_KEY);
+        try self.deleteSyncStateKey(LAST_SYNC_FAILURE_ERROR_NAME_KEY);
+        try self.deleteSyncStateKey(LAST_SYNC_FAILURE_ERROR_MESSAGE_KEY);
+        try self.setSyncStateInt(SYNC_FAILURE_COUNT_KEY, 0);
+
+        try execSql(self.db, "COMMIT");
+        needs_rollback = false;
+    }
+
+    pub fn recordSyncFailure(
+        self: *MatrixStore,
+        error_name: []const u8,
+        error_message: []const u8,
+    ) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var needs_rollback = true;
+        defer if (needs_rollback) execSql(self.db, "ROLLBACK") catch {};
+
+        const current_failures = (try self.getSyncStateInt(SYNC_FAILURE_COUNT_KEY)) orelse 0;
+        const next_failures = current_failures + 1;
+        var error_name_buf: [MAX_SYNC_FAILURE_ERROR_NAME_BYTES]u8 = undefined;
+        const stored_error_name = error_name[0..@min(error_name.len, error_name_buf.len)];
+        std.mem.copyForwards(u8, error_name_buf[0..stored_error_name.len], stored_error_name);
+        var error_message_buf: [MAX_SYNC_FAILURE_ERROR_MESSAGE_BYTES]u8 = undefined;
+        const stored_error_message = error_message[0..@min(error_message.len, error_message_buf.len)];
+        std.mem.copyForwards(u8, error_message_buf[0..stored_error_message.len], stored_error_message);
+
+        try self.setSyncStateInt(LAST_SYNC_FAILURE_AT_KEY, std.time.milliTimestamp());
+        try self.setSyncStateText(LAST_SYNC_FAILURE_ERROR_NAME_KEY, error_name_buf[0..stored_error_name.len]);
+        try self.setSyncStateText(
+            LAST_SYNC_FAILURE_ERROR_MESSAGE_KEY,
+            error_message_buf[0..stored_error_message.len],
+        );
+        try self.setSyncStateInt(SYNC_FAILURE_COUNT_KEY, @as(i64, @intCast(next_failures)));
+
+        try execSql(self.db, "COMMIT");
+        needs_rollback = false;
     }
 
     pub fn upsertRoom(
@@ -1469,6 +1590,55 @@ test "MatrixStore: sync token round-trip" {
     const got = try store.getSyncToken(std.testing.allocator);
     defer if (got) |g| std.testing.allocator.free(g);
     try std.testing.expectEqualStrings("s12_34_56", got.?);
+}
+
+test "MatrixStore: sync health failure persists and clears across reopen" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+
+    {
+        var store = try MatrixStore.open(std.testing.allocator, db_path);
+        defer store.close();
+        try store.recordSyncFailure("TestTransientSyncFailure", "syncOnce: TestTransientSyncFailure");
+
+        const snapshot = try store.loadSyncHealth(std.testing.allocator);
+        defer snapshot.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(?i64, null), snapshot.last_success_at);
+        try std.testing.expect(snapshot.last_failure_at != null);
+        try std.testing.expectEqual(@as(u32, 1), snapshot.consecutive_failures);
+        try std.testing.expectEqualStrings("TestTransientSyncFailure", snapshot.failure_error_name.?);
+        try std.testing.expectEqualStrings("syncOnce: TestTransientSyncFailure", snapshot.failure_error_message.?);
+    }
+
+    {
+        var reopened = try MatrixStore.open(std.testing.allocator, db_path);
+        defer reopened.close();
+
+        const snapshot = try reopened.loadSyncHealth(std.testing.allocator);
+        defer snapshot.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 1), snapshot.consecutive_failures);
+        try std.testing.expectEqualStrings("TestTransientSyncFailure", snapshot.failure_error_name.?);
+        try std.testing.expectEqualStrings("syncOnce: TestTransientSyncFailure", snapshot.failure_error_message.?);
+
+        try reopened.recordSyncSuccess();
+    }
+
+    {
+        var reopened = try MatrixStore.open(std.testing.allocator, db_path);
+        defer reopened.close();
+
+        const snapshot = try reopened.loadSyncHealth(std.testing.allocator);
+        defer snapshot.deinit(std.testing.allocator);
+        try std.testing.expect(snapshot.failure_error_name == null);
+        try std.testing.expect(snapshot.failure_error_message == null);
+        try std.testing.expectEqual(@as(u32, 0), snapshot.consecutive_failures);
+        try std.testing.expect(snapshot.last_success_at != null);
+        try std.testing.expect(snapshot.last_failure_at == null);
+    }
 }
 
 test "MatrixStore: olm account save and load" {

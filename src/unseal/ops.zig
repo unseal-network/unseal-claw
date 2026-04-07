@@ -38,6 +38,7 @@ pub const Command = union(enum) {
         txn_id: []const u8,
         messages_json: []const u8,
     },
+    runtime_health,
     request_config: struct {
         selector: []const u8,
         reason: ?[]const u8,
@@ -95,6 +96,10 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
             .messages_json = args[3],
         } } };
     }
+    if (std.mem.eql(u8, cmd, "runtime-health")) {
+        if (args.len != 1) return error.InvalidArguments;
+        return .{ .command = .runtime_health };
+    }
     if (std.mem.eql(u8, cmd, "request-config")) {
         if (args.len < 2 or args.len > 3) return error.InvalidArguments;
         return .{ .command = .{ .request_config = .{
@@ -133,6 +138,41 @@ fn writeRoomHistory(writer: anytype, events: []const store_mod.StoredEvent) !voi
             payload,
         });
     }
+}
+
+fn writeRuntimeHealth(writer: anytype, health: runtime_read_mod.MatrixRuntimeHealth) !void {
+    const status = switch (health.state) {
+        .unknown => "unknown",
+        .healthy => "healthy",
+        .degraded => "degraded",
+    };
+    try writer.print("status: {s}\n", .{status});
+    if (health.last_sync_success_at) |value| {
+        try writer.print("last_sync_success_at: {d}\n", .{value});
+    }
+    if (health.last_sync_failure_at) |value| {
+        try writer.print("last_sync_failure_at: {d}\n", .{value});
+    }
+    if (health.failure_error_name) |value| {
+        try writer.print("last_sync_failure_error_name: {s}\n", .{value});
+    }
+    if (health.failure_error_message) |value| {
+        try writer.print("last_sync_failure_error_message: {s}\n", .{value});
+    }
+    try writer.print("consecutive_sync_failures: {d}\n", .{health.consecutive_sync_failures});
+}
+
+fn renderRuntimeHealthForDbPath(
+    allocator: std.mem.Allocator,
+    db_path: []const u8,
+    writer: anytype,
+) !void {
+    var store = try store_mod.MatrixStore.open(allocator, db_path);
+    defer store.close();
+
+    const health = try runtime_read_mod.readMatrixRuntimeHealth(&store, allocator);
+    defer health.deinit(allocator);
+    try writeRuntimeHealth(writer, health);
 }
 
 pub fn requestConfigForSelectedAgent(
@@ -220,6 +260,9 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
                 allocator.free(events);
             }
             try writeRoomHistory(out, events);
+        },
+        .runtime_health => {
+            try renderRuntimeHealthForDbPath(allocator, db_path, out);
         },
         .send_room => |send_room| {
             var ops_client = try loadOpsClient(allocator, creds_path);
@@ -326,6 +369,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  unseal ops send-room <room-id> <event-type> <content-json>
         \\  unseal ops send-to-device <target-user-id> <target-device-id|*> <event-type> <content-json>
         \\  unseal ops send-to-device-raw <event-type> <txn-id> <messages-json>
+        \\  unseal ops runtime-health
         \\  unseal ops request-config <agent-selector> [reason]
         \\
     );
@@ -497,6 +541,14 @@ test "parseCli parses request-config with optional reason" {
     }
 }
 
+test "parseCli parses runtime-health command" {
+    const parsed = try parseCli(&.{"runtime-health"});
+    switch (parsed.command) {
+        .runtime_health => {},
+        else => return error.UnexpectedCommand,
+    }
+}
+
 // Regression: read commands must stay store-only and should not depend on the
 // MatrixClient or sync daemon control flow.
 test "ops read commands render persisted state through runtime read surface" {
@@ -556,6 +608,32 @@ test "ops read commands render persisted state through runtime read surface" {
         "@alice:hs\tjoin\tAlice\n" ++
         "100\t$ev1\t@alice:hs\t{\"body\":\"hello\"}\n";
     try std.testing.expectEqualStrings(expected, buffer.items);
+}
+
+test "ops runtime-health reads local store without Matrix client access" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(home);
+
+    try tmp.dir.makePath(".config/nullclaw");
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ home, ".config/nullclaw/matrix.db" });
+    defer std.testing.allocator.free(db_path);
+
+    {
+        var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+        defer store.close();
+        try store.recordSyncFailure("TestTransientSyncFailure", "syncOnce: TestTransientSyncFailure");
+    }
+
+    var stdout_buffer: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buffer.deinit(std.testing.allocator);
+
+    try renderRuntimeHealthForDbPath(std.testing.allocator, db_path, stdout_buffer.writer(std.testing.allocator));
+
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buffer.items, 1, "status: degraded"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buffer.items, 1, "last_sync_failure_error_name: TestTransientSyncFailure"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buffer.items, 1, "consecutive_sync_failures: 1"));
 }
 
 const CaptureState = struct {
