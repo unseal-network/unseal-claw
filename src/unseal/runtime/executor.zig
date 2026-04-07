@@ -51,6 +51,9 @@ pub const Executor = struct {
         try spec.validate();
         try request.validate();
 
+        var session_key = try execution_planner_mod.ExecutionPlanner.deriveSessionKey(self.allocator, request);
+        defer session_key.deinit(self.allocator);
+
         var runtime = try self.ensureRuntime(spec);
         return try runtime.executeConversationTurn(request);
     }
@@ -326,4 +329,56 @@ test "executor delegated task rejects unsupported request modes explicitly" {
     defer request.deinit(testing.allocator);
 
     try testing.expectError(error.UnsupportedExecutionMode, executor.executeDelegatedTask(spec, request));
+}
+
+test "executor invalid conversation turn does not replace cached runtime" {
+    const testing = std.testing;
+
+    var original_spec = try makeSpec(
+        testing.allocator,
+        "openai",
+        "gpt-4.1",
+        "test-key",
+        "https://api.example.com",
+        "helpful",
+    );
+    defer original_spec.deinit(testing.allocator);
+
+    var changed_spec = try makeSpec(
+        testing.allocator,
+        "anthropic",
+        "claude-3-5-sonnet",
+        "test-key-b",
+        "https://api.other.example",
+        "critical",
+    );
+    defer changed_spec.deinit(testing.allocator);
+
+    var executor = Executor.init(testing.allocator);
+    defer executor.deinit();
+
+    var first_request = try makeConversationRequest(testing.allocator, "agent-a", "!room:a", "first prompt");
+    defer first_request.deinit(testing.allocator);
+    var first_result = try executor.executeConversationTurn(original_spec, first_request);
+    defer first_result.deinit();
+    try testing.expectEqual(@as(usize, 1), first_result.session_turn_index);
+
+    var invalid_request = try makeConversationRequest(testing.allocator, "agent-a", "!room:a", "invalid prompt");
+    defer invalid_request.deinit(testing.allocator);
+    testing.allocator.free(invalid_request.room_id.?);
+    invalid_request.room_id = null;
+
+    try testing.expectError(
+        error.UnsupportedSessionShape,
+        executor.executeConversationTurn(changed_spec, invalid_request),
+    );
+
+    var second_request = try makeConversationRequest(testing.allocator, "agent-a", "!room:a", "second prompt");
+    defer second_request.deinit(testing.allocator);
+    var second_result = try executor.executeConversationTurn(original_spec, second_request);
+    defer second_result.deinit();
+
+    try testing.expectEqual(@as(usize, 2), second_result.session_turn_index);
+    try testing.expectEqual(@as(usize, 2), second_result.room_history_count);
+    try testing.expect(std.mem.containsAtLeast(u8, second_result.assistant_output, 1, "previous_prompt=first prompt"));
 }
