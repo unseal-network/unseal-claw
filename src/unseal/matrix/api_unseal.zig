@@ -367,6 +367,12 @@ fn agentMatchesSelector(obj: std.json.ObjectMap, selector: []const u8) bool {
     if (jsonStringField(obj, "user_id")) |value| {
         if (std.mem.eql(u8, value, selector)) return true;
     }
+    if (jsonStringField(obj, "matrix_user_id")) |value| {
+        if (std.mem.eql(u8, value, selector)) return true;
+    }
+    if (jsonStringField(obj, "matrixUserId")) |value| {
+        if (std.mem.eql(u8, value, selector)) return true;
+    }
     if (jsonStringField(obj, "localpart")) |value| {
         if (std.mem.eql(u8, value, selector)) return true;
     }
@@ -403,6 +409,12 @@ fn agentMatchesSelector(obj: std.json.ObjectMap, selector: []const u8) bool {
 
 fn deriveAgentUserId(allocator: std.mem.Allocator, obj: std.json.ObjectMap) ![]u8 {
     if (jsonStringField(obj, "user_id")) |user_id| {
+        return allocator.dupe(u8, user_id);
+    }
+    if (jsonStringField(obj, "matrix_user_id")) |user_id| {
+        return allocator.dupe(u8, user_id);
+    }
+    if (jsonStringField(obj, "matrixUserId")) |user_id| {
         return allocator.dupe(u8, user_id);
     }
 
@@ -657,4 +669,20 @@ test "selectAgentUserId returns AgentNotFound when selector misses" {
         \\[{"id":1,"bot_name":"noise","localpart":"noise","server_name":"hs.example","display_name":"Noise"}]
     ;
     try std.testing.expectError(error.AgentNotFound, selectAgentUserId(std.testing.allocator, json, "Cloud Agent"));
+}
+
+test "selectAgentUserId accepts explicit Matrix user id fields" {
+    const json =
+        \\[{"display_name":"Cloud Agent","matrix_user_id":"@cloud-bot:hs.example"}]
+    ;
+    const user_id = try selectAgentUserId(std.testing.allocator, json, "Cloud Agent");
+    defer std.testing.allocator.free(user_id);
+    try std.testing.expectEqualStrings("@cloud-bot:hs.example", user_id);
+
+    const json_camel =
+        \\[{"display_name":"Cloud Agent","matrixUserId":"@cloud-bot:hs.example"}]
+    ;
+    const camel_user_id = try selectAgentUserId(std.testing.allocator, json_camel, "Cloud Agent");
+    defer std.testing.allocator.free(camel_user_id);
+    try std.testing.expectEqualStrings("@cloud-bot:hs.example", camel_user_id);
 }

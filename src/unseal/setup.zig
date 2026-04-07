@@ -10,11 +10,14 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const matrix_client_mod = @import("../matrix/client.zig");
+const matrix_client_mod = @import("matrix/client.zig");
+const daemon_mod = @import("matrix/daemon.zig");
 const credentials_mod = @import("credentials.zig");
+const key_manager_mod = @import("crypto/key_manager.zig");
 const device_verification_mod = @import("crypto/device_verification.zig");
+const store_mod = @import("matrix/store.zig");
 const unseal_verification_mod = @import("verification_ui.zig");
-const olm_mod = @import("../crypto/olm.zig");
+const olm_mod = @import("crypto/olm.zig");
 
 const log = std.log.scoped(.unseal_setup);
 
@@ -63,7 +66,7 @@ pub const SetupConfig = struct {
 };
 
 // ---------------------------------------------------------------------------
-// OlmAccount pickle helpers
+// Legacy OlmAccount pickle helpers
 // ---------------------------------------------------------------------------
 
 /// Returns the pickle path for a given credentials path:
@@ -77,7 +80,7 @@ pub fn olmPicklePath(allocator: std.mem.Allocator, credentials_path: []const u8)
 /// pickle format is self-consistent across restarts.
 const OLM_PICKLE_KEY = "nullclaw-olm-pickle-key-v1";
 
-/// Load an OlmAccount from the pickle file at `pickle_path`.
+/// Legacy helper for the one-shot sidecar migration path.
 /// If the file does not exist, initialise a fresh account and save the pickle.
 /// The caller is responsible for calling `account.deinit(allocator)`.
 pub fn loadOrInitOlmAccount(allocator: std.mem.Allocator, pickle_path: []const u8) !olm_mod.OlmAccount {
@@ -205,6 +208,88 @@ pub fn saveCredentials(
 fn clientRegPath(allocator: std.mem.Allocator, creds_path: []const u8) ![]u8 {
     const dir = std.fs.path.dirname(creds_path) orelse ".";
     return std.fs.path.join(allocator, &.{ dir, "unseal_client.json" });
+}
+
+fn matrixDbPath(allocator: std.mem.Allocator, credentials_path: []const u8) ![]u8 {
+    const dir = std.fs.path.dirname(credentials_path) orelse ".";
+    return std.fs.path.join(allocator, &.{ dir, "matrix.db" });
+}
+
+fn matrixServerName(homeserver: []const u8) []const u8 {
+    const uri = std.Uri.parse(homeserver) catch return homeserver;
+    if (uri.host) |host| {
+        return switch (host) {
+            .raw => |value| value,
+            .percent_encoded => |value| value,
+        };
+    }
+    return homeserver;
+}
+
+const MatrixRuntime = struct {
+    store: store_mod.MatrixStore,
+    client: matrix_client_mod.MatrixClient,
+    key_manager: key_manager_mod.KeyManager,
+    daemon: daemon_mod.MatrixDaemon,
+
+    pub fn deinit(self: *MatrixRuntime) void {
+        self.daemon.deinit();
+        self.key_manager.deinit();
+        self.store.close();
+    }
+};
+
+fn runMatrixDaemonThread(daemon: *daemon_mod.MatrixDaemon) void {
+    daemon.run() catch |err| {
+        log.warn("matrix daemon stopped during verification: {}", .{err});
+    };
+}
+
+fn bootstrapMatrixRuntime(
+    runtime: *MatrixRuntime,
+    allocator: std.mem.Allocator,
+    transport: TransportFn,
+    homeserver: []const u8,
+    access_token: []const u8,
+    device_id: []const u8,
+    credentials_path: []const u8,
+) !void {
+    const db_path = try matrixDbPath(allocator, credentials_path);
+    defer allocator.free(db_path);
+
+    runtime.store = try store_mod.MatrixStore.open(allocator, db_path);
+    errdefer runtime.store.close();
+
+    runtime.client = matrix_client_mod.MatrixClient.init(
+        allocator,
+        homeserver,
+        access_token,
+        device_id,
+        transport,
+    );
+
+    runtime.key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &runtime.store,
+        &runtime.client,
+        device_id,
+        matrixServerName(homeserver),
+    );
+    errdefer runtime.key_manager.deinit();
+
+    const legacy_pickle_path = try olmPicklePath(allocator, credentials_path);
+    defer allocator.free(legacy_pickle_path);
+    if (try runtime.key_manager.importLegacyOlmAccountIfPresent(legacy_pickle_path)) {
+        log.info("legacy olm account imported from {s}", .{legacy_pickle_path});
+    }
+
+    try runtime.key_manager.loadFromStore();
+    runtime.daemon = daemon_mod.MatrixDaemon.init(
+        allocator,
+        &runtime.client,
+        &runtime.store,
+        &runtime.key_manager,
+    );
 }
 
 fn saveClientRegistration(
@@ -1025,18 +1110,22 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
     var creds = try runDeviceAuth(allocator, transport, homeserver, client_id);
     errdefer creds.deinit(allocator);
 
-    // Initialise OlmAccount for this device (fresh — first launch).
-    const pickle_path = try olmPicklePath(allocator, cfg.credentials_path);
-    defer allocator.free(pickle_path);
-
-    var account = try olm_mod.OlmAccount.init(allocator);
-    defer account.deinit(allocator);
-
-    // Persist credentials and OlmAccount pickle immediately after auth so that
-    // if verification is interrupted or fails the credentials are not lost.
-    // runVerificationIfNeeded will pick them up on next startup.
+    // Persist credentials immediately after auth so that if verification is
+    // interrupted or fails the credentials are not lost.
     try saveCredentials(allocator, cfg.credentials_path, creds);
     log.info("unseal setup: credentials saved to {s}", .{cfg.credentials_path});
+
+    var runtime: MatrixRuntime = undefined;
+    try bootstrapMatrixRuntime(
+        &runtime,
+        allocator,
+        transport,
+        homeserver,
+        creds.access_token,
+        creds.device_id,
+        cfg.credentials_path,
+    );
+    defer runtime.deinit();
 
     // Upload device keys to the homeserver before running verification.
     var verification = device_verification_mod.DeviceVerification.init(
@@ -1048,7 +1137,9 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
         cfg.debug_verify,
     );
     defer verification.deinit();
+    verification.setMatrixDaemon(&runtime.daemon);
 
+    const account = runtime.key_manager.account orelse return error.AccountNotLoaded;
     verification.uploadDeviceKeys(transport, account) catch |err| {
         log.warn("unseal setup: uploadDeviceKeys failed ({}), continuing", .{err});
     };
@@ -1061,6 +1152,11 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
     if (!is_verified) {
         // Show menu and run verification
         const method = try unseal_verification_mod.displayVerificationMenu();
+        var daemon_thread = try std.Thread.spawn(.{}, runMatrixDaemonThread, .{&runtime.daemon});
+        defer {
+            runtime.daemon.stop();
+            daemon_thread.join();
+        }
 
         const result = try verification.runFlow(transport, .{
             .preferred_method = method,
@@ -1079,11 +1175,6 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
     };
     log.info("unseal setup: cross-signing keys uploaded", .{});
 
-    saveOlmPickle(allocator, pickle_path, account) catch |err| {
-        log.warn("unseal setup: failed to save olm pickle: {}", .{err});
-    };
-    log.info("unseal setup: olm pickle saved to {s}", .{pickle_path});
-
     return creds;
 }
 
@@ -1096,7 +1187,8 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
 ///
 /// Called by `main.ensureLoggedIn` on the fast-path (existing credentials)
 /// so that re-runs after a partial first-login also complete verification.
-/// `credentials_path` is used to derive the OlmAccount pickle sidecar path.
+/// `credentials_path` is used to derive the MatrixStore path and legacy
+/// migration pickle path.
 pub fn runVerificationIfNeeded(
     allocator: std.mem.Allocator,
     transport_fn: matrix_client_mod.TransportFn,
@@ -1106,12 +1198,17 @@ pub fn runVerificationIfNeeded(
 ) !void {
     const transport = matrix_client_mod.wrapTransport(transport_fn);
 
-    // Load (or create) the OlmAccount from the pickle sidecar.
-    const pickle_path = try olmPicklePath(allocator, credentials_path);
-    defer allocator.free(pickle_path);
-
-    var account = try loadOrInitOlmAccount(allocator, pickle_path);
-    defer account.deinit(allocator);
+    var runtime: MatrixRuntime = undefined;
+    try bootstrapMatrixRuntime(
+        &runtime,
+        allocator,
+        transport,
+        creds.homeserver,
+        creds.access_token,
+        creds.device_id,
+        credentials_path,
+    );
+    defer runtime.deinit();
 
     var verification = device_verification_mod.DeviceVerification.init(
         allocator,
@@ -1122,8 +1219,10 @@ pub fn runVerificationIfNeeded(
         debug_verify,
     );
     defer verification.deinit();
+    verification.setMatrixDaemon(&runtime.daemon);
 
     // (Re-)upload device keys so the homeserver always has our current key material.
+    const account = runtime.key_manager.account orelse return error.AccountNotLoaded;
     verification.uploadDeviceKeys(transport, account) catch |err| {
         log.warn("runVerificationIfNeeded: uploadDeviceKeys failed ({}), continuing", .{err});
     };
@@ -1137,6 +1236,11 @@ pub fn runVerificationIfNeeded(
 
     // Show menu and run verification
     const method = try unseal_verification_mod.displayVerificationMenu();
+    var daemon_thread = try std.Thread.spawn(.{}, runMatrixDaemonThread, .{&runtime.daemon});
+    defer {
+        runtime.daemon.stop();
+        daemon_thread.join();
+    }
 
     const result = try verification.runFlow(transport, .{
         .preferred_method = method,
@@ -1336,6 +1440,75 @@ test "saveCredentials and loadCredentials round-trip" {
     try std.testing.expectEqualStrings("tok_abc", loaded.access_token);
     try std.testing.expectEqualStrings("DEVTEST", loaded.device_id);
     try std.testing.expectEqualStrings("@alice:example.com", loaded.user_id);
+}
+
+test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into matrix.db" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    const legacy_pickle_path = try olmPicklePath(allocator, creds_path);
+    defer allocator.free(legacy_pickle_path);
+
+    var legacy_account = try olm_mod.OlmAccount.init(allocator);
+    defer legacy_account.deinit(allocator);
+    try saveOlmPickle(allocator, legacy_pickle_path, legacy_account);
+
+    var runtime: MatrixRuntime = undefined;
+    try bootstrapMatrixRuntime(
+        &runtime,
+        allocator,
+        mockTransport,
+        "https://example.com",
+        "tok_abc",
+        "DEVTEST",
+        creds_path,
+    );
+    defer runtime.deinit();
+
+    const row = try runtime.store.loadOlmAccount(allocator);
+    try std.testing.expect(row != null);
+    defer row.?.deinit(allocator);
+    try std.testing.expect(runtime.key_manager.account != null);
+}
+
+test "bootstrapMatrixRuntime keeps daemon and key manager pointers bound to returned runtime" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    // Regression: initializing through locals and returning by value left
+    // daemon/key-manager/store pointers bound to a dead stack frame, causing
+    // runtime sqlite PrepareFailed during live /sync verification.
+    var runtime: MatrixRuntime = undefined;
+    try bootstrapMatrixRuntime(
+        &runtime,
+        allocator,
+        mockTransport,
+        "https://example.com",
+        "tok_abc",
+        "DEVTEST",
+        creds_path,
+    );
+    defer runtime.deinit();
+
+    try std.testing.expect(runtime.key_manager.store == &runtime.store);
+    try std.testing.expect(runtime.key_manager.client == &runtime.client);
+    try std.testing.expect(runtime.daemon.store == &runtime.store);
+    try std.testing.expect(runtime.daemon.client == &runtime.client);
+    try std.testing.expect(runtime.daemon.key_manager == &runtime.key_manager);
 }
 
 test "runDeviceAuth returns credentials via mock transport" {

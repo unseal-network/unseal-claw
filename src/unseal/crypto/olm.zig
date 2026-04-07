@@ -1,6 +1,7 @@
 const std = @import("std");
 const c = @cImport({
     @cInclude("olm.h");
+    @cInclude("olm/sas.h");
 });
 
 pub const OlmError = error{
@@ -274,6 +275,120 @@ pub const OlmSession = struct {
         const result = try allocator.dupe(u8, plain_buf[0..actual_len]);
         allocator.free(plain_buf);
         return result;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// SAS ephemeral key pair (X25519 for SAS key agreement)
+// ---------------------------------------------------------------------------
+
+pub const SasKeyPair = struct {
+    allocator: std.mem.Allocator,
+    ptr: *c.OlmSAS,
+    backing: []u8,
+
+    pub fn generate(allocator: std.mem.Allocator) !SasKeyPair {
+        const size = c.olm_sas_size();
+        const backing = try allocator.alloc(u8, size);
+        errdefer allocator.free(backing);
+
+        const ptr: *c.OlmSAS = @ptrCast(@alignCast(backing.ptr));
+        _ = c.olm_sas(ptr);
+
+        const rand_len = c.olm_create_sas_random_length(ptr);
+        const rand = try allocator.alloc(u8, rand_len);
+        defer allocator.free(rand);
+        std.crypto.random.bytes(rand);
+
+        const rc = c.olm_create_sas(ptr, rand.ptr, rand_len);
+        if (rc == c.olm_error()) return OlmError.OlmInitFailed;
+
+        return .{
+            .allocator = allocator,
+            .ptr = ptr,
+            .backing = backing,
+        };
+    }
+
+    pub fn deinit(self: *SasKeyPair) void {
+        _ = c.olm_clear_sas(self.ptr);
+        self.allocator.free(self.backing);
+        self.* = undefined;
+    }
+
+    pub fn publicKeyBase64(self: *SasKeyPair, allocator: std.mem.Allocator) ![]u8 {
+        const len = c.olm_sas_pubkey_length(self.ptr);
+        const buf = try allocator.alloc(u8, len);
+        errdefer allocator.free(buf);
+        const rc = c.olm_sas_get_pubkey(self.ptr, buf.ptr, buf.len);
+        if (rc == c.olm_error()) return OlmError.OlmInitFailed;
+        return buf;
+    }
+
+    fn setTheirKey(self: *SasKeyPair, their_public_b64: []const u8) !void {
+        const key_copy = try self.allocator.dupe(u8, their_public_b64);
+        defer self.allocator.free(key_copy);
+        const rc = c.olm_sas_set_their_key(self.ptr, key_copy.ptr, key_copy.len);
+        if (rc == c.olm_error()) return OlmError.OlmInitFailed;
+    }
+
+    pub fn generateBytes(
+        self: *SasKeyPair,
+        allocator: std.mem.Allocator,
+        their_public_b64: []const u8,
+        info: []const u8,
+        output_len: usize,
+    ) ![]u8 {
+        try self.setTheirKey(their_public_b64);
+        const output = try allocator.alloc(u8, output_len);
+        errdefer allocator.free(output);
+        const rc = c.olm_sas_generate_bytes(self.ptr, info.ptr, info.len, output.ptr, output.len);
+        if (rc == c.olm_error()) return OlmError.OlmInitFailed;
+        return output;
+    }
+
+    pub fn calculateMac(
+        self: *SasKeyPair,
+        allocator: std.mem.Allocator,
+        their_public_b64: []const u8,
+        mac_method: []const u8,
+        input: []const u8,
+        info: []const u8,
+    ) ![]u8 {
+        try self.setTheirKey(their_public_b64);
+        const mac_len = c.olm_sas_mac_length(self.ptr);
+        const output = try allocator.alloc(u8, mac_len);
+        errdefer allocator.free(output);
+
+        const rc = if (std.mem.eql(u8, mac_method, "hkdf-hmac-sha256.v2") or
+            std.mem.eql(u8, mac_method, "org.matrix.msc3783.hkdf-hmac-sha256"))
+            c.olm_sas_calculate_mac_fixed_base64(
+                self.ptr,
+                input.ptr,
+                input.len,
+                info.ptr,
+                info.len,
+                output.ptr,
+                output.len,
+            )
+        else if (std.mem.eql(u8, mac_method, "hkdf-hmac-sha256"))
+            c.olm_sas_calculate_mac_long_kdf(
+                self.ptr,
+                input.ptr,
+                input.len,
+                info.ptr,
+                info.len,
+                output.ptr,
+                output.len,
+            )
+        else
+            c.olm_error();
+
+        if (rc == c.olm_error()) {
+            allocator.free(output);
+            return error.NoSupportedMac;
+        }
+        return output;
     }
 };
 

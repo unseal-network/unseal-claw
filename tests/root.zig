@@ -1,8 +1,4 @@
-//! Test suite root for tests directory
-
-const std = @import("std");
-
-// Import all test files
-comptime {
-    _ = @import("crypto/device_verification_test.zig");
-}
+//! Test suite root for tests directory.
+//!
+//! Unseal device-verification coverage now lives with the implementation tests
+//! under src/unseal/crypto/device_verification.zig, so this root stays empty.

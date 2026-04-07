@@ -715,7 +715,7 @@ test "RuntimeProviderBundle.hotSwap replaces primary provider without crash or l
         .model = "claude-opus-4-5",
         .base_url = null,
         .soul = null,
-        .expires_at = std.time.timestamp() + 3600,
+        .expires_at_ms = std.time.milliTimestamp() + 3_600_000,
     });
 
     // Verify the new primary key is stored.
@@ -741,7 +741,7 @@ test "RuntimeProviderBundle.hotSwap can be called multiple times" {
         .model = "claude-3-sonnet",
         .base_url = null,
         .soul = null,
-        .expires_at = std.time.timestamp() + 3600,
+        .expires_at_ms = std.time.milliTimestamp() + 3_600_000,
     });
     try bundle.hotSwap(std.testing.allocator, .{
         .api_key = "sk-second",
@@ -749,7 +749,7 @@ test "RuntimeProviderBundle.hotSwap can be called multiple times" {
         .model = "openrouter/auto",
         .base_url = null,
         .soul = null,
-        .expires_at = std.time.timestamp() + 7200,
+        .expires_at_ms = std.time.milliTimestamp() + 7_200_000,
     });
 
     try std.testing.expectEqualStrings("sk-second", bundle.primary_key.?);

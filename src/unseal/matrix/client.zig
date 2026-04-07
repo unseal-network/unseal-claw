@@ -117,12 +117,14 @@ pub const TimelineEvent = struct {
     event_id: []u8,
     sender: []u8,
     event_type: []u8,
+    state_key: ?[]u8 = null,
     content_json: []u8,
     origin_server_ts: i64,
     pub fn deinit(self: TimelineEvent, allocator: std.mem.Allocator) void {
         allocator.free(self.event_id);
         allocator.free(self.sender);
         allocator.free(self.event_type);
+        if (self.state_key) |value| allocator.free(value);
         allocator.free(self.content_json);
     }
 };
@@ -686,6 +688,11 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
                                 try expectStringValue(tev_obj.get("type") orelse return error.MissingType),
                             );
                             errdefer allocator.free(et);
+                            const state_key: ?[]u8 = if (tev_obj.get("state_key")) |sk|
+                                try allocator.dupe(u8, try expectStringValue(sk))
+                            else
+                                null;
+                            errdefer if (state_key) |value| allocator.free(value);
                             const cj = if (tev_obj.get("content")) |c|
                                 try std.json.Stringify.valueAlloc(allocator, c, .{})
                             else
@@ -699,6 +706,7 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
                                 .event_id = event_id,
                                 .sender = sndr,
                                 .event_type = et,
+                                .state_key = state_key,
                                 .content_json = cj,
                                 .origin_server_ts = ts,
                             });
@@ -841,6 +849,11 @@ fn parseRoomMessages(allocator: std.mem.Allocator, body: []const u8) !RoomMessag
                 try expectStringValue(evo.get("type") orelse return error.MissingType),
             );
             errdefer allocator.free(et);
+            const state_key: ?[]u8 = if (evo.get("state_key")) |sk|
+                try allocator.dupe(u8, try expectStringValue(sk))
+            else
+                null;
+            errdefer if (state_key) |value| allocator.free(value);
             const cj = if (evo.get("content")) |c|
                 try std.json.Stringify.valueAlloc(allocator, c, .{})
             else
@@ -854,6 +867,7 @@ fn parseRoomMessages(allocator: std.mem.Allocator, body: []const u8) !RoomMessag
                 .event_id = event_id,
                 .sender = sndr,
                 .event_type = et,
+                .state_key = state_key,
                 .content_json = cj,
                 .origin_server_ts = ts,
             });
@@ -1235,7 +1249,7 @@ fn parseSyncResponseAllocationTest(allocator: std.mem.Allocator) !void {
         \\ ]},
         \\ "rooms":{"join":{"!r:hs":{
         \\   "timeline":{"events":[
-        \\     {"event_id":"$e1","type":"m.room.message","sender":"@alice:hs","content":{"body":"hi"},"origin_server_ts":1}
+        \\     {"event_id":"$e1","type":"m.room.member","sender":"@alice:hs","state_key":"@alice:hs","content":{"membership":"join"},"origin_server_ts":1}
         \\   ]},
         \\   "state":{"events":[
         \\     {"type":"m.room.member","state_key":"@alice:hs","content":{"membership":"join"}}
@@ -1353,6 +1367,7 @@ test "MatrixClient.sync parses joined_rooms and device_lists_changed" {
     try std.testing.expectEqual(@as(usize, 1), result.joined_rooms.len);
     try std.testing.expectEqualStrings("!r:hs", result.joined_rooms[0].room_id);
     try std.testing.expectEqual(@as(usize, 1), result.joined_rooms[0].timeline.len);
+    try std.testing.expect(result.joined_rooms[0].timeline[0].state_key == null);
     try std.testing.expectEqual(@as(usize, 1), result.device_lists_changed.len);
     try std.testing.expectEqualStrings("@b:hs", result.device_lists_changed[0]);
     try std.testing.expect(result.otk_counts != null);
@@ -1372,6 +1387,35 @@ test "MatrixClient.getRoomMessages parses chunk" {
     try std.testing.expectEqual(@as(usize, 1), result.chunk.len);
     try std.testing.expectEqualStrings("$m1", result.chunk[0].event_id);
     try std.testing.expectEqual(@as(i64, 42), result.chunk[0].origin_server_ts);
+    try std.testing.expect(result.chunk[0].state_key == null);
+}
+
+test "MatrixClient.sync preserves timeline state_key for state events" {
+    const alloc = std.testing.allocator;
+    const body =
+        \\{"next_batch":"s1","rooms":{"join":{"!r:hs":{"timeline":{"events":[
+        \\  {"event_id":"$e1","sender":"@alice:hs","type":"m.room.member","state_key":"@alice:hs","content":{"membership":"join"},"origin_server_ts":1}
+        \\]},"state":{"events":[]}}}},"device_lists":{}}
+    ;
+    const result = try parseSyncResponse(alloc, body);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), result.joined_rooms.len);
+    try std.testing.expectEqualStrings("@alice:hs", result.joined_rooms[0].timeline[0].state_key.?);
+}
+
+test "MatrixClient.getRoomMessages preserves timeline state_key for state events" {
+    const alloc = std.testing.allocator;
+    const body =
+        \\{"start":"s1","chunk":[
+        \\  {"event_id":"$e1","sender":"@alice:hs","type":"m.room.member","state_key":"@alice:hs","content":{"membership":"join"},"origin_server_ts":1}
+        \\]}
+    ;
+    const result = try parseRoomMessages(alloc, body);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), result.chunk.len);
+    try std.testing.expectEqualStrings("@alice:hs", result.chunk[0].state_key.?);
 }
 
 test "MatrixClient.getRoomMessages returns explicit error on non-200" {

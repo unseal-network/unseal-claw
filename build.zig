@@ -378,6 +378,11 @@ fn addEmbeddedWasm3(module: *std.Build.Module, b: *std.Build, target: std.Build.
     module.linkLibrary(wasm3_dep.artifact("wasm3"));
 }
 
+fn addLibolmDeps(module: *std.Build.Module, b: *std.Build) void {
+    module.addIncludePath(b.path("vendor/libolm"));
+    module.addObjectFile(b.path("vendor/libolm/libolm.a"));
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -535,8 +540,7 @@ pub fn build(b: *std.Build) void {
             addEmbeddedWasm3(module, b, target, optimize);
         }
         if (enable_channel_unseal) {
-            module.addIncludePath(b.path("vendor/libolm"));
-            module.addObjectFile(b.path("vendor/libolm/libolm.a"));
+            addLibolmDeps(module, b);
         }
         break :blk module;
     };
@@ -594,6 +598,9 @@ pub fn build(b: *std.Build) void {
             nullclaw_exe.root_module.linkSystemLibrary("pq", .{});
             unseal_exe.root_module.linkSystemLibrary("pq", .{});
         }
+        if (enable_channel_unseal) {
+            addLibolmDeps(unseal_exe.root_module, b);
+        }
     }
     nullclaw_exe.dead_strip_dylibs = true;
     unseal_exe.dead_strip_dylibs = true;
@@ -646,6 +653,9 @@ pub fn build(b: *std.Build) void {
 
         const exe_tests = b.addTest(.{ .root_module = nullclaw_exe.root_module });
         const unseal_tests = b.addTest(.{ .root_module = unseal_exe.root_module });
+        if (enable_channel_unseal) {
+            addLibolmDeps(unseal_tests.root_module, b);
+        }
         test_step.dependOn(&b.addRunArtifact(lib_tests).step);
         test_step.dependOn(&b.addRunArtifact(exe_tests).step);
         test_step.dependOn(&b.addRunArtifact(unseal_tests).step);

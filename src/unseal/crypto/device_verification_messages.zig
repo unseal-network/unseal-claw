@@ -1,70 +1,70 @@
 const std = @import("std");
 
 const SAS_EMOJI = [64][]const u8{
-    "\xf0\x9f\x90\xb6",
-    "\xf0\x9f\x90\xb1",
-    "\xf0\x9f\xa6\x85",
-    "\xf0\x9f\x90\xb4",
-    "\xf0\x9f\xa6\x8b",
-    "\xf0\x9f\x90\xb7",
-    "\xf0\x9f\xa5\x95",
-    "\xf0\x9f\x8c\xbc",
-    "\xf0\x9f\x8c\xb7",
-    "\xf0\x9f\x8c\xb9",
-    "\xf0\x9f\x8c\xba",
-    "\xf0\x9f\x8c\xb8",
-    "\xf0\x9f\x8c\xb5",
-    "\xf0\x9f\x8c\xb4",
-    "\xf0\x9f\x8c\xb2",
-    "\xf0\x9f\x8c\xb3",
-    "\xf0\x9f\x8d\x81",
-    "\xf0\x9f\x8d\x82",
-    "\xf0\x9f\x8d\x83",
-    "\xf0\x9f\x8c\xbf",
-    "\xf0\x9f\x8d\x80",
-    "\xf0\x9f\x8d\x84",
-    "\xf0\x9f\x8c\xb0",
-    "\xf0\x9f\x8c\xb1",
-    "\xf0\x9f\x8d\x8e",
-    "\xf0\x9f\x8d\x8a",
-    "\xf0\x9f\x8d\x89",
-    "\xf0\x9f\x8d\x87",
-    "\xf0\x9f\x8d\x93",
-    "\xf0\x9f\x8d\x88",
-    "\xf0\x9f\x8d\x92",
-    "\xf0\x9f\x8d\x91",
-    "\xf0\x9f\x8d\x8d",
-    "\xf0\x9f\xa5\x9d",
-    "\xf0\x9f\x8d\x85",
-    "\xf0\x9f\xa5\x91",
-    "\xf0\x9f\x8d\x86",
-    "\xf0\x9f\xa5\x94",
-    "\xf0\x9f\x8c\xbd",
-    "\xf0\x9f\x8c\xae",
-    "\xf0\x9f\x8c\xaf",
-    "\xf0\x9f\xa5\x99",
-    "\xf0\x9f\xa5\x9a",
-    "\xf0\x9f\x8d\xb3",
-    "\xf0\x9f\xa5\x98",
-    "\xf0\x9f\x8d\xb2",
-    "\xf0\x9f\xa5\x97",
-    "\xf0\x9f\x8d\xbf",
-    "\xf0\x9f\xa5\xab",
-    "\xf0\x9f\x8d\xb1",
-    "\xf0\x9f\x8d\x98",
-    "\xf0\x9f\x8d\x99",
-    "\xf0\x9f\x8d\x9a",
-    "\xf0\x9f\x8d\x9b",
-    "\xf0\x9f\x8d\x9c",
-    "\xf0\x9f\x8d\x9d",
-    "\xf0\x9f\x8d\xa0",
-    "\xf0\x9f\x8d\xa2",
-    "\xf0\x9f\x8d\xa3",
-    "\xf0\x9f\x8d\xa4",
-    "\xf0\x9f\x8d\xa5",
-    "\xf0\x9f\x8d\xa1",
-    "\xf0\x9f\x8d\xa6",
-    "\xf0\x9f\x8d\xa7",
+    "\xf0\x9f\x90\xb6", // 🐶
+    "\xf0\x9f\x90\xb1", // 🐱
+    "\xf0\x9f\xa6\x81", // 🦁
+    "\xf0\x9f\x90\x8e", // 🐎
+    "\xf0\x9f\xa6\x84", // 🦄
+    "\xf0\x9f\x90\xb7", // 🐷
+    "\xf0\x9f\x90\x98", // 🐘
+    "\xf0\x9f\x90\xb0", // 🐰
+    "\xf0\x9f\x90\xbc", // 🐼
+    "\xf0\x9f\x90\x93", // 🐓
+    "\xf0\x9f\x90\xa7", // 🐧
+    "\xf0\x9f\x90\xa2", // 🐢
+    "\xf0\x9f\x90\x9f", // 🐟
+    "\xf0\x9f\x90\x99", // 🐙
+    "\xf0\x9f\xa6\x8b", // 🦋
+    "\xf0\x9f\x8c\xb7", // 🌷
+    "\xf0\x9f\x8c\xb3", // 🌳
+    "\xf0\x9f\x8c\xb5", // 🌵
+    "\xf0\x9f\x8d\x84", // 🍄
+    "\xf0\x9f\x8c\x8f", // 🌏
+    "\xf0\x9f\x8c\x99", // 🌙
+    "\xe2\x98\x81\xef\xb8\x8f", // ☁️
+    "\xf0\x9f\x94\xa5", // 🔥
+    "\xf0\x9f\x8d\x8c", // 🍌
+    "\xf0\x9f\x8d\x8e", // 🍎
+    "\xf0\x9f\x8d\x93", // 🍓
+    "\xf0\x9f\x8c\xbd", // 🌽
+    "\xf0\x9f\x8d\x95", // 🍕
+    "\xf0\x9f\x8e\x82", // 🎂
+    "\xe2\x9d\xa4\xef\xb8\x8f", // ❤️
+    "\xf0\x9f\x99\x82", // 🙂
+    "\xf0\x9f\xa4\x96", // 🤖
+    "\xf0\x9f\x8e\xa9", // 🎩
+    "\xf0\x9f\x91\x93", // 👓
+    "\xf0\x9f\x94\xa7", // 🔧
+    "\xf0\x9f\x8e\x85", // 🎅
+    "\xf0\x9f\x91\x8d", // 👍
+    "\xe2\x98\x82\xef\xb8\x8f", // ☂️
+    "\xe2\x8c\x9b", // ⌛
+    "\xe2\x8f\xb0", // ⏰
+    "\xf0\x9f\x8e\x81", // 🎁
+    "\xf0\x9f\x92\xa1", // 💡
+    "\xf0\x9f\x93\x95", // 📕
+    "\xe2\x9c\x8f\xef\xb8\x8f", // ✏️
+    "\xf0\x9f\x93\x8e", // 📎
+    "\xe2\x9c\x82\xef\xb8\x8f", // ✂️
+    "\xf0\x9f\x94\x92", // 🔒
+    "\xf0\x9f\x94\x91", // 🔑
+    "\xf0\x9f\x94\xa8", // 🔨
+    "\xe2\x98\x8e\xef\xb8\x8f", // ☎️
+    "\xf0\x9f\x8f\x81", // 🏁
+    "\xf0\x9f\x9a\x82", // 🚂
+    "\xf0\x9f\x9a\xb2", // 🚲
+    "\xe2\x9c\x88\xef\xb8\x8f", // ✈️
+    "\xf0\x9f\x9a\x80", // 🚀
+    "\xf0\x9f\x8f\x86", // 🏆
+    "\xe2\x9a\xbd", // ⚽
+    "\xf0\x9f\x8e\xb8", // 🎸
+    "\xf0\x9f\x8e\xba", // 🎺
+    "\xf0\x9f\x94\x94", // 🔔
+    "\xe2\x9a\x93", // ⚓
+    "\xf0\x9f\x8e\xa7", // 🎧
+    "\xf0\x9f\x93\x81", // 📁
+    "\xf0\x9f\x93\x8c", // 📌
 };
 
 pub const StartArgs = struct {
@@ -341,7 +341,7 @@ fn buildCanonicalSasInfo(allocator: std.mem.Allocator, input: TestSasInput) ![]u
 fn buildCanonicalSasInfoFromArgs(allocator: std.mem.Allocator, args: SasDerivationArgs) ![]u8 {
     return std.fmt.allocPrint(
         allocator,
-        "MATRIX_KEY_VERIFICATION_SAS|{s}|{s}|{s}|{s}|{s}|{s}|{s}",
+        "MATRIX_KEY_VERIFICATION_SAS{s}{s}{s}{s}{s}{s}{s}",
         .{
             args.initiator_user_id,
             args.initiator_device_id,
@@ -352,6 +352,10 @@ fn buildCanonicalSasInfoFromArgs(allocator: std.mem.Allocator, args: SasDerivati
             args.transaction_id,
         },
     );
+}
+
+pub fn buildSasInfo(allocator: std.mem.Allocator, args: SasDerivationArgs) ![]u8 {
+    return buildCanonicalSasInfoFromArgs(allocator, args);
 }
 
 fn deriveSasOkm(allocator: std.mem.Allocator, args: SasDerivationArgs) ![std.crypto.hash.sha2.Sha256.digest_length]u8 {
@@ -465,19 +469,21 @@ pub fn canonicalizeStartContent(allocator: std.mem.Allocator, start_content: []c
 
 pub fn deriveEmoji(allocator: std.mem.Allocator, args: SasDerivationArgs) ![7][]const u8 {
     const okm = try deriveSasOkm(allocator, args);
+    return deriveEmojiFromBytes(okm[0..6]);
+}
 
+pub fn deriveEmojiFromBytes(sas_bytes: []const u8) [7][]const u8 {
     var bits: u64 = 0;
-    for (okm[0..6]) |byte| {
+    for (sas_bytes[0..6]) |byte| {
         bits = (bits << 8) | byte;
     }
 
     var emoji: [7][]const u8 = undefined;
-    var index: usize = 6;
-    while (true) {
-        const value: u6 = @truncate((bits >> @intCast(index * 6)) & 0x3F);
-        emoji[6 - index] = SAS_EMOJI[value];
-        if (index == 0) break;
-        index -= 1;
+    var index: usize = 0;
+    while (index < 7) : (index += 1) {
+        const shift = 42 - (index * 6);
+        const value: u6 = @truncate((bits >> @intCast(shift)) & 0x3F);
+        emoji[index] = SAS_EMOJI[value];
     }
 
     return emoji;
@@ -485,6 +491,10 @@ pub fn deriveEmoji(allocator: std.mem.Allocator, args: SasDerivationArgs) ![7][]
 
 pub fn deriveDecimal(allocator: std.mem.Allocator, args: SasDerivationArgs) !DecimalSas {
     const okm = try deriveSasOkm(allocator, args);
+    return deriveDecimalFromBytes(okm[0..5]);
+}
+
+pub fn deriveDecimalFromBytes(okm: []const u8) DecimalSas {
     return .{
         .first = @as(u16, @intCast(((@as(u16, okm[0]) << 5) | (@as(u16, okm[1]) >> 3)) + 1000)),
         .second = @as(u16, @intCast((((@as(u16, okm[1]) & 0x7) << 10) | (@as(u16, okm[2]) << 2) | (@as(u16, okm[3]) >> 6)) + 1000)),
@@ -508,13 +518,12 @@ pub fn deriveEmojiForTest(allocator: std.mem.Allocator, input: TestSasInput) ![]
     var filled: usize = 0;
     errdefer freeEmojiListPartial(allocator, list, filled);
 
-    var i: usize = 6;
-    while (true) {
-        const idx: u6 = @truncate((bits >> @intCast(i * 6)) & 0x3F);
-        list[6 - i] = try std.fmt.allocPrint(allocator, "emoji_{d}", .{idx});
+    var i: usize = 0;
+    while (i < 7) : (i += 1) {
+        const shift = 42 - (i * 6);
+        const idx: u6 = @truncate((bits >> @intCast(shift)) & 0x3F);
+        list[i] = try std.fmt.allocPrint(allocator, "emoji_{d}", .{idx});
         filled += 1;
-        if (i == 0) break;
-        i -= 1;
     }
 
     return list;
@@ -1041,4 +1050,24 @@ test "production sas derivation is deterministic for canonical session inputs" {
     for (emoji, emoji_again) |lhs, rhs| {
         try std.testing.expectEqualStrings(lhs, rhs);
     }
+}
+
+test "production sas info string uses spec concatenation without separators" {
+    const info = try buildCanonicalSasInfoFromArgs(std.testing.allocator, .{
+        .shared_secret = "shared-secret-32-bytes-placeholder",
+        .initiator_user_id = "@user:example.com",
+        .initiator_device_id = "INIT",
+        .initiator_pubkey_b64 = "initiator-pubkey-b64",
+        .responder_user_id = "@user:example.com",
+        .responder_device_id = "RESP",
+        .responder_pubkey_b64 = "responder-pubkey-b64",
+        .transaction_id = "txn-init",
+    });
+    defer std.testing.allocator.free(info);
+
+    try std.testing.expectEqualStrings(
+        "MATRIX_KEY_VERIFICATION_SAS@user:example.comINITinitiator-pubkey-b64@user:example.comRESPresponder-pubkey-b64txn-init",
+        info,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, info, "|") == null);
 }

@@ -4,6 +4,7 @@ const store_mod = @import("../matrix/store.zig");
 const megolm = @import("megolm.zig");
 const olm = @import("olm.zig");
 const sessions = @import("sessions.zig");
+const log = std.log.scoped(.unseal_key_manager);
 
 pub const KeyManagerError = error{
     AccountNotLoaded,
@@ -18,10 +19,16 @@ pub const KeyManagerError = error{
     MissingCiphertext,
     MissingContent,
     MissingSession,
+    MissingKeysObject,
+    MissingIdentityKey,
+    MissingSigningKey,
+    MissingOneTimeKey,
+    NoTargetDevices,
 };
 
 pub const OTK_REPLENISH_THRESHOLD: u32 = 20;
 pub const OTK_REPLENISH_COUNT: usize = 50;
+const LEGACY_OLM_PICKLE_KEY = "nullclaw-olm-pickle-key-v1";
 
 pub const PendingA2DEvent = struct {
     sender_key: []u8,
@@ -48,6 +55,34 @@ pub const StoredKeyInfo = struct {
         allocator.free(self.room_id);
         allocator.free(self.session_id);
         allocator.free(self.sender_key);
+    }
+};
+
+const RefreshedDeviceKey = struct {
+    device_id: []u8,
+    identity_key: []u8,
+    signing_key: []u8,
+    keys_json: []u8,
+    verified: bool,
+
+    fn deinit(self: RefreshedDeviceKey, allocator: std.mem.Allocator) void {
+        allocator.free(self.device_id);
+        allocator.free(self.identity_key);
+        allocator.free(self.signing_key);
+        allocator.free(self.keys_json);
+    }
+};
+
+const OutboundOlmMutation = struct {
+    sender_key: []u8,
+    previous_session_id: ?[]u8,
+    previous_pickle: ?[]u8,
+    previous_dirty: bool,
+
+    fn deinit(self: OutboundOlmMutation, allocator: std.mem.Allocator) void {
+        allocator.free(self.sender_key);
+        if (self.previous_session_id) |value| allocator.free(value);
+        if (self.previous_pickle) |value| allocator.free(value);
     }
 };
 
@@ -133,6 +168,10 @@ pub const KeyManager = struct {
             const signing_key = try self.allocator.dupe(u8, try extractEd25519Key(keys_json));
             errdefer self.allocator.free(signing_key);
 
+            const pickled_account = try account.pickle(self.allocator, &pickle_key);
+            defer self.allocator.free(pickled_account);
+            try self.store.saveOlmAccount(pickled_account, identity_key, signing_key);
+
             self.replaceLoadedState(account, identity_key, signing_key);
         }
 
@@ -154,8 +193,54 @@ pub const KeyManager = struct {
             try restored_cache.putRestored(row.sender_key, row.session_id, session);
         }
 
+        const pending_rows = try self.store.listPendingOlmSessions(self.allocator);
+        defer {
+            for (pending_rows) |row| row.deinit(self.allocator);
+            self.allocator.free(pending_rows);
+        }
+
+        for (pending_rows) |row| {
+            const session = try olm.OlmSession.fromPickle(self.allocator, row.pickle, &pickle_key);
+            errdefer session.deinit(self.allocator);
+            try restored_cache.putRestored(row.sender_key, row.session_id, session);
+            restored_cache.getEntry(row.sender_key).?.dirty = true;
+        }
+
         self.session_cache.deinit();
         self.session_cache = restored_cache;
+    }
+
+    pub fn importLegacyOlmAccountIfPresent(self: *KeyManager, pickle_path: []const u8) !bool {
+        if (try self.store.loadOlmAccount(self.allocator)) |row| {
+            row.deinit(self.allocator);
+            return false;
+        }
+
+        const pickled = std.fs.cwd().readFileAlloc(self.allocator, pickle_path, 64 * 1024) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        defer self.allocator.free(pickled);
+
+        const account = olm.OlmAccount.fromPickle(self.allocator, pickled, LEGACY_OLM_PICKLE_KEY) catch |err| {
+            log.warn("legacy olm pickle import failed for {s}: {}", .{ pickle_path, err });
+            return false;
+        };
+        defer account.deinit(self.allocator);
+
+        const keys_json = try account.identityKeys(self.allocator);
+        defer self.allocator.free(keys_json);
+
+        const identity_key = try self.allocator.dupe(u8, olm.extractCurve25519Key(keys_json));
+        defer self.allocator.free(identity_key);
+        const signing_key = try self.allocator.dupe(u8, try extractEd25519Key(keys_json));
+        defer self.allocator.free(signing_key);
+
+        const pickle_key = self.derivePickleKey();
+        const pickled_account = try account.pickle(self.allocator, &pickle_key);
+        defer self.allocator.free(pickled_account);
+        try self.store.saveOlmAccount(pickled_account, identity_key, signing_key);
+        return true;
     }
 
     pub fn persistToStore(self: *KeyManager) !void {
@@ -174,7 +259,7 @@ pub const KeyManager = struct {
             const pickled_session = try entry.session.pickle(self.allocator, &pickle_key);
             defer self.allocator.free(pickled_session);
 
-            try self.store.replaceOlmSession(entry.session_id, entry.sender_key, pickled_session);
+            try self.store.persistOlmSessionDurably(entry.session_id, entry.sender_key, pickled_session);
             entry.dirty = false;
         }
     }
@@ -462,6 +547,370 @@ pub const KeyManager = struct {
         return plaintext;
     }
 
+    pub fn refreshDeviceKeysForUser(self: *KeyManager, allocator: std.mem.Allocator, user_id: []const u8) !void {
+        const query_body = try std.fmt.allocPrint(allocator, "{{{f}:[]}}", .{std.json.fmt(user_id, .{})});
+        defer allocator.free(query_body);
+
+        const response_body = try self.client.queryKeys(query_body);
+        defer self.allocator.free(response_body);
+
+        const refreshed = try parseQueriedDeviceKeys(allocator, self.store, user_id, response_body);
+        defer {
+            for (refreshed) |entry| entry.deinit(allocator);
+            allocator.free(refreshed);
+        }
+
+        try self.store.deleteDeviceKeysForUser(user_id);
+        for (refreshed) |entry| {
+            try self.store.saveDeviceKey(
+                user_id,
+                entry.device_id,
+                entry.identity_key,
+                entry.signing_key,
+                entry.keys_json,
+                entry.verified,
+            );
+        }
+    }
+
+    pub fn sendEncryptedToUserDevices(
+        self: *KeyManager,
+        allocator: std.mem.Allocator,
+        sender_user_id: []const u8,
+        target_user_id: []const u8,
+        target_device_id: ?[]const u8,
+        event_type: []const u8,
+        content_json: []const u8,
+        txn_id: []const u8,
+    ) !void {
+        const account = self.account orelse return KeyManagerError.AccountNotLoaded;
+        const our_identity_key = self.identity_key orelse return KeyManagerError.IdentityKeyNotLoaded;
+
+        const devices = try self.loadTargetDevices(allocator, target_user_id, target_device_id);
+        defer {
+            for (devices) |entry| entry.deinit(allocator);
+            allocator.free(devices);
+        }
+
+        const plaintext = try buildOlmInnerEventJson(
+            allocator,
+            sender_user_id,
+            self.device_id,
+            event_type,
+            content_json,
+        );
+        defer allocator.free(plaintext);
+
+        var messages_json: std.ArrayListUnmanaged(u8) = .empty;
+        defer messages_json.deinit(allocator);
+        var writer = messages_json.writer(allocator);
+
+        try writer.print("{{{f}:{{", .{std.json.fmt(target_user_id, .{})});
+
+        var first_device = true;
+        var sent_count: usize = 0;
+        var mutations: std.ArrayListUnmanaged(OutboundOlmMutation) = .empty;
+        defer {
+            for (mutations.items) |mutation| mutation.deinit(self.allocator);
+            mutations.deinit(self.allocator);
+        }
+
+        errdefer self.rollbackOutboundOlmMutations(mutations.items);
+
+        const pickle_key = self.derivePickleKey();
+
+        for (devices) |device| {
+            if (std.mem.eql(u8, sender_user_id, target_user_id) and std.mem.eql(u8, device.device_id, self.device_id)) {
+                continue;
+            }
+
+            try self.ensureOutboundSession(allocator, account, target_user_id, device.device_id, device.identity_key);
+            const entry = self.session_cache.getEntry(device.identity_key) orelse return KeyManagerError.MissingSession;
+
+            const mutation = try snapshotOutboundOlmMutation(
+                self.allocator,
+                &pickle_key,
+                device.identity_key,
+                entry,
+            );
+            errdefer mutation.deinit(self.allocator);
+
+            const ciphertext = try entry.session.encrypt(self.allocator, plaintext);
+            defer self.allocator.free(ciphertext.body);
+            entry.dirty = true;
+
+            const staged_pickle = try entry.session.pickle(self.allocator, &pickle_key);
+            defer self.allocator.free(staged_pickle);
+            try self.store.stagePendingOlmSession(entry.session_id, entry.sender_key, staged_pickle);
+
+            try mutations.append(self.allocator, mutation);
+
+            const encrypted_content = try buildOlmEncryptedContentJson(
+                allocator,
+                our_identity_key,
+                device.identity_key,
+                ciphertext,
+            );
+            defer allocator.free(encrypted_content);
+
+            if (!first_device) try writer.writeByte(',');
+            first_device = false;
+            sent_count += 1;
+            try writer.print("{f}:{s}", .{
+                std.json.fmt(device.device_id, .{}),
+                encrypted_content,
+            });
+        }
+
+        if (sent_count == 0) return KeyManagerError.NoTargetDevices;
+
+        try writer.writeAll("}}");
+        const owned_messages_json = try messages_json.toOwnedSlice(allocator);
+        defer allocator.free(owned_messages_json);
+
+        try self.client.sendToDevice("m.room.encrypted", txn_id, owned_messages_json);
+        self.persistToStore() catch |err| {
+            log.warn("persist outbound sessions after send failed: {}", .{err});
+        };
+    }
+
+    pub fn sendRoomEvent(
+        self: *KeyManager,
+        allocator: std.mem.Allocator,
+        sender_user_id: []const u8,
+        room_id: []const u8,
+        event_type: []const u8,
+        content_json: []const u8,
+        txn_id: []const u8,
+    ) ![]u8 {
+        const room_state = try self.store.loadRoomState(allocator, room_id, "m.room.encryption", "");
+        defer if (room_state) |*row| row.deinit(allocator);
+
+        if (room_state == null) {
+            return self.client.sendRoomEvent(room_id, event_type, content_json, txn_id);
+        }
+
+        const algorithm = (try extractMegolmAlgorithm(allocator, room_state.?.content_json)) orelse
+            return self.client.sendRoomEvent(room_id, event_type, content_json, txn_id);
+        defer allocator.free(algorithm);
+
+        if (!std.mem.eql(u8, algorithm, "m.megolm.v1.aes-sha2")) {
+            return self.client.sendRoomEvent(room_id, event_type, content_json, txn_id);
+        }
+
+        const signing_key = self.signing_key orelse return KeyManagerError.SigningKeyNotLoaded;
+        const identity_key = self.identity_key orelse return KeyManagerError.IdentityKeyNotLoaded;
+
+        var outbound = try self.loadOrCreateOutboundMegolm(allocator, room_id);
+        defer outbound.session.deinit(self.allocator);
+        defer allocator.free(outbound.session_id);
+
+        if (outbound.is_new) {
+            const session_key = try outbound.session.getSessionKey(allocator);
+            defer allocator.free(session_key);
+            const room_key_content = try buildRoomKeyContentJson(
+                allocator,
+                room_id,
+                outbound.session_id,
+                session_key,
+                signing_key,
+            );
+            defer allocator.free(room_key_content);
+
+            const members = try self.store.getRoomMembers(allocator, room_id);
+            defer {
+                for (members) |*member| member.deinit(allocator);
+                allocator.free(members);
+            }
+
+            var share_index: usize = 0;
+            for (members) |member| {
+                if (!std.mem.eql(u8, member.membership, "join")) continue;
+
+                const key_txn_id = try std.fmt.allocPrint(allocator, "{s}-key-{d}", .{ txn_id, share_index });
+                defer allocator.free(key_txn_id);
+                share_index += 1;
+
+                self.sendEncryptedToUserDevices(
+                    allocator,
+                    sender_user_id,
+                    member.user_id,
+                    null,
+                    "m.room_key",
+                    room_key_content,
+                    key_txn_id,
+                ) catch |err| switch (err) {
+                    KeyManagerError.NoTargetDevices => {
+                        if (!std.mem.eql(u8, member.user_id, sender_user_id)) return err;
+                    },
+                    else => return err,
+                };
+            }
+        }
+
+        const plaintext = try buildMegolmPlaintextEventJson(
+            allocator,
+            sender_user_id,
+            self.device_id,
+            signing_key,
+            room_id,
+            event_type,
+            content_json,
+        );
+        defer allocator.free(plaintext);
+
+        const ciphertext = try outbound.session.encrypt(allocator, plaintext);
+        defer allocator.free(ciphertext);
+
+        const pickle_key = self.derivePickleKey();
+        const pickled = try outbound.session.pickle(self.allocator, &pickle_key);
+        defer self.allocator.free(pickled);
+        const message_index = outbound.session.getMessageIndex();
+        try self.store.saveMegolmOutbound(
+            room_id,
+            outbound.session_id,
+            pickled,
+            message_index,
+            outbound.created_at,
+            false,
+            outbound.rotation_messages,
+            outbound.rotation_ms,
+        );
+
+        const encrypted_content = try buildMegolmEncryptedRoomContentJson(
+            allocator,
+            identity_key,
+            outbound.session_id,
+            ciphertext,
+        );
+        defer allocator.free(encrypted_content);
+
+        return self.client.sendRoomEvent(room_id, "m.room.encrypted", encrypted_content, txn_id);
+    }
+
+    fn rollbackOutboundOlmMutations(self: *KeyManager, mutations: []const OutboundOlmMutation) void {
+        const pickle_key = self.derivePickleKey();
+
+        for (mutations) |mutation| {
+            self.store.clearPendingOlmSession(mutation.sender_key) catch {};
+
+            if (mutation.previous_pickle) |pickle| {
+                const restored_session = olm.OlmSession.fromPickle(self.allocator, pickle, &pickle_key) catch continue;
+                if (self.session_cache.getEntry(mutation.sender_key)) |entry| {
+                    entry.session.deinit(self.allocator);
+                    entry.session = restored_session;
+                    if (mutation.previous_session_id) |session_id| {
+                        const restored_session_id = self.allocator.dupe(u8, session_id) catch continue;
+                        self.allocator.free(entry.session_id);
+                        entry.session_id = restored_session_id;
+                    }
+                    entry.dirty = mutation.previous_dirty;
+                } else {
+                    restored_session.deinit(self.allocator);
+                }
+            } else {
+                self.session_cache.remove(mutation.sender_key);
+            }
+        }
+    }
+
+    fn loadTargetDevices(
+        self: *KeyManager,
+        allocator: std.mem.Allocator,
+        user_id: []const u8,
+        target_device_id: ?[]const u8,
+    ) ![]store_mod.UserDeviceKeyRow {
+        var devices = try self.store.listDeviceKeysForUser(allocator, user_id);
+        if (!hasMatchingTargetDevice(devices, target_device_id)) {
+            for (devices) |*entry| entry.deinit(allocator);
+            allocator.free(devices);
+
+            try self.refreshDeviceKeysForUser(allocator, user_id);
+            devices = try self.store.listDeviceKeysForUser(allocator, user_id);
+        }
+
+        if (!hasMatchingTargetDevice(devices, target_device_id)) return KeyManagerError.NoTargetDevices;
+        return devices;
+    }
+
+    fn ensureOutboundSession(
+        self: *KeyManager,
+        allocator: std.mem.Allocator,
+        account: olm.OlmAccount,
+        user_id: []const u8,
+        device_id: []const u8,
+        identity_key: []const u8,
+    ) !void {
+        if (self.session_cache.getEntry(identity_key) != null) return;
+
+        const claim_body = try std.fmt.allocPrint(
+            allocator,
+            "{{{f}:{{{f}:\"signed_curve25519\"}}}}",
+            .{ std.json.fmt(user_id, .{}), std.json.fmt(device_id, .{}) },
+        );
+        defer allocator.free(claim_body);
+
+        const response_body = try self.client.claimKeys(claim_body);
+        defer self.allocator.free(response_body);
+
+        const one_time_key = try parseClaimedOneTimeKey(allocator, response_body, user_id, device_id);
+        defer allocator.free(one_time_key);
+
+        const session = try olm.OlmSession.initOutbound(
+            self.allocator,
+            account,
+            identity_key,
+            one_time_key,
+        );
+        try self.session_cache.put(identity_key, session);
+    }
+
+    fn loadOrCreateOutboundMegolm(
+        self: *KeyManager,
+        allocator: std.mem.Allocator,
+        room_id: []const u8,
+    ) !struct {
+        session: megolm.MegolmOutboundSession,
+        session_id: []u8,
+        created_at: i64,
+        rotation_messages: u32,
+        rotation_ms: i64,
+        is_new: bool,
+    } {
+        if (try self.store.loadMegolmOutbound(allocator, room_id)) |row| {
+            defer row.deinit(allocator);
+            const should_rotate = row.message_index >= row.rotation_messages or
+                std.time.milliTimestamp() - row.created_at >= row.rotation_ms;
+            if (!should_rotate) {
+                const pickle_key = self.derivePickleKey();
+                const session = try megolm.MegolmOutboundSession.fromPickle(
+                    self.allocator,
+                    row.pickle,
+                    &pickle_key,
+                );
+                return .{
+                    .session = session,
+                    .session_id = try allocator.dupe(u8, row.session_id),
+                    .created_at = row.created_at,
+                    .rotation_messages = row.rotation_messages,
+                    .rotation_ms = row.rotation_ms,
+                    .is_new = false,
+                };
+            }
+        }
+
+        const session = try megolm.MegolmOutboundSession.init(self.allocator);
+        const session_id = try session.getSessionId(allocator);
+        return .{
+            .session = session,
+            .session_id = session_id,
+            .created_at = std.time.milliTimestamp(),
+            .rotation_messages = 100,
+            .rotation_ms = 7 * 24 * 60 * 60 * 1000,
+            .is_new = true,
+        };
+    }
+
     pub fn derivePickleKey(self: *const KeyManager) [32]u8 {
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         hasher.update("nullclaw.matrix.pickle.v1");
@@ -504,6 +953,239 @@ pub const KeyManager = struct {
         }
     }
 };
+
+fn hasMatchingTargetDevice(devices: []const store_mod.UserDeviceKeyRow, target_device_id: ?[]const u8) bool {
+    if (target_device_id == null) return devices.len > 0;
+
+    for (devices) |device| {
+        if (std.mem.eql(u8, device.device_id, target_device_id.?)) return true;
+    }
+    return false;
+}
+
+fn snapshotOutboundOlmMutation(
+    allocator: std.mem.Allocator,
+    pickle_key: *const [32]u8,
+    sender_key: []const u8,
+    entry: *sessions.SessionEntry,
+) !OutboundOlmMutation {
+    const previous_session_id = try allocator.dupe(u8, entry.session_id);
+    errdefer allocator.free(previous_session_id);
+
+    const previous_pickle = try entry.session.pickle(allocator, pickle_key);
+    errdefer allocator.free(previous_pickle);
+
+    return .{
+        .sender_key = try allocator.dupe(u8, sender_key),
+        .previous_session_id = previous_session_id,
+        .previous_pickle = previous_pickle,
+        .previous_dirty = entry.dirty,
+    };
+}
+
+fn parseQueriedDeviceKeys(
+    allocator: std.mem.Allocator,
+    store: *store_mod.MatrixStore,
+    user_id: []const u8,
+    response_body: []const u8,
+) ![]RefreshedDeviceKey {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, response_body, .{});
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    const device_keys_value = root.get("device_keys") orelse return KeyManagerError.MissingDeviceKeys;
+    if (device_keys_value != .object) return error.ExpectedJsonObject;
+
+    var refreshed: std.ArrayListUnmanaged(RefreshedDeviceKey) = .empty;
+    errdefer {
+        for (refreshed.items) |entry| entry.deinit(allocator);
+        refreshed.deinit(allocator);
+    }
+
+    const user_devices_value = device_keys_value.object.get(user_id) orelse return try refreshed.toOwnedSlice(allocator);
+    if (user_devices_value != .object) return error.ExpectedJsonObject;
+
+    var it = user_devices_value.object.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* != .object) continue;
+        const device_id = entry.key_ptr.*;
+        const device_obj = entry.value_ptr.*.object;
+        const keys_value = device_obj.get("keys") orelse return KeyManagerError.MissingKeysObject;
+        if (keys_value != .object) return error.ExpectedJsonObject;
+
+        const curve_field = try std.fmt.allocPrint(allocator, "curve25519:{s}", .{device_id});
+        defer allocator.free(curve_field);
+        const ed_field = try std.fmt.allocPrint(allocator, "ed25519:{s}", .{device_id});
+        defer allocator.free(ed_field);
+
+        const identity_key = switch (keys_value.object.get(curve_field) orelse return KeyManagerError.MissingIdentityKey) {
+            .string => |value| try allocator.dupe(u8, value),
+            else => return error.ExpectedJsonString,
+        };
+        errdefer allocator.free(identity_key);
+
+        const signing_key = switch (keys_value.object.get(ed_field) orelse return KeyManagerError.MissingSigningKey) {
+            .string => |value| try allocator.dupe(u8, value),
+            else => return error.ExpectedJsonString,
+        };
+        errdefer allocator.free(signing_key);
+
+        const keys_json = try std.json.Stringify.valueAlloc(allocator, entry.value_ptr.*, .{});
+        errdefer allocator.free(keys_json);
+
+        const verified = if (try store.loadDeviceKey(allocator, user_id, device_id)) |row| blk: {
+            defer row.deinit(allocator);
+            break :blk row.verified;
+        } else false;
+
+        try refreshed.append(allocator, .{
+            .device_id = try allocator.dupe(u8, device_id),
+            .identity_key = identity_key,
+            .signing_key = signing_key,
+            .keys_json = keys_json,
+            .verified = verified,
+        });
+    }
+
+    return try refreshed.toOwnedSlice(allocator);
+}
+
+fn parseClaimedOneTimeKey(
+    allocator: std.mem.Allocator,
+    response_body: []const u8,
+    user_id: []const u8,
+    device_id: []const u8,
+) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, response_body, .{});
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    const one_time_keys_value = root.get("one_time_keys") orelse return KeyManagerError.MissingOneTimeKeys;
+    if (one_time_keys_value != .object) return error.ExpectedJsonObject;
+    const user_value = one_time_keys_value.object.get(user_id) orelse return KeyManagerError.MissingOneTimeKey;
+    if (user_value != .object) return error.ExpectedJsonObject;
+    const device_value = user_value.object.get(device_id) orelse return KeyManagerError.MissingOneTimeKey;
+    if (device_value != .object) return error.ExpectedJsonObject;
+
+    var it = device_value.object.iterator();
+    while (it.next()) |entry| {
+        switch (entry.value_ptr.*) {
+            .string => |value| return allocator.dupe(u8, value),
+            .object => |object| {
+                const key_value = object.get("key") orelse continue;
+                if (key_value != .string) return error.ExpectedJsonString;
+                return allocator.dupe(u8, key_value.string);
+            },
+            else => continue,
+        }
+    }
+
+    return KeyManagerError.MissingOneTimeKey;
+}
+
+fn buildOlmInnerEventJson(
+    allocator: std.mem.Allocator,
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+    event_type: []const u8,
+    content_json: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"type\":{f},\"sender\":{f},\"sender_device\":{f},\"content\":{s}}}",
+        .{
+            std.json.fmt(event_type, .{}),
+            std.json.fmt(sender_user_id, .{}),
+            std.json.fmt(sender_device_id, .{}),
+            content_json,
+        },
+    );
+}
+
+fn buildOlmEncryptedContentJson(
+    allocator: std.mem.Allocator,
+    sender_key: []const u8,
+    recipient_identity_key: []const u8,
+    ciphertext: olm.CipherMessage,
+) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"algorithm\":\"m.olm.v1.curve25519-aes-sha2\",\"sender_key\":{f},\"ciphertext\":{{{f}:{{\"body\":{f},\"type\":{d}}}}}}}",
+        .{
+            std.json.fmt(sender_key, .{}),
+            std.json.fmt(recipient_identity_key, .{}),
+            std.json.fmt(ciphertext.body, .{}),
+            @intFromEnum(ciphertext.msg_type),
+        },
+    );
+}
+
+fn extractMegolmAlgorithm(allocator: std.mem.Allocator, content_json: []const u8) !?[]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content_json, .{});
+    defer parsed.deinit();
+    const algorithm_value = parsed.value.object.get("algorithm") orelse return null;
+    if (algorithm_value != .string) return error.ExpectedJsonString;
+    return @as(?[]u8, try allocator.dupe(u8, algorithm_value.string));
+}
+
+fn buildRoomKeyContentJson(
+    allocator: std.mem.Allocator,
+    room_id: []const u8,
+    session_id: []const u8,
+    session_key: []const u8,
+    signing_key: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"room_id\":{f},\"session_id\":{f},\"session_key\":{f},\"signing_key\":{f}}}",
+        .{
+            std.json.fmt(room_id, .{}),
+            std.json.fmt(session_id, .{}),
+            std.json.fmt(session_key, .{}),
+            std.json.fmt(signing_key, .{}),
+        },
+    );
+}
+
+fn buildMegolmPlaintextEventJson(
+    allocator: std.mem.Allocator,
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+    signing_key: []const u8,
+    room_id: []const u8,
+    event_type: []const u8,
+    content_json: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"room_id\":{f},\"type\":{f},\"sender\":{f},\"sender_device\":{f},\"keys\":{{\"ed25519\":{f}}},\"content\":{s}}}",
+        .{
+            std.json.fmt(room_id, .{}),
+            std.json.fmt(event_type, .{}),
+            std.json.fmt(sender_user_id, .{}),
+            std.json.fmt(sender_device_id, .{}),
+            std.json.fmt(signing_key, .{}),
+            content_json,
+        },
+    );
+}
+
+fn buildMegolmEncryptedRoomContentJson(
+    allocator: std.mem.Allocator,
+    sender_key: []const u8,
+    session_id: []const u8,
+    ciphertext: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"sender_key\":{f},\"session_id\":{f},\"ciphertext\":{f}}}",
+        .{
+            std.json.fmt(sender_key, .{}),
+            std.json.fmt(session_id, .{}),
+            std.json.fmt(ciphertext, .{}),
+        },
+    );
+}
 
 fn extractEd25519Key(keys_json: []const u8) ![]const u8 {
     const marker = "\"ed25519\":\"";
@@ -865,6 +1547,147 @@ test "KeyManager.persistToStore and loadFromStore keep restored sessions clean" 
     const restored = reader.session_cache.getEntry(sender_key).?;
     try std.testing.expectEqualStrings(expected_session_id, restored.session_id);
     try std.testing.expect(!restored.dirty);
+}
+
+test "KeyManager.loadFromStore persists a fresh account on first boot" {
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, ":memory:");
+    defer store.close();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example.com",
+        "tok",
+        "MYDEV",
+        mockNoOpTransport,
+    );
+    defer client.deinit();
+
+    var km = try KeyManager.init(std.testing.allocator, &store, &client, "MYDEV", "unseal.network");
+    defer km.deinit();
+
+    try km.loadFromStore();
+
+    try std.testing.expect(km.account != null);
+    const row = try store.loadOlmAccount(std.testing.allocator);
+    try std.testing.expect(row != null);
+    defer row.?.deinit(std.testing.allocator);
+}
+
+test "KeyManager imports a legacy sidecar account into store once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const allocator = std.testing.allocator;
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const pickle_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json.olm" });
+    defer allocator.free(pickle_path);
+
+    var legacy_account = try olm.OlmAccount.init(allocator);
+    defer legacy_account.deinit(allocator);
+
+    const legacy_pickle_key = "nullclaw-olm-pickle-key-v1";
+    const pickled = try legacy_account.pickle(allocator, legacy_pickle_key);
+    defer allocator.free(pickled);
+
+    const file = try std.fs.cwd().createFile(pickle_path, .{});
+    defer file.close();
+    try file.writeAll(pickled);
+
+    var store = try store_mod.MatrixStore.open(allocator, ":memory:");
+    defer store.close();
+
+    var client = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example.com",
+        "tok",
+        "MYDEV",
+        mockNoOpTransport,
+    );
+    defer client.deinit();
+
+    var km = try KeyManager.init(allocator, &store, &client, "MYDEV", "unseal.network");
+    defer km.deinit();
+
+    try std.testing.expect(try km.importLegacyOlmAccountIfPresent(pickle_path));
+    try km.loadFromStore();
+
+    try std.testing.expect(km.account != null);
+    const row = try store.loadOlmAccount(allocator);
+    try std.testing.expect(row != null);
+    defer row.?.deinit(allocator);
+}
+
+test "KeyManager.loadFromStore recovers staged outbound Olm session after persist failure" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example.com",
+        "tok",
+        "MYDEV",
+        mockNoOpTransport,
+    );
+    defer client.deinit();
+
+    var writer = try KeyManager.init(std.testing.allocator, &store, &client, "MYDEV", "unseal.network");
+    defer writer.deinit();
+    try writer.loadFromStore();
+
+    const remote_account = try olm.OlmAccount.init(std.testing.allocator);
+    defer remote_account.deinit(std.testing.allocator);
+    try remote_account.generateOneTimeKeys(std.testing.allocator, 1);
+
+    const remote_identity_keys = try remote_account.identityKeys(std.testing.allocator);
+    defer std.testing.allocator.free(remote_identity_keys);
+    const remote_otk_keys = try remote_account.oneTimeKeys(std.testing.allocator);
+    defer std.testing.allocator.free(remote_otk_keys);
+
+    const sender_key = olm.extractCurve25519Key(remote_identity_keys);
+    const one_time_key = olm.extractOneTimeKey(remote_otk_keys);
+    const session = try olm.OlmSession.initOutbound(
+        std.testing.allocator,
+        writer.account.?,
+        sender_key,
+        one_time_key,
+    );
+    try writer.session_cache.put(sender_key, session);
+    try writer.persistToStore();
+
+    const entry = writer.session_cache.getEntry(sender_key).?;
+    const ciphertext = try entry.session.encrypt(std.testing.allocator, "{\"type\":\"m.room_key\"}");
+    defer std.testing.allocator.free(ciphertext.body);
+    entry.dirty = true;
+
+    const pickle_key = writer.derivePickleKey();
+    const advanced_pickle = try entry.session.pickle(std.testing.allocator, &pickle_key);
+    defer std.testing.allocator.free(advanced_pickle);
+
+    // Regression: a successful outbound send must remain recoverable even if the
+    // follow-up session persist fails before the primary olm_sessions row updates.
+    store.test_hooks.fail_after_stage_pending_olm_session = true;
+    try std.testing.expectError(error.TestInjectedPendingOlmPersistFailure, writer.persistToStore());
+    store.test_hooks.fail_after_stage_pending_olm_session = false;
+
+    var reader = try KeyManager.init(std.testing.allocator, &store, &client, "MYDEV", "unseal.network");
+    defer reader.deinit();
+    try reader.loadFromStore();
+
+    const restored = reader.session_cache.getEntry(sender_key).?;
+    const restored_pickle = try restored.session.pickle(std.testing.allocator, &pickle_key);
+    defer std.testing.allocator.free(restored_pickle);
+
+    try std.testing.expectEqualStrings(advanced_pickle, restored_pickle);
+    try std.testing.expect(restored.dirty);
 }
 
 test "KeyManager.replenishOTK uploads signed device keys when count is low" {
