@@ -21,6 +21,9 @@ const LAST_SYNC_FAILURE_ERROR_NAME_KEY = "last_sync_failure_error_name";
 const LAST_SYNC_FAILURE_ERROR_MESSAGE_KEY = "last_sync_failure_error_message";
 const SYNC_FAILURE_COUNT_KEY = "sync_failure_count";
 const SYNC_TOKEN_PERSISTED_AT_KEY = "next_batch_persisted_at_ms";
+const PROFILE_HOMESERVER_KEY = "profile_homeserver";
+const PROFILE_USER_ID_KEY = "profile_user_id";
+const PROFILE_DEVICE_ID_KEY = "profile_device_id";
 
 // Row result types — all fields are owned by the caller; call deinit(allocator).
 pub const OlmAccountRow = struct {
@@ -281,6 +284,18 @@ pub const SyncHealthSnapshot = struct {
     pub fn deinit(self: SyncHealthSnapshot, allocator: std.mem.Allocator) void {
         if (self.failure_error_name) |value| allocator.free(value);
         if (self.failure_error_message) |value| allocator.free(value);
+    }
+};
+
+pub const ProfileScope = struct {
+    homeserver: []u8,
+    user_id: []u8,
+    device_id: []u8,
+
+    pub fn deinit(self: ProfileScope, allocator: std.mem.Allocator) void {
+        allocator.free(self.homeserver);
+        allocator.free(self.user_id);
+        allocator.free(self.device_id);
     }
 };
 
@@ -597,6 +612,51 @@ pub const MatrixStore = struct {
             .failure_error_message = try self.getSyncStateText(allocator, LAST_SYNC_FAILURE_ERROR_MESSAGE_KEY),
             .consecutive_failures = @as(u32, @intCast((try self.getSyncStateInt(SYNC_FAILURE_COUNT_KEY)) orelse 0)),
         };
+    }
+
+    pub fn loadProfileScope(self: *MatrixStore, allocator: std.mem.Allocator) !?ProfileScope {
+        const homeserver = try self.getSyncStateText(allocator, PROFILE_HOMESERVER_KEY);
+        errdefer if (homeserver) |value| allocator.free(value);
+        const user_id = try self.getSyncStateText(allocator, PROFILE_USER_ID_KEY);
+        errdefer if (user_id) |value| allocator.free(value);
+        const device_id = try self.getSyncStateText(allocator, PROFILE_DEVICE_ID_KEY);
+        errdefer if (device_id) |value| allocator.free(value);
+
+        if (homeserver == null and user_id == null and device_id == null) return null;
+        if (homeserver == null or user_id == null or device_id == null) {
+            if (homeserver) |value| allocator.free(value);
+            if (user_id) |value| allocator.free(value);
+            if (device_id) |value| allocator.free(value);
+            return error.InvalidProfileScope;
+        }
+
+        return .{
+            .homeserver = homeserver.?,
+            .user_id = user_id.?,
+            .device_id = device_id.?,
+        };
+    }
+
+    pub fn recordProfileScope(
+        self: *MatrixStore,
+        homeserver: []const u8,
+        user_id: []const u8,
+        device_id: []const u8,
+    ) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        try self.setSyncStateText(PROFILE_HOMESERVER_KEY, homeserver);
+        try self.setSyncStateText(PROFILE_USER_ID_KEY, user_id);
+        try self.setSyncStateText(PROFILE_DEVICE_ID_KEY, device_id);
+
+        try execSql(self.db, "COMMIT");
+        committed = true;
     }
 
     pub fn recordSyncSuccess(self: *MatrixStore) !void {
@@ -1731,6 +1791,32 @@ test "MatrixStore: sync health failure persists and clears across reopen" {
         try std.testing.expectEqual(@as(u32, 0), snapshot.consecutive_failures);
         try std.testing.expect(snapshot.last_success_at != null);
         try std.testing.expect(snapshot.last_failure_at == null);
+    }
+}
+
+test "MatrixStore: profile scope persists across reopen" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+
+    {
+        var store = try MatrixStore.open(std.testing.allocator, db_path);
+        defer store.close();
+        try store.recordProfileScope("https://example.com", "@alice:example.com", "DEV1");
+    }
+
+    {
+        var reopened = try MatrixStore.open(std.testing.allocator, db_path);
+        defer reopened.close();
+
+        const scope = (try reopened.loadProfileScope(std.testing.allocator)) orelse return error.ExpectedProfileScope;
+        defer scope.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("https://example.com", scope.homeserver);
+        try std.testing.expectEqualStrings("@alice:example.com", scope.user_id);
+        try std.testing.expectEqualStrings("DEV1", scope.device_id);
     }
 }
 

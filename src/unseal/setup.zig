@@ -315,14 +315,36 @@ fn resolveMatrixDbPath(
         defer allocator.free(legacy_db_path);
 
         if (try pathExists(legacy_db_path)) {
-            if (std.fs.path.dirname(profile_db_path)) |db_dir| {
-                try std.fs.cwd().makePath(db_dir);
+            var legacy_store = try store_mod.MatrixStore.open(allocator, legacy_db_path);
+            defer legacy_store.close();
+
+            if (try legacyStoreMatchesProfile(&legacy_store, allocator, homeserver, user_id, device_id)) {
+                if (std.fs.path.dirname(profile_db_path)) |db_dir| {
+                    try std.fs.cwd().makePath(db_dir);
+                }
+                try copyFileAbsolute(allocator, legacy_db_path, profile_db_path);
             }
-            try copyFileAbsolute(allocator, legacy_db_path, profile_db_path);
         }
     }
 
     return profile_db_path;
+}
+
+fn legacyStoreMatchesProfile(
+    store: *store_mod.MatrixStore,
+    allocator: std.mem.Allocator,
+    homeserver: []const u8,
+    user_id: []const u8,
+    device_id: []const u8,
+) !bool {
+    const scope = try store.loadProfileScope(allocator);
+    if (scope) |value| {
+        defer value.deinit(allocator);
+        return std.mem.eql(u8, value.homeserver, homeserver) and
+            std.mem.eql(u8, value.user_id, user_id) and
+            std.mem.eql(u8, value.device_id, device_id);
+    }
+    return false;
 }
 
 pub fn openMatrixStoreForCredentials(
@@ -337,7 +359,10 @@ pub fn openMatrixStoreForCredentials(
     if (std.fs.path.dirname(db_path)) |db_dir| {
         try std.fs.cwd().makePath(db_dir);
     }
-    return store_mod.MatrixStore.open(allocator, db_path);
+    var store = try store_mod.MatrixStore.open(allocator, db_path);
+    errdefer store.close();
+    try store.recordProfileScope(homeserver, user_id, device_id);
+    return store;
 }
 
 fn matrixServerName(homeserver: []const u8) []const u8 {
@@ -602,6 +627,7 @@ test "openMatrixStoreForCredentials copies a legacy matrix db into the profile-s
     {
         var legacy_store = try store_mod.MatrixStore.open(allocator, legacy_db_path);
         defer legacy_store.close();
+        try legacy_store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
         try legacy_store.recordSyncSuccess();
     }
 
@@ -628,6 +654,61 @@ test "openMatrixStoreForCredentials copies a legacy matrix db into the profile-s
     const health = try store.loadSyncHealth(allocator);
     defer health.deinit(allocator);
     try std.testing.expect(health.last_success_at != null);
+    try std.testing.expectEqual(@as(u32, 0), health.consecutive_failures);
+}
+
+test "openMatrixStoreForCredentials ignores legacy matrix db for a different profile" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    var current_creds = Credentials{
+        .homeserver = try allocator.dupe(u8, "https://example.com"),
+        .access_token = try allocator.dupe(u8, "tok_current"),
+        .device_id = try allocator.dupe(u8, "DEV-CURRENT"),
+        .user_id = try allocator.dupe(u8, "@current:example.com"),
+        .device_session_token = null,
+    };
+    defer current_creds.deinit(allocator);
+    try saveCredentials(allocator, creds_path, current_creds);
+
+    const legacy_db_path = try std.fs.path.join(allocator, &.{ tmp_path, "matrix.db" });
+    defer allocator.free(legacy_db_path);
+    {
+        var legacy_store = try store_mod.MatrixStore.open(allocator, legacy_db_path);
+        defer legacy_store.close();
+        try legacy_store.recordProfileScope("https://example.com", "@other:example.com", "DEV-OTHER");
+        try legacy_store.recordSyncSuccess();
+    }
+
+    const profile_db_path = try matrixDbPath(
+        allocator,
+        current_creds.homeserver,
+        current_creds.user_id,
+        current_creds.device_id,
+        creds_path,
+    );
+    defer allocator.free(profile_db_path);
+
+    var store = try openMatrixStoreForCredentials(
+        allocator,
+        current_creds.homeserver,
+        current_creds.user_id,
+        current_creds.device_id,
+        creds_path,
+    );
+    defer store.close();
+
+    try std.testing.expect(absolutePathExists(profile_db_path));
+    const health = try store.loadSyncHealth(allocator);
+    defer health.deinit(allocator);
+    try std.testing.expect(health.last_success_at == null);
     try std.testing.expectEqual(@as(u32, 0), health.consecutive_failures);
 }
 

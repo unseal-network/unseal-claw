@@ -842,6 +842,7 @@ test "ops runtime-health migrates a legacy matrix db without Matrix client acces
     {
         var store = try store_mod.MatrixStore.open(std.testing.allocator, flat_db_path);
         defer store.close();
+        try store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
         try store.recordSyncSuccess();
     }
 
