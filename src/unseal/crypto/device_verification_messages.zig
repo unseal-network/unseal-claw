@@ -97,6 +97,16 @@ pub const SasDerivationArgs = struct {
     transaction_id: []const u8,
 };
 
+pub const SasInfoArgs = struct {
+    initiator_user_id: []const u8,
+    initiator_device_id: []const u8,
+    initiator_pubkey_b64: []const u8,
+    responder_user_id: []const u8,
+    responder_device_id: []const u8,
+    responder_pubkey_b64: []const u8,
+    transaction_id: []const u8,
+};
+
 pub const DecimalSas = struct {
     first: u16,
     second: u16,
@@ -338,7 +348,7 @@ fn buildCanonicalSasInfo(allocator: std.mem.Allocator, input: TestSasInput) ![]u
     );
 }
 
-fn buildCanonicalSasInfoFromArgs(allocator: std.mem.Allocator, args: SasDerivationArgs) ![]u8 {
+fn buildCanonicalSasInfoFromArgs(allocator: std.mem.Allocator, args: SasInfoArgs) ![]u8 {
     return std.fmt.allocPrint(
         allocator,
         "MATRIX_KEY_VERIFICATION_SAS{s}{s}{s}{s}{s}{s}{s}",
@@ -355,6 +365,18 @@ fn buildCanonicalSasInfoFromArgs(allocator: std.mem.Allocator, args: SasDerivati
 }
 
 pub fn buildSasInfo(allocator: std.mem.Allocator, args: SasDerivationArgs) ![]u8 {
+    return buildCanonicalSasInfoFromArgs(allocator, .{
+        .initiator_user_id = args.initiator_user_id,
+        .initiator_device_id = args.initiator_device_id,
+        .initiator_pubkey_b64 = args.initiator_pubkey_b64,
+        .responder_user_id = args.responder_user_id,
+        .responder_device_id = args.responder_device_id,
+        .responder_pubkey_b64 = args.responder_pubkey_b64,
+        .transaction_id = args.transaction_id,
+    });
+}
+
+pub fn buildSasInfoString(allocator: std.mem.Allocator, args: SasInfoArgs) ![]u8 {
     return buildCanonicalSasInfoFromArgs(allocator, args);
 }
 

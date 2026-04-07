@@ -929,7 +929,7 @@ pub const DeviceVerification = struct {
         self.debugCheckpoint("commitment=verified", .{});
 
         try session.noteKeysExchanged(session_txn_id);
-        const sas_info = try device_verification_messages.buildSasInfo(self.allocator, .{
+        const sas_info = try device_verification_messages.buildSasInfoString(self.allocator, .{
             .initiator_user_id = self.user_id,
             .initiator_device_id = self.device_id,
             .initiator_pubkey_b64 = our_pubkey_b64,
@@ -939,6 +939,10 @@ pub const DeviceVerification = struct {
             .transaction_id = session_txn_id,
         });
         defer self.allocator.free(sas_info);
+        self.debugCheckpoint(
+            "sas=info role=initiator our_pub={s} their_pub={s} info={s}",
+            .{ our_pubkey_b64, their_pubkey_b64, sas_info },
+        );
         const sas_bytes = try sas_kp.generateBytes(self.allocator, their_pubkey_b64, sas_info, 6);
         defer self.allocator.free(sas_bytes);
         const emoji = device_verification_messages.deriveEmojiFromBytes(sas_bytes);
@@ -1128,7 +1132,7 @@ pub const DeviceVerification = struct {
         defer self.allocator.free(their_pubkey_b64);
 
         try session.noteKeysExchanged(session_txn_id);
-        const sas_info = try device_verification_messages.buildSasInfo(self.allocator, .{
+        const sas_info = try device_verification_messages.buildSasInfoString(self.allocator, .{
             .initiator_user_id = self.user_id,
             .initiator_device_id = target_device,
             .initiator_pubkey_b64 = their_pubkey_b64,
@@ -1138,6 +1142,10 @@ pub const DeviceVerification = struct {
             .transaction_id = session_txn_id,
         });
         defer self.allocator.free(sas_info);
+        self.debugCheckpoint(
+            "sas=info role=responder our_pub={s} their_pub={s} info={s}",
+            .{ our_pubkey_b64, their_pubkey_b64, sas_info },
+        );
         const sas_bytes = try sas_kp.generateBytes(self.allocator, their_pubkey_b64, sas_info, 6);
         defer self.allocator.free(sas_bytes);
         const emoji = device_verification_messages.deriveEmojiFromBytes(sas_bytes);
