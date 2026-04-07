@@ -16,9 +16,10 @@ const credentials_mod = @import("credentials.zig");
 const key_manager_mod = @import("crypto/key_manager.zig");
 const device_verification_mod = @import("crypto/device_verification.zig");
 const store_mod = @import("matrix/store.zig");
+const runtime_auth_mod = @import("runtime_auth.zig");
 const unseal_verification_mod = @import("verification_ui.zig");
 const olm_mod = @import("crypto/olm.zig");
-
+const user_agent_mod = @import("user_agent.zig");
 const log = std.log.scoped(.unseal_setup);
 
 // Re-export HTTP transport types from matrix/client for callers.
@@ -27,6 +28,7 @@ pub const HttpRequest = matrix_client_mod.HttpRequest;
 pub const HttpResponse = matrix_client_mod.HttpResponse;
 
 pub const Credentials = credentials_mod.Credentials;
+const UNSEAL_CLIENT_NAME = "unseal";
 
 // ---------------------------------------------------------------------------
 // Client registration (persisted)
@@ -231,11 +233,13 @@ const MatrixRuntime = struct {
     client: matrix_client_mod.MatrixClient,
     key_manager: key_manager_mod.KeyManager,
     daemon: daemon_mod.MatrixDaemon,
+    runtime_auth: ?runtime_auth_mod.RuntimeAuth = null,
 
     pub fn deinit(self: *MatrixRuntime) void {
         self.daemon.deinit();
         self.key_manager.deinit();
         self.store.close();
+        if (self.runtime_auth) |*runtime_auth| runtime_auth.deinit();
     }
 };
 
@@ -249,9 +253,7 @@ fn bootstrapMatrixRuntime(
     runtime: *MatrixRuntime,
     allocator: std.mem.Allocator,
     transport: TransportFn,
-    homeserver: []const u8,
-    access_token: []const u8,
-    device_id: []const u8,
+    creds: Credentials,
     credentials_path: []const u8,
 ) !void {
     const db_path = try matrixDbPath(allocator, credentials_path);
@@ -262,18 +264,30 @@ fn bootstrapMatrixRuntime(
 
     runtime.client = matrix_client_mod.MatrixClient.init(
         allocator,
-        homeserver,
-        access_token,
-        device_id,
+        creds.homeserver,
+        creds.access_token,
+        creds.device_id,
         transport,
     );
+    runtime.runtime_auth = runtime_auth_mod.initForCredentials(
+        allocator,
+        creds,
+        credentials_path,
+        transport,
+    ) catch |err| blk: {
+        log.warn("runtime auth unavailable during setup bootstrap: {s}", .{@errorName(err)});
+        break :blk null;
+    };
+    if (runtime.runtime_auth) |*runtime_auth| {
+        runtime.client.runtime_auth = runtime_auth;
+    }
 
     runtime.key_manager = try key_manager_mod.KeyManager.init(
         allocator,
         &runtime.store,
         &runtime.client,
-        device_id,
-        matrixServerName(homeserver),
+        creds.device_id,
+        matrixServerName(creds.homeserver),
     );
     errdefer runtime.key_manager.deinit();
 
@@ -288,7 +302,7 @@ fn bootstrapMatrixRuntime(
         allocator,
         &runtime.client,
         &runtime.store,
-        &runtime.key_manager,
+        @ptrCast(&runtime.key_manager),
     );
 }
 
@@ -351,14 +365,16 @@ pub fn registerClient(
     registration_endpoint: []const u8,
 ) !ClientRegistration {
     const body =
-        \\{"client_name":"nullclaw-unseal",
+        \\{"client_name":"unseal",
         \\"client_uri":"https://unseal.network",
         \\"grant_types":["urn:ietf:params:oauth:grant-type:device_code","refresh_token"],
         \\"token_endpoint_auth_method":"none",
         \\"application_type":"native"}
     ;
 
-    var headers = [_][2][]const u8{.{ "Content-Type", "application/json" }};
+    var headers = [_][2][]const u8{
+        .{ "Content-Type", "application/json" },
+    };
     const resp = try transport(allocator, .{
         .method = "POST",
         .url = registration_endpoint,
@@ -367,7 +383,10 @@ pub fn registerClient(
     });
     defer allocator.free(resp.body);
 
-    if (resp.status != 201) return error.ClientRegistrationFailed;
+    if (!is2xx(resp.status)) {
+        log.warn("client registration returned status {d}: {s}", .{ resp.status, resp.body });
+        return error.ClientRegistrationFailed;
+    }
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
     defer parsed.deinit();
@@ -377,7 +396,7 @@ pub fn registerClient(
 
     const client_id_duped = try allocator.dupe(u8, client_id);
     errdefer allocator.free(client_id_duped);
-    const client_name_duped = try allocator.dupe(u8, "nullclaw-unseal");
+    const client_name_duped = try allocator.dupe(u8, UNSEAL_CLIENT_NAME);
     errdefer allocator.free(client_name_duped);
     const registration_endpoint_duped = try allocator.dupe(u8, registration_endpoint);
 
@@ -658,6 +677,58 @@ const LoginMode = enum {
     link_url,
 };
 
+fn is2xx(status: u16) bool {
+    return status >= 200 and status < 300;
+}
+
+fn localpartFromUserId(user_id: []const u8) ![]const u8 {
+    if (user_id.len < 4 or user_id[0] != '@') return error.InvalidUserId;
+    const colon_index = std.mem.indexOfScalar(u8, user_id, ':') orelse return error.InvalidUserId;
+    if (colon_index <= 1) return error.InvalidUserId;
+    return user_id[1..colon_index];
+}
+
+fn updateDeviceDisplayName(
+    allocator: std.mem.Allocator,
+    transport: TransportFn,
+    homeserver_url: []const u8,
+    access_token: []const u8,
+    user_id: []const u8,
+    device_id: []const u8,
+) !void {
+    const localpart = try localpartFromUserId(user_id);
+    const url = try std.fmt.allocPrint(
+        allocator,
+        "{s}/_synapse/mas/update_device_display_name",
+        .{homeserver_url},
+    );
+    defer allocator.free(url);
+
+    const auth_header = try std.fmt.allocPrint(allocator, "Bearer {s}", .{access_token});
+    defer allocator.free(auth_header);
+    const body = try std.fmt.allocPrint(allocator,
+        \\{{"localpart":"{s}","device_id":"{s}","display_name":"{s}"}}
+    , .{ localpart, device_id, user_agent_mod.device_display_name });
+    defer allocator.free(body);
+
+    var headers = [_][2][]const u8{
+        .{ "Authorization", auth_header },
+        .{ "Content-Type", "application/json" },
+    };
+    const resp = try transport(allocator, .{
+        .method = "POST",
+        .url = url,
+        .body = body,
+        .headers = &headers,
+    });
+    defer allocator.free(resp.body);
+
+    if (!is2xx(resp.status)) {
+        log.warn("device display name update returned status {d}: {s}", .{ resp.status, resp.body });
+        return error.DeviceDisplayNameUpdateFailed;
+    }
+}
+
 fn parseLoginMode(input: []const u8) !LoginMode {
     const trimmed = std.mem.trim(u8, input, " \t\r\n");
     if (std.mem.eql(u8, trimmed, "1")) return .device_code;
@@ -825,7 +896,9 @@ pub fn runDeviceAuth(
     );
     defer allocator.free(da_body);
 
-    var da_headers = [_][2][]const u8{.{ "Content-Type", "application/x-www-form-urlencoded" }};
+    var da_headers = [_][2][]const u8{
+        .{ "Content-Type", "application/x-www-form-urlencoded" },
+    };
     const da_resp = try transport(allocator, .{
         .method = "POST",
         .url = mas.device_auth_endpoint,
@@ -879,7 +952,9 @@ pub fn runDeviceAuth(
     while (std.time.timestamp() < expires_at) {
         std.Thread.sleep(poll_interval * std.time.ns_per_s);
 
-        var tok_headers = [_][2][]const u8{.{ "Content-Type", "application/x-www-form-urlencoded" }};
+        var tok_headers = [_][2][]const u8{
+            .{ "Content-Type", "application/x-www-form-urlencoded" },
+        };
         const tok_resp = try transport(allocator, .{
             .method = "POST",
             .url = mas.token_endpoint,
@@ -937,7 +1012,9 @@ pub fn runDeviceAuth(
 
     const auth_header_val = try std.fmt.allocPrint(allocator, "Bearer {s}", .{final_token});
     defer allocator.free(auth_header_val);
-    var whoami_headers = [_][2][]const u8{.{ "Authorization", auth_header_val }};
+    var whoami_headers = [_][2][]const u8{
+        .{ "Authorization", auth_header_val },
+    };
 
     const whoami_resp = try transport(allocator, .{
         .method = "GET",
@@ -969,6 +1046,17 @@ pub fn runDeviceAuth(
     errdefer allocator.free(homeserver_owned);
     const user_id_owned = try allocator.dupe(u8, user_id);
     errdefer allocator.free(user_id_owned);
+
+    updateDeviceDisplayName(
+        allocator,
+        transport,
+        homeserver_url,
+        final_token,
+        user_id,
+        generated_device_id,
+    ) catch |err| {
+        log.warn("device display name update failed: {}", .{err});
+    };
 
     emitPostLoginSteps(postLoginStepsWriter(stderr));
 
@@ -1120,9 +1208,7 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
         &runtime,
         allocator,
         transport,
-        homeserver,
-        creds.access_token,
-        creds.device_id,
+        creds,
         cfg.credentials_path,
     );
     defer runtime.deinit();
@@ -1138,6 +1224,7 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
     );
     defer verification.deinit();
     verification.setMatrixDaemon(&runtime.daemon);
+    if (runtime.runtime_auth) |*runtime_auth| verification.setRuntimeAuth(runtime_auth);
 
     const account = runtime.key_manager.account orelse return error.AccountNotLoaded;
     verification.uploadDeviceKeys(transport, account) catch |err| {
@@ -1203,9 +1290,7 @@ pub fn runVerificationIfNeeded(
         &runtime,
         allocator,
         transport,
-        creds.homeserver,
-        creds.access_token,
-        creds.device_id,
+        creds,
         credentials_path,
     );
     defer runtime.deinit();
@@ -1220,6 +1305,7 @@ pub fn runVerificationIfNeeded(
     );
     defer verification.deinit();
     verification.setMatrixDaemon(&runtime.daemon);
+    if (runtime.runtime_auth) |*runtime_auth| verification.setRuntimeAuth(runtime_auth);
 
     // (Re-)upload device keys so the homeserver always has our current key material.
     const account = runtime.key_manager.account orelse return error.AccountNotLoaded;
@@ -1310,7 +1396,7 @@ pub fn mockTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!Ht
             return HttpResponse{
                 .status = 201,
                 .body = try allocator.dupe(u8,
-                    \\{"client_id":"dynamic_client_123","client_name":"nullclaw-unseal","client_id_issued_at":1234567890}
+                    \\{"client_id":"dynamic_client_123","client_name":"unseal","client_id_issued_at":1234567890}
                 ),
             };
         }
@@ -1392,6 +1478,13 @@ pub fn mockTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!Ht
             ),
         };
     }
+    if (std.mem.indexOf(u8, req.url, "_synapse/mas/update_device_display_name") != null) {
+        if (req.body == null) return HttpResponse{ .status = 400, .body = try allocator.dupe(u8, "missing body") };
+        if (std.mem.indexOf(u8, req.body.?, user_agent_mod.device_display_name) == null) {
+            return HttpResponse{ .status = 400, .body = try allocator.dupe(u8, "missing display name") };
+        }
+        return HttpResponse{ .status = 200, .body = try allocator.dupe(u8, "{}") };
+    }
     if (std.mem.indexOf(u8, req.url, "device_signing/upload") != null) {
         return HttpResponse{ .status = 200, .body = try allocator.dupe(u8, "{}") };
     }
@@ -1460,14 +1553,21 @@ test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into matrix.db
     defer legacy_account.deinit(allocator);
     try saveOlmPickle(allocator, legacy_pickle_path, legacy_account);
 
+    var creds = Credentials{
+        .homeserver = try allocator.dupe(u8, "https://example.com"),
+        .access_token = try allocator.dupe(u8, "tok_abc"),
+        .device_id = try allocator.dupe(u8, "DEVTEST"),
+        .user_id = try allocator.dupe(u8, "@alice:example.com"),
+        .device_session_token = null,
+    };
+    defer creds.deinit(allocator);
+
     var runtime: MatrixRuntime = undefined;
     try bootstrapMatrixRuntime(
         &runtime,
         allocator,
         mockTransport,
-        "https://example.com",
-        "tok_abc",
-        "DEVTEST",
+        creds,
         creds_path,
     );
     defer runtime.deinit();
@@ -1489,6 +1589,15 @@ test "bootstrapMatrixRuntime keeps daemon and key manager pointers bound to retu
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
     defer allocator.free(creds_path);
 
+    var creds = Credentials{
+        .homeserver = try allocator.dupe(u8, "https://example.com"),
+        .access_token = try allocator.dupe(u8, "tok_abc"),
+        .device_id = try allocator.dupe(u8, "DEVTEST"),
+        .user_id = try allocator.dupe(u8, "@alice:example.com"),
+        .device_session_token = null,
+    };
+    defer creds.deinit(allocator);
+
     // Regression: initializing through locals and returning by value left
     // daemon/key-manager/store pointers bound to a dead stack frame, causing
     // runtime sqlite PrepareFailed during live /sync verification.
@@ -1497,9 +1606,7 @@ test "bootstrapMatrixRuntime keeps daemon and key manager pointers bound to retu
         &runtime,
         allocator,
         mockTransport,
-        "https://example.com",
-        "tok_abc",
-        "DEVTEST",
+        creds,
         creds_path,
     );
     defer runtime.deinit();
@@ -1508,7 +1615,7 @@ test "bootstrapMatrixRuntime keeps daemon and key manager pointers bound to retu
     try std.testing.expect(runtime.key_manager.client == &runtime.client);
     try std.testing.expect(runtime.daemon.store == &runtime.store);
     try std.testing.expect(runtime.daemon.client == &runtime.client);
-    try std.testing.expect(runtime.daemon.key_manager == &runtime.key_manager);
+    try std.testing.expect(@intFromPtr(runtime.daemon.key_manager) == @intFromPtr(&runtime.key_manager));
 }
 
 test "runDeviceAuth returns credentials via mock transport" {
@@ -1739,6 +1846,33 @@ test "registerClient returns new client from mock" {
     try std.testing.expectEqualStrings("dynamic_client_123", client.client_id);
 }
 
+test "user agent module exposes versioned device identity strings" {
+    try std.testing.expect(std.mem.startsWith(u8, user_agent_mod.device_display_name, "unseal "));
+}
+
+test "runDeviceAuth updates device display name after whoami" {
+    const allocator = std.testing.allocator;
+
+    const Capture = struct {
+        var saw_update = false;
+
+        fn transport(a: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+            if (std.mem.indexOf(u8, req.url, "_synapse/mas/update_device_display_name") != null) {
+                saw_update = true;
+                try std.testing.expect(req.body != null);
+                try std.testing.expect(std.mem.indexOf(u8, req.body.?, "\"display_name\":\"" ++ user_agent_mod.device_display_name ++ "\"") != null);
+            }
+
+            return mockTransport(a, req);
+        }
+    };
+
+    var creds = try runDeviceAuth(allocator, Capture.transport, "https://example.com", "test_client");
+    defer creds.deinit(allocator);
+
+    try std.testing.expect(Capture.saw_update);
+}
+
 // ---------------------------------------------------------------------------
 // Token lifecycle — validateToken, refreshAccessToken, revokeDeviceSession,
 // exchangeDeviceSession
@@ -1923,7 +2057,7 @@ pub fn exchangeDeviceSession(
 // Tests for token lifecycle functions
 // ---------------------------------------------------------------------------
 
-fn mockTransportTokenLifecycle(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+pub fn mockTransportTokenLifecycle(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
     if (std.mem.indexOf(u8, req.url, "whoami") != null) {
         var has_valid = false;
         if (req.headers) |hdrs| {
