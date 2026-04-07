@@ -476,9 +476,12 @@ fn openStoreForCredentials(
     creds_path: []const u8,
     creds: unseal_setup.Credentials,
 ) !store_mod.MatrixStore {
-    const db_path = try unseal_setup.matrixDbPath(allocator, creds_path, creds);
-    defer allocator.free(db_path);
-    return store_mod.MatrixStore.open(allocator, db_path);
+    return unseal_setup.openMatrixStoreForCredentials(allocator, creds_path, creds);
+}
+
+fn absolutePathExists(path: []const u8) bool {
+    std.fs.accessAbsolute(path, .{}) catch return false;
+    return true;
 }
 
 fn extractServerName(user_id: []const u8) []const u8 {
@@ -618,7 +621,7 @@ test "ops read commands render persisted state through runtime read surface" {
     try std.testing.expectEqualStrings(expected, buffer.items);
 }
 
-test "ops runtime-health reads local store without Matrix client access" {
+test "ops runtime-health migrates a legacy matrix db without Matrix client access" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -637,21 +640,17 @@ test "ops runtime-health reads local store without Matrix client access" {
     defer creds.deinit(std.testing.allocator);
     try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
 
-    const profile_db_path = try unseal_setup.matrixDbPath(std.testing.allocator, creds_path, creds);
-    defer std.testing.allocator.free(profile_db_path);
-    {
-        var store = try store_mod.MatrixStore.open(std.testing.allocator, profile_db_path);
-        defer store.close();
-        try store.recordSyncSuccess();
-    }
-
     const flat_db_path = try std.fs.path.join(std.testing.allocator, &.{ dir, "matrix.db" });
     defer std.testing.allocator.free(flat_db_path);
     {
         var store = try store_mod.MatrixStore.open(std.testing.allocator, flat_db_path);
         defer store.close();
-        try store.recordSyncFailure("FlatDbError", "syncOnce: FlatDbError");
+        try store.recordSyncSuccess();
     }
+
+    const profile_db_path = try unseal_setup.matrixDbPath(std.testing.allocator, creds_path, creds);
+    defer std.testing.allocator.free(profile_db_path);
+    try std.testing.expect(!absolutePathExists(profile_db_path));
 
     var stdout_buffer: std.ArrayListUnmanaged(u8) = .empty;
     defer stdout_buffer.deinit(std.testing.allocator);
@@ -660,7 +659,7 @@ test "ops runtime-health reads local store without Matrix client access" {
 
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buffer.items, 1, "status: healthy"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buffer.items, 1, "last_sync_success_at:"));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, stdout_buffer.items, 1, "FlatDbError"));
+    try std.testing.expect(absolutePathExists(profile_db_path));
 }
 
 test "ops runtime-health resolves a profile-scoped matrix db path" {

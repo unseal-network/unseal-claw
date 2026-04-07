@@ -243,6 +243,85 @@ pub fn matrixDbPath(
     return std.fs.path.join(allocator, &.{ dir, file_name });
 }
 
+fn legacyMatrixDbPath(
+    allocator: std.mem.Allocator,
+    credentials_path: []const u8,
+) ![]u8 {
+    const dir = std.fs.path.dirname(credentials_path) orelse ".";
+    return std.fs.path.join(allocator, &.{ dir, "matrix.db" });
+}
+
+fn pathExists(path: []const u8) !bool {
+    std.fs.accessAbsolute(path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+fn absolutePathExists(path: []const u8) bool {
+    return pathExists(path) catch false;
+}
+
+fn copyFileAbsolute(allocator: std.mem.Allocator, src: []const u8, dst: []const u8) !void {
+    const src_file = try std.fs.openFileAbsolute(src, .{});
+    defer src_file.close();
+
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.copy-{d}", .{ dst, std.time.milliTimestamp() });
+    defer allocator.free(tmp_path);
+
+    {
+        var dst_file = try std.fs.createFileAbsolute(tmp_path, .{ .truncate = true });
+        defer dst_file.close();
+        errdefer std.fs.deleteFileAbsolute(tmp_path) catch {};
+
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const read_len = try src_file.read(&buf);
+            if (read_len == 0) break;
+            try dst_file.writeAll(buf[0..read_len]);
+        }
+    }
+
+    std.fs.renameAbsolute(tmp_path, dst) catch |err| switch (err) {
+        error.PathAlreadyExists => std.fs.deleteFileAbsolute(tmp_path) catch {},
+        else => {
+            std.fs.deleteFileAbsolute(tmp_path) catch {};
+            return err;
+        },
+    };
+}
+
+fn resolveMatrixDbPath(
+    allocator: std.mem.Allocator,
+    credentials_path: []const u8,
+    creds: Credentials,
+) ![]u8 {
+    const profile_db_path = try matrixDbPath(allocator, credentials_path, creds);
+    errdefer allocator.free(profile_db_path);
+
+    if (!(try pathExists(profile_db_path))) {
+        const legacy_db_path = try legacyMatrixDbPath(allocator, credentials_path);
+        defer allocator.free(legacy_db_path);
+
+        if (try pathExists(legacy_db_path)) {
+            try copyFileAbsolute(allocator, legacy_db_path, profile_db_path);
+        }
+    }
+
+    return profile_db_path;
+}
+
+pub fn openMatrixStoreForCredentials(
+    allocator: std.mem.Allocator,
+    credentials_path: []const u8,
+    creds: Credentials,
+) !store_mod.MatrixStore {
+    const db_path = try resolveMatrixDbPath(allocator, credentials_path, creds);
+    defer allocator.free(db_path);
+    return store_mod.MatrixStore.open(allocator, db_path);
+}
+
 fn matrixServerName(homeserver: []const u8) []const u8 {
     const uri = std.Uri.parse(homeserver) catch return homeserver;
     if (uri.host) |host| {
@@ -282,10 +361,7 @@ fn bootstrapMatrixRuntime(
     creds: Credentials,
     credentials_path: []const u8,
 ) !void {
-    const db_path = try matrixDbPath(allocator, credentials_path, creds);
-    defer allocator.free(db_path);
-
-    runtime.store = try store_mod.MatrixStore.open(allocator, db_path);
+    runtime.store = try openMatrixStoreForCredentials(allocator, credentials_path, creds);
     errdefer runtime.store.close();
 
     runtime.client = matrix_client_mod.MatrixClient.init(
@@ -1572,13 +1648,6 @@ test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into the profi
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
     defer allocator.free(creds_path);
 
-    const legacy_pickle_path = try olmPicklePath(allocator, creds_path);
-    defer allocator.free(legacy_pickle_path);
-
-    var legacy_account = try olm_mod.OlmAccount.init(allocator);
-    defer legacy_account.deinit(allocator);
-    try saveOlmPickle(allocator, legacy_pickle_path, legacy_account);
-
     var creds = Credentials{
         .homeserver = try allocator.dupe(u8, "https://example.com"),
         .access_token = try allocator.dupe(u8, "tok_abc"),
@@ -1587,6 +1656,17 @@ test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into the profi
         .device_session_token = null,
     };
     defer creds.deinit(allocator);
+
+    const profile_db_path = try matrixDbPath(allocator, creds_path, creds);
+    defer allocator.free(profile_db_path);
+    try std.testing.expect(!absolutePathExists(profile_db_path));
+
+    const legacy_pickle_path = try olmPicklePath(allocator, creds_path);
+    defer allocator.free(legacy_pickle_path);
+
+    var legacy_account = try olm_mod.OlmAccount.init(allocator);
+    defer legacy_account.deinit(allocator);
+    try saveOlmPickle(allocator, legacy_pickle_path, legacy_account);
 
     var runtime: MatrixRuntime = undefined;
     try bootstrapMatrixRuntime(
@@ -1602,6 +1682,50 @@ test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into the profi
     try std.testing.expect(row != null);
     defer row.?.deinit(allocator);
     try std.testing.expect(runtime.key_manager.account != null);
+}
+
+test "openMatrixStoreForCredentials copies a legacy matrix db into the profile-scoped store" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    var creds = Credentials{
+        .homeserver = try allocator.dupe(u8, "https://example.com"),
+        .access_token = try allocator.dupe(u8, "tok_abc"),
+        .device_id = try allocator.dupe(u8, "DEVTEST"),
+        .user_id = try allocator.dupe(u8, "@alice:example.com"),
+        .device_session_token = null,
+    };
+    defer creds.deinit(allocator);
+
+    try saveCredentials(allocator, creds_path, creds);
+
+    const legacy_db_path = try std.fs.path.join(allocator, &.{ tmp_path, "matrix.db" });
+    defer allocator.free(legacy_db_path);
+    {
+        var legacy_store = try store_mod.MatrixStore.open(allocator, legacy_db_path);
+        defer legacy_store.close();
+        try legacy_store.recordSyncSuccess();
+    }
+
+    const profile_db_path = try matrixDbPath(allocator, creds_path, creds);
+    defer allocator.free(profile_db_path);
+    try std.testing.expect(!absolutePathExists(profile_db_path));
+
+    var store = try openMatrixStoreForCredentials(allocator, creds_path, creds);
+    defer store.close();
+
+    try std.testing.expect(absolutePathExists(profile_db_path));
+    const health = try store.loadSyncHealth(allocator);
+    defer health.deinit(allocator);
+    try std.testing.expect(health.last_success_at != null);
+    try std.testing.expectEqual(@as(u32, 0), health.consecutive_failures);
 }
 
 test "bootstrapMatrixRuntime keeps daemon and key manager pointers bound to returned runtime" {
