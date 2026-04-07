@@ -70,6 +70,22 @@ runtime store.
 - **AND** it does not perform an ad-hoc remote Matrix query as part of that
   normal read path
 
+### Requirement: Operational Readiness Is Explicitly Derived From Local State
+
+The system SHALL expose a local-only Matrix runtime readiness and diagnostics
+surface that is derived from persisted runtime health markers and sync
+freshness.
+
+#### Scenario: Readiness decision does not require raw field inference
+
+- **GIVEN** persisted sync success, failure, and freshness markers exist for a
+  Matrix profile
+- **WHEN** an operator requests readiness diagnostics
+- **THEN** the runtime reports an explicit rollout/readiness decision
+- **AND** the runtime does not require the operator to infer readiness from raw
+  timestamps or failure counters
+- **AND** the runtime does not query Matrix remotely as part of that read path
+
 ### Requirement: Persisted State Supports Restart Recovery
 
 The system SHALL persist enough Matrix runtime state for correct restart

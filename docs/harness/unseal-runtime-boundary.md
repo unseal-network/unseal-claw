@@ -144,6 +144,11 @@ send command
 read command
     -> immediate local database read
     -> does not query Matrix directly
+
+readiness command
+    -> immediate local database read
+    -> derives rollout/readiness from persisted sync health and freshness
+    -> does not query Matrix directly
 ```
 
 Post-login Matrix lifecycle rule:

@@ -41,6 +41,7 @@ pub const Command = union(enum) {
         messages_json: []const u8,
     },
     runtime_health,
+    runtime_readiness,
     request_config: struct {
         selector: []const u8,
         reason: ?[]const u8,
@@ -105,6 +106,10 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
     if (std.mem.eql(u8, cmd, "runtime-health")) {
         if (args.len != 1) return error.InvalidArguments;
         return .{ .command = .runtime_health };
+    }
+    if (std.mem.eql(u8, cmd, "runtime-readiness")) {
+        if (args.len != 1) return error.InvalidArguments;
+        return .{ .command = .runtime_readiness };
     }
     if (std.mem.eql(u8, cmd, "request-config")) {
         if (args.len < 2 or args.len > 3) return error.InvalidArguments;
@@ -188,6 +193,51 @@ fn writeRuntimeHealth(writer: anytype, health: runtime_read_mod.MatrixRuntimeHea
     try writer.print("consecutive_sync_failures: {d}\n", .{health.consecutive_sync_failures});
 }
 
+fn writeMatrixRuntimeHealthState(state: runtime_read_mod.MatrixRuntimeHealthState) []const u8 {
+    return switch (state) {
+        .unknown => "unknown",
+        .healthy => "healthy",
+        .degraded => "degraded",
+    };
+}
+
+fn writeMatrixRuntimeFreshnessState(state: runtime_read_mod.MatrixRuntimeFreshnessState) []const u8 {
+    return switch (state) {
+        .unknown => "unknown",
+        .fresh => "fresh",
+        .stale => "stale",
+    };
+}
+
+fn writeMatrixRuntimeReadinessState(state: runtime_read_mod.MatrixRuntimeReadinessState) []const u8 {
+    return switch (state) {
+        .not_ready => "not-ready",
+        .stale => "stale",
+        .degraded => "degraded",
+        .ready => "ready",
+    };
+}
+
+fn writeRuntimeReadiness(writer: anytype, readiness: runtime_read_mod.MatrixRuntimeReadiness) !void {
+    try writer.print("readiness: {s}\n", .{writeMatrixRuntimeReadinessState(readiness.state)});
+    try writer.print("rollout_gate: {s}\n", .{if (readiness.state == .ready) "pass" else "block"});
+    try writer.print("sync_health: {s}\n", .{writeMatrixRuntimeHealthState(readiness.health.state)});
+    try writer.print("sync_freshness: {s}\n", .{writeMatrixRuntimeFreshnessState(readiness.freshness_state)});
+    if (readiness.health.last_sync_success_at) |value| {
+        try writer.print("last_sync_success_at: {d}\n", .{value});
+    }
+    if (readiness.health.last_sync_failure_at) |value| {
+        try writer.print("last_sync_failure_at: {d}\n", .{value});
+    }
+    if (readiness.health.failure_error_name) |value| {
+        try writer.print("last_sync_failure_error_name: {s}\n", .{value});
+    }
+    if (readiness.health.failure_error_message) |value| {
+        try writer.print("last_sync_failure_error_message: {s}\n", .{value});
+    }
+    try writer.print("consecutive_sync_failures: {d}\n", .{readiness.health.consecutive_sync_failures});
+}
+
 fn renderRuntimeHealthForCredentialsPath(
     allocator: std.mem.Allocator,
     creds_path: []const u8,
@@ -199,6 +249,19 @@ fn renderRuntimeHealthForCredentialsPath(
     const health = try runtime_read_mod.readMatrixRuntimeHealth(&store, allocator);
     defer health.deinit(allocator);
     try writeRuntimeHealth(writer, health);
+}
+
+fn renderRuntimeReadinessForCredentialsPath(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    writer: anytype,
+) !void {
+    var store = try openStoreForCredentials(allocator, creds_path);
+    defer store.close();
+
+    const readiness = try runtime_read_mod.readMatrixRuntimeReadiness(&store, allocator);
+    defer readiness.deinit(allocator);
+    try writeRuntimeReadiness(writer, readiness);
 }
 
 pub fn sendRoomEvent(
@@ -322,6 +385,9 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
         .runtime_health => {
             try renderRuntimeHealthForCredentialsPath(allocator, creds_path, out);
         },
+        .runtime_readiness => {
+            try renderRuntimeReadinessForCredentialsPath(allocator, creds_path, out);
+        },
         .send_room => |send_room| {
             var ops_client = try loadOpsClient(allocator, creds_path);
             defer ops_client.deinit(allocator);
@@ -429,6 +495,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  unseal ops send-to-device <target-user-id> <target-device-id|*> <event-type> <content-json>
         \\  unseal ops send-to-device-raw <event-type> <txn-id> <messages-json>
         \\  unseal ops runtime-health
+        \\  unseal ops runtime-readiness
         \\  unseal ops request-config <agent-selector> [reason]
         \\
     );
@@ -589,6 +656,14 @@ test "parseCli parses request-config with optional reason" {
             try std.testing.expectEqualStrings("Cloud Agent", request_config.selector);
             try std.testing.expectEqualStrings("initial", request_config.reason.?);
         },
+        else => return error.UnexpectedCommand,
+    }
+}
+
+test "parseCli parses runtime-readiness command" {
+    const parsed = try parseCli(&.{"runtime-readiness"});
+    switch (parsed.command) {
+        .runtime_readiness => {},
         else => return error.UnexpectedCommand,
     }
 }
@@ -880,6 +955,210 @@ test "ops runtime-health migrates a legacy matrix db without Matrix client acces
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "last_sync_success_at:"));
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
     try std.testing.expect(absolutePathExists(profile_db_path));
+}
+
+test "ops runtime-readiness command reports ready for fresh healthy sync state" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    var store = try openStoreForCredentials(std.testing.allocator, creds_path);
+    defer store.close();
+    try store.recordSyncSuccess();
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(
+        std.testing.allocator,
+        &.{"runtime-readiness"},
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: ready"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "rollout_gate: pass"));
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "ops runtime-readiness command reports not-ready when sync has never succeeded" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(
+        std.testing.allocator,
+        &.{"runtime-readiness"},
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: not-ready"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "rollout_gate: block"));
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "ops runtime-readiness command reports degraded on recent sync failure" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    var store = try openStoreForCredentials(std.testing.allocator, creds_path);
+    defer store.close();
+    try store.recordSyncFailure("TestSyncFailure", "syncOnce: TestSyncFailure");
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(
+        std.testing.allocator,
+        &.{"runtime-readiness"},
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: degraded"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "rollout_gate: block"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "last_sync_failure_error_name: TestSyncFailure"));
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
 const CaptureState = struct {

@@ -53,7 +53,8 @@
 - [ ] 5.2 Define minimum richer messaging semantics required for production
       headless usage
 - [ ] 5.3 Add operational guardrails, observability, and rollout criteria for
-      production-default enablement
+      production-default enablement, including a local-only readiness command
+      derived from persisted sync health and freshness
 - [ ] 5.4 Add validation coverage for local read freshness expectations relative
       to sync
 - [ ] 5.5 Record any deferred post-V4 capabilities explicitly instead of

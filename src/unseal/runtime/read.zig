@@ -18,6 +18,19 @@ pub const MatrixRuntimeHealthState = enum {
     degraded,
 };
 
+pub const MatrixRuntimeReadinessState = enum {
+    not_ready,
+    stale,
+    degraded,
+    ready,
+};
+
+pub const MatrixRuntimeFreshnessState = enum {
+    unknown,
+    fresh,
+    stale,
+};
+
 /// A success older than this is considered stale for local guardrails.
 pub const MAX_SYNC_SUCCESS_AGE_MS: i64 = 24 * 60 * 60 * std.time.ms_per_s;
 
@@ -32,6 +45,16 @@ pub const MatrixRuntimeHealth = struct {
     pub fn deinit(self: MatrixRuntimeHealth, allocator: std.mem.Allocator) void {
         if (self.failure_error_name) |value| allocator.free(value);
         if (self.failure_error_message) |value| allocator.free(value);
+    }
+};
+
+pub const MatrixRuntimeReadiness = struct {
+    state: MatrixRuntimeReadinessState,
+    freshness_state: MatrixRuntimeFreshnessState,
+    health: MatrixRuntimeHealth,
+
+    pub fn deinit(self: MatrixRuntimeReadiness, allocator: std.mem.Allocator) void {
+        self.health.deinit(allocator);
     }
 };
 
@@ -100,6 +123,41 @@ pub fn readMatrixRuntimeHealthAt(
         .consecutive_sync_failures = snapshot.consecutive_failures,
         .failure_error_name = snapshot.failure_error_name,
         .failure_error_message = snapshot.failure_error_message,
+    };
+}
+
+pub fn readMatrixRuntimeReadiness(
+    store: *store_mod.MatrixStore,
+    allocator: std.mem.Allocator,
+) !MatrixRuntimeReadiness {
+    return try readMatrixRuntimeReadinessAt(store, allocator, std.time.milliTimestamp());
+}
+
+pub fn readMatrixRuntimeReadinessAt(
+    store: *store_mod.MatrixStore,
+    allocator: std.mem.Allocator,
+    now_ms: i64,
+) !MatrixRuntimeReadiness {
+    const health = try readMatrixRuntimeHealthAt(store, allocator, now_ms);
+    const freshness_state: MatrixRuntimeFreshnessState = if (health.last_sync_success_at) |last_success_at| blk: {
+        if (now_ms - last_success_at > MAX_SYNC_SUCCESS_AGE_MS) break :blk .stale;
+        break :blk .fresh;
+    } else .unknown;
+
+    const state: MatrixRuntimeReadinessState = switch (health.state) {
+        .degraded => .degraded,
+        .healthy => switch (freshness_state) {
+            .fresh => .ready,
+            .stale => .stale,
+            .unknown => .not_ready,
+        },
+        .unknown => .not_ready,
+    };
+
+    return .{
+        .state = state,
+        .freshness_state = freshness_state,
+        .health = health,
     };
 }
 
@@ -244,4 +302,86 @@ test "Matrix read runtime helpers treat stale successes as degraded" {
     defer health.deinit(allocator);
     try std.testing.expectEqual(MatrixRuntimeHealthState.degraded, health.state);
     try std.testing.expectEqual(last_success_at, health.last_sync_success_at.?);
+}
+
+test "Matrix readiness helpers mark fresh healthy state ready" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+    const db_path = try std.fs.path.join(allocator, &.{ path, "matrix.db" });
+    defer allocator.free(db_path);
+
+    {
+        var store = try store_mod.MatrixStore.open(allocator, db_path);
+        defer store.close();
+        try store.recordSyncSuccess();
+    }
+
+    var reopened = try store_mod.MatrixStore.open(allocator, db_path);
+    defer reopened.close();
+
+    const snapshot = try reopened.loadSyncHealth(allocator);
+    defer snapshot.deinit(allocator);
+    const last_success_at = snapshot.last_success_at orelse return error.ExpectedSuccessTimestamp;
+
+    const readiness = try readMatrixRuntimeReadinessAt(&reopened, allocator, last_success_at);
+    defer readiness.deinit(allocator);
+    try std.testing.expectEqual(MatrixRuntimeReadinessState.ready, readiness.state);
+}
+
+test "Matrix readiness helpers mark stale success not ready" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+    const db_path = try std.fs.path.join(allocator, &.{ path, "matrix.db" });
+    defer allocator.free(db_path);
+
+    {
+        var store = try store_mod.MatrixStore.open(allocator, db_path);
+        defer store.close();
+        try store.recordSyncSuccess();
+    }
+
+    var reopened = try store_mod.MatrixStore.open(allocator, db_path);
+    defer reopened.close();
+
+    const snapshot = try reopened.loadSyncHealth(allocator);
+    defer snapshot.deinit(allocator);
+    const last_success_at = snapshot.last_success_at orelse return error.ExpectedSuccessTimestamp;
+    const stale_now = last_success_at + MAX_SYNC_SUCCESS_AGE_MS + 1;
+
+    const readiness = try readMatrixRuntimeReadinessAt(&reopened, allocator, stale_now);
+    defer readiness.deinit(allocator);
+    try std.testing.expectEqual(MatrixRuntimeReadinessState.stale, readiness.state);
+}
+
+test "Matrix readiness helpers mark recent failures degraded" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+    const db_path = try std.fs.path.join(allocator, &.{ path, "matrix.db" });
+    defer allocator.free(db_path);
+
+    {
+        var store = try store_mod.MatrixStore.open(allocator, db_path);
+        defer store.close();
+        try store.recordSyncFailure("TestError", "syncOnce: TestError");
+    }
+
+    var reopened = try store_mod.MatrixStore.open(allocator, db_path);
+    defer reopened.close();
+
+    const readiness = try readMatrixRuntimeReadiness(&reopened, allocator);
+    defer readiness.deinit(allocator);
+    try std.testing.expectEqual(MatrixRuntimeReadinessState.degraded, readiness.state);
+    try std.testing.expectEqualStrings("TestError", readiness.health.failure_error_name.?);
 }
