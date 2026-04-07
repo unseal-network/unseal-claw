@@ -112,10 +112,25 @@ runtime state.
 
 - **GIVEN** the Matrix runtime has persisted sync health markers
 - **WHEN** the daemon refreshes shared health state
-- **THEN** the registry exposes a `matrix-runtime` component
+- **THEN** the registry exposes a profile-scoped `matrix-runtime` component
 - **AND** that component is marked healthy only when local readiness is ready
 - **AND** degraded, stale, and not-ready local states are surfaced as an error
   component state without remote Matrix queries
+
+#### Scenario: Separate profiles do not overwrite each other
+
+- **GIVEN** two Matrix runtime profiles with different `homeserver + user_id +
+  device_id` tuples
+- **WHEN** each daemon refreshes shared health state
+- **THEN** each profile publishes a distinct registry component
+- **AND** one profile's health publication does not overwrite the other's
+
+#### Scenario: Shutdown clears live health state
+
+- **GIVEN** a Matrix runtime profile has published an ok shared health entry
+- **WHEN** the daemon stops
+- **THEN** the registry transitions that component out of ok/live
+- **AND** the stop state is represented without remote Matrix queries
 
 ### Requirement: Persisted State Supports Restart Recovery
 
