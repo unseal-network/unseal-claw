@@ -132,14 +132,6 @@ pub const ExecutionRequest = struct {
                 .tool_call => |call| {
                     if (call.tool_name.len == 0) return error.MissingToolName;
                     if (call.arguments_json.len == 0) return error.MissingToolArguments;
-                    const parsed = try std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, call.arguments_json, .{
-                        .ignore_unknown_fields = true,
-                    });
-                    defer parsed.deinit();
-                    switch (parsed.value) {
-                        .object, .array, .null => {},
-                        .string, .bool, .integer, .float, .number_string => return error.InvalidToolArguments,
-                    }
                 },
                 else => return error.InvalidPayloadForMode,
             },

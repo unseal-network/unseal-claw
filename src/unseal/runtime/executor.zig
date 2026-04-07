@@ -1,45 +1,27 @@
 const std = @import("std");
 
-const execution_planner_mod = @import("execution_planner.zig");
 const execution_request_mod = @import("execution_request.zig");
+const runtime_manager_mod = @import("runtime_manager.zig");
 const runtime_mod = @import("runtime.zig");
 const runtime_spec_mod = @import("runtime_spec.zig");
+const tool_executor_mod = @import("tool_executor.zig");
 
 pub const Executor = struct {
     allocator: std.mem.Allocator,
-    runtime: ?runtime_mod.Runtime = null,
+    runtime_manager: runtime_manager_mod.RuntimeManager,
+    tool_executor: tool_executor_mod.ToolExecutor,
 
     pub fn init(allocator: std.mem.Allocator) Executor {
         return .{
             .allocator = allocator,
-            .runtime = null,
+            .runtime_manager = runtime_manager_mod.RuntimeManager.init(allocator),
+            .tool_executor = tool_executor_mod.ToolExecutor.init(allocator),
         };
     }
 
     pub fn deinit(self: *Executor) void {
-        if (self.runtime) |*owned_runtime| {
-            owned_runtime.deinit();
-        }
+        self.runtime_manager.deinit();
         self.* = undefined;
-    }
-
-    fn ensureRuntime(self: *Executor, spec: runtime_spec_mod.RuntimeSpec) !*runtime_mod.Runtime {
-        if (self.runtime) |*current| {
-            const reuse_decision = try execution_planner_mod.ExecutionPlanner.decideRuntimeReuse(current.spec().*, spec);
-            if (reuse_decision == .reuse) {
-                return current;
-            }
-
-            var next_runtime = try runtime_mod.Runtime.init(self.allocator, spec);
-            errdefer next_runtime.deinit();
-
-            current.deinit();
-            self.runtime = next_runtime;
-            return &self.runtime.?;
-        }
-
-        self.runtime = try runtime_mod.Runtime.init(self.allocator, spec);
-        return &self.runtime.?;
     }
 
     pub fn executeConversationTurn(
@@ -51,24 +33,19 @@ pub const Executor = struct {
         try spec.validate();
         try request.validate();
 
-        var session_key = try execution_planner_mod.ExecutionPlanner.deriveSessionKey(self.allocator, request);
-        defer session_key.deinit(self.allocator);
-
-        var runtime = try self.ensureRuntime(spec);
-        return try runtime.executeConversationTurn(request);
+        return try self.runtime_manager.executeConversationTurn(spec, request);
     }
 
     pub fn executeDelegatedTask(
         self: *Executor,
         spec: runtime_spec_mod.RuntimeSpec,
         request: execution_request_mod.ExecutionRequest,
-    ) !runtime_mod.ConversationTurnResult {
+        tools: ?[]const tool_executor_mod.Tool,
+    ) !tool_executor_mod.ToolExecutionResult {
         try spec.validate();
         try request.validate();
         if (request.mode != .tool_call) return error.UnsupportedExecutionMode;
-
-        _ = self;
-        return error.DelegatedTaskDeferred;
+        return try self.tool_executor.execute(tools orelse &.{}, request);
     }
 };
 
@@ -232,7 +209,7 @@ test "executor isolates distinct runtime identities" {
     try testing.expect(std.mem.containsAtLeast(u8, result_b.assistant_output, 1, "previous_prompt=none"));
 }
 
-test "executor exposes deferred behavior for unimplemented surfaces" {
+test "executor isolates runtimes by sender user id for identical specs" {
     const testing = std.testing;
 
     var spec = try makeSpec(
@@ -248,10 +225,110 @@ test "executor exposes deferred behavior for unimplemented surfaces" {
     var executor = Executor.init(testing.allocator);
     defer executor.deinit();
 
-    var tool_request = try makeToolRequest(testing.allocator, "agent-a", "!room:a");
+    var request_a = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .conversational_turn,
+        .room_id = try testing.allocator.dupe(u8, "!room:a"),
+        .thread_id = null,
+        .payload = .{
+            .conversational_turn = .{
+                .task_id = null,
+                .prompt = try testing.allocator.dupe(u8, "first sender prompt"),
+            },
+        },
+    };
+    defer request_a.deinit(testing.allocator);
+
+    var request_b = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@bob:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-b"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .conversational_turn,
+        .room_id = try testing.allocator.dupe(u8, "!room:a"),
+        .thread_id = null,
+        .payload = .{
+            .conversational_turn = .{
+                .task_id = null,
+                .prompt = try testing.allocator.dupe(u8, "second sender prompt"),
+            },
+        },
+    };
+    defer request_b.deinit(testing.allocator);
+
+    var result_a = try executor.executeConversationTurn(spec, request_a);
+    defer result_a.deinit();
+    var result_b = try executor.executeConversationTurn(spec, request_b);
+    defer result_b.deinit();
+
+    try testing.expectEqual(@as(usize, 1), result_a.session_turn_index);
+    try testing.expectEqual(@as(usize, 1), result_b.session_turn_index);
+    try testing.expect(std.mem.containsAtLeast(u8, result_b.assistant_output, 1, "previous_prompt=none"));
+}
+
+test "executor executes delegated task directly when tool is configured" {
+    const testing = std.testing;
+
+    const EchoTool = struct {
+        const Self = @This();
+        pub const tool_name = "echo";
+        pub const tool_description = "echo";
+        pub const tool_params = "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}},\"required\":[\"message\"]}";
+        pub const vtable = tool_executor_mod.ToolVTable(Self);
+
+        fn tool(self: *Self) tool_executor_mod.Tool {
+            return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+        }
+
+        pub fn execute(_: *Self, allocator: std.mem.Allocator, args: tool_executor_mod.JsonObjectMap) !tool_executor_mod.ToolResult {
+            const message = tool_executor_mod.getString(args, "message") orelse return tool_executor_mod.ToolResult.fail("Missing 'message' parameter");
+            return .{
+                .success = true,
+                .output = try std.fmt.allocPrint(allocator, "echo:{s}", .{message}),
+            };
+        }
+    };
+
+    var tool_state = EchoTool{};
+    const tools = [_]tool_executor_mod.Tool{tool_state.tool()};
+
+    var spec = try makeSpec(
+        testing.allocator,
+        "openai",
+        "gpt-4.1",
+        "test-key",
+        "https://api.example.com",
+        "helpful",
+    );
+    defer spec.deinit(testing.allocator);
+
+    var executor = Executor.init(testing.allocator);
+    defer executor.deinit();
+
+    var tool_request = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .tool_call,
+        .room_id = try testing.allocator.dupe(u8, "!room:a"),
+        .thread_id = null,
+        .payload = .{
+            .tool_call = .{
+                .call_id = try testing.allocator.dupe(u8, "call-1"),
+                .tool_name = try testing.allocator.dupe(u8, "ECHO"),
+                .arguments_json = try testing.allocator.dupe(u8, "{\"message\":\"/tmp\"}"),
+            },
+        },
+    };
     defer tool_request.deinit(testing.allocator);
 
-    try testing.expectError(error.DelegatedTaskDeferred, executor.executeDelegatedTask(spec, tool_request));
+    var result = try executor.executeDelegatedTask(spec, tool_request, &tools);
+    defer result.deinit();
+
+    try testing.expect(result.success);
+    try testing.expectEqualStrings("echo", result.tool_name);
+    try testing.expectEqualStrings("echo:/tmp", result.output);
 }
 
 test "executor delegated task rejects invalid spec before deferral" {
@@ -271,7 +348,7 @@ test "executor delegated task rejects invalid spec before deferral" {
     var request = try makeToolRequest(testing.allocator, "agent-a", "!room:a");
     defer request.deinit(testing.allocator);
 
-    try testing.expectError(error.InvalidRuntimeSpec, executor.executeDelegatedTask(invalid_spec, request));
+    try testing.expectError(error.InvalidRuntimeSpec, executor.executeDelegatedTask(invalid_spec, request, null));
 }
 
 test "executor delegated task rejects invalid request before deferral" {
@@ -306,7 +383,7 @@ test "executor delegated task rejects invalid request before deferral" {
         },
     };
 
-    try testing.expectError(error.MissingToolName, executor.executeDelegatedTask(spec, invalid_request));
+    try testing.expectError(error.MissingToolName, executor.executeDelegatedTask(spec, invalid_request, null));
 }
 
 test "executor delegated task rejects unsupported request modes explicitly" {
@@ -328,7 +405,74 @@ test "executor delegated task rejects unsupported request modes explicitly" {
     var request = try makeConversationRequest(testing.allocator, "agent-a", "!room:a", "prompt");
     defer request.deinit(testing.allocator);
 
-    try testing.expectError(error.UnsupportedExecutionMode, executor.executeDelegatedTask(spec, request));
+    try testing.expectError(error.UnsupportedExecutionMode, executor.executeDelegatedTask(spec, request, null));
+}
+
+test "executor delegated task rejects unknown tools explicitly" {
+    const testing = std.testing;
+
+    var spec = try makeSpec(
+        testing.allocator,
+        "openai",
+        "gpt-4.1",
+        "test-key",
+        "https://api.example.com",
+        "helpful",
+    );
+    defer spec.deinit(testing.allocator);
+
+    var executor = Executor.init(testing.allocator);
+    defer executor.deinit();
+
+    var request = try makeToolRequest(testing.allocator, "agent-a", "!room:a");
+    defer request.deinit(testing.allocator);
+
+    try testing.expectError(error.UnknownTool, executor.executeDelegatedTask(spec, request, &.{}));
+}
+
+test "executor delegated task rejects invalid tool arguments explicitly" {
+    const testing = std.testing;
+
+    const NoopTool = struct {
+        const Self = @This();
+        pub const tool_name = "noop";
+        pub const tool_description = "noop";
+        pub const tool_params = "{\"type\":\"object\",\"properties\":{}}";
+        pub const vtable = tool_executor_mod.ToolVTable(Self);
+
+        fn tool(self: *Self) tool_executor_mod.Tool {
+            return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+        }
+
+        pub fn execute(_: *Self, _: std.mem.Allocator, _: tool_executor_mod.JsonObjectMap) !tool_executor_mod.ToolResult {
+            return tool_executor_mod.ToolResult.ok("noop");
+        }
+    };
+
+    var spec = try makeSpec(
+        testing.allocator,
+        "openai",
+        "gpt-4.1",
+        "test-key",
+        "https://api.example.com",
+        "helpful",
+    );
+    defer spec.deinit(testing.allocator);
+
+    var executor = Executor.init(testing.allocator);
+    defer executor.deinit();
+
+    var tool_state = NoopTool{};
+    const tools = [_]tool_executor_mod.Tool{tool_state.tool()};
+
+    var request = try makeToolRequest(testing.allocator, "agent-a", "!room:a");
+    defer request.deinit(testing.allocator);
+    testing.allocator.free(request.payload.tool_call.tool_name);
+    request.payload.tool_call.tool_name = try testing.allocator.dupe(u8, "noop");
+    testing.allocator.free(request.payload.tool_call.arguments_json);
+    request.payload.tool_call.arguments_json = try testing.allocator.dupe(u8, "not-json");
+
+    try testing.expectError(error.InvalidToolArguments, executor.executeDelegatedTask(spec, request, &tools));
 }
 
 test "executor invalid conversation turn does not replace cached runtime" {
