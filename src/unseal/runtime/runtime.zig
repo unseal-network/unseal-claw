@@ -148,18 +148,14 @@ pub const Runtime = struct {
         );
     }
 
-    pub fn executeConversationTurnWithPlan(
+    fn executeConversationTurnWithPlan(
         self: *Runtime,
         runtime_identity: []const u8,
         session_key: []const u8,
         working_memory_scope: []const u8,
         request: execution_request_mod.ExecutionRequest,
     ) !ConversationTurnResult {
-        if (request.mode != .conversational_turn) return error.UnsupportedExecutionMode;
         if (!std.mem.eql(u8, runtime_identity, self.runtime_identity)) return error.RuntimeIdentityMismatch;
-        if (session_key.len == 0) return error.InvalidSessionKey;
-        if (working_memory_scope.len == 0) return error.InvalidWorkingMemoryScope;
-
         const session = try self.getOrCreateSession(session_key);
         const prior_turn_count = session.turns.items.len;
         const previous_prompt = if (prior_turn_count > 0) session.turns.items[prior_turn_count - 1].prompt else null;

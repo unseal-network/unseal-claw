@@ -42,17 +42,6 @@ pub const Executor = struct {
         return &self.runtime.?;
     }
 
-    pub fn execute(
-        self: *Executor,
-        spec: runtime_spec_mod.RuntimeSpec,
-        request: execution_request_mod.ExecutionRequest,
-    ) !runtime_mod.ConversationTurnResult {
-        return switch (request.mode) {
-            .conversational_turn => try self.executeConversationTurn(spec, request),
-            .tool_call => error.ToolExecutionDeferred,
-        };
-    }
-
     pub fn executeConversationTurn(
         self: *Executor,
         spec: runtime_spec_mod.RuntimeSpec,
@@ -70,12 +59,10 @@ pub const Executor = struct {
         defer working_memory_scope.deinit(self.allocator);
 
         var runtime = try self.ensureRuntime(spec);
-        return try runtime.executeConversationTurnWithPlan(
-            runtime_identity.hash,
-            session_key.value,
-            working_memory_scope.value,
-            request,
-        );
+        if (!std.mem.eql(u8, runtime.runtimeIdentity(), runtime_identity.hash)) {
+            return error.RuntimeIdentityMismatch;
+        }
+        return try runtime.executeConversationTurn(request);
     }
 
     pub fn executeDelegatedTask(
@@ -269,6 +256,5 @@ test "executor exposes deferred behavior for unimplemented surfaces" {
     var tool_request = try makeToolRequest(testing.allocator, "agent-a", "!room:a");
     defer tool_request.deinit(testing.allocator);
 
-    try testing.expectError(error.ToolExecutionDeferred, executor.execute(spec, tool_request));
     try testing.expectError(error.DelegatedTaskDeferred, executor.executeDelegatedTask(spec, tool_request));
 }
