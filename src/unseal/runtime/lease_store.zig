@@ -115,13 +115,34 @@ fn saveFailureImpl(allocator: std.mem.Allocator) !void {
     };
     defer lease.deinit(testing.allocator);
 
-    try store.save(lease);
+    _ = try store.save(lease);
 }
 
 fn replaceContentHash(allocator: std.mem.Allocator, lease: *lease_mod.RuntimeLease) !void {
     const new_hash = try lease_mod.RuntimeLease.computeContentHash(allocator, lease.*);
     allocator.free(lease.content_hash);
     lease.content_hash = new_hash;
+}
+
+const SaveDecision = enum {
+    saved,
+    kept_existing,
+};
+
+const FreshnessDecision = enum {
+    replace_current,
+    keep_current,
+    idempotent,
+};
+
+fn compareLeaseFreshness(
+    incoming: lease_mod.RuntimeLease,
+    current: lease_mod.RuntimeLease,
+) FreshnessDecision {
+    if (incoming.expires_at_ms > current.expires_at_ms) return .replace_current;
+    if (incoming.expires_at_ms < current.expires_at_ms) return .keep_current;
+    if (std.mem.eql(u8, incoming.content_hash, current.content_hash)) return .idempotent;
+    return .keep_current;
 }
 
 fn loadLeaseForSenderCleanup(
@@ -149,7 +170,7 @@ fn loadLeaseForSenderCleanup(
     return lease;
 }
 
-fn removeOlderSenderPairLeases(self: *LeaseStore, keep_key: lease_mod.RuntimeLeaseKey, now_ms: i64) !void {
+fn removeOtherSenderPairLeases(self: *LeaseStore, keep_key: lease_mod.RuntimeLeaseKey) !void {
     var dir = std.fs.openDirAbsolute(self.lease_dir, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
@@ -167,7 +188,6 @@ fn removeOlderSenderPairLeases(self: *LeaseStore, keep_key: lease_mod.RuntimeLea
         const file = std.fs.openFileAbsolute(path, .{}) catch continue;
         defer file.close();
 
-        _ = now_ms;
         var lease = (try loadLeaseForSenderCleanup(self.allocator, path, file)) orelse continue;
         defer lease.deinit(self.allocator);
 
@@ -241,7 +261,7 @@ pub const LeaseStore = struct {
         };
     }
 
-    pub fn save(self: *LeaseStore, lease: lease_mod.RuntimeLease) !void {
+    pub fn save(self: *LeaseStore, lease: lease_mod.RuntimeLease) !SaveDecision {
         const path = try leasePath(self.allocator, self.lease_dir, lease.key());
         defer self.allocator.free(path);
 
@@ -249,9 +269,26 @@ pub const LeaseStore = struct {
         defer lease_copy.deinit(self.allocator);
         try replaceContentHash(self.allocator, &lease_copy);
 
+        const now_ms = lease_copy.assigned_at_ms;
+        var current = try self.loadActiveForSender(
+            self.allocator,
+            lease_copy.sender_user_id,
+            lease_copy.sender_device_id,
+            now_ms,
+        );
+        defer if (current) |*value| value.deinit(self.allocator);
+
+        if (current) |existing| {
+            switch (compareLeaseFreshness(lease_copy, existing)) {
+                .replace_current => {},
+                .keep_current, .idempotent => return .kept_existing,
+            }
+        }
+
         const record = lease_copy.toRecord();
         try writeLeaseFile(self.allocator, path, record);
-        try removeOlderSenderPairLeases(self, lease_copy.key(), std.time.milliTimestamp());
+        try removeOtherSenderPairLeases(self, lease_copy.key());
+        return .saved;
     }
 
     pub fn load(self: *LeaseStore, allocator: std.mem.Allocator, key: lease_mod.RuntimeLeaseKey, now_ms: i64) !?lease_mod.RuntimeLease {
@@ -392,7 +429,7 @@ test "LeaseStore round trips lease storage" {
     const expected_hash = try lease_mod.RuntimeLease.computeContentHash(testing.allocator, lease);
     defer testing.allocator.free(expected_hash);
 
-    try store.save(lease);
+    _ = try store.save(lease);
 
     var loaded = try store.load(testing.allocator, lease.key(), std.time.milliTimestamp());
     try testing.expect(loaded != null);
@@ -460,14 +497,14 @@ test "LeaseStore prunes expired lease entries" {
     };
     defer lease.deinit(testing.allocator);
 
-    try store.save(lease);
+    _ = try store.save(lease);
     try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
     var loaded = try store.load(testing.allocator, lease.key(), std.time.milliTimestamp());
     defer if (loaded) |*value| value.deinit(testing.allocator);
     try testing.expect(loaded == null);
 }
 
-test "LeaseStore.loadActiveForSender chooses newest matching lease" {
+test "LeaseStore.loadActiveForSender chooses freshest matching lease" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -504,12 +541,12 @@ test "LeaseStore.loadActiveForSender chooses newest matching lease" {
         .soul = try testing.allocator.dupe(u8, "newer"),
         .sts = null,
         .assigned_at_ms = 200,
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = older.expires_at_ms + 60_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer newer.deinit(testing.allocator);
-    try store.save(older);
-    try store.save(newer);
+    _ = try store.save(older);
+    _ = try store.save(newer);
 
     var loaded = try store.loadActiveForSender(
         testing.allocator,
@@ -560,13 +597,13 @@ test "LeaseStore.save removes older active leases for the same sender pair" {
         .soul = try testing.allocator.dupe(u8, "new"),
         .sts = null,
         .assigned_at_ms = 200,
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = older.expires_at_ms + 60_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer newer.deinit(testing.allocator);
 
-    try store.save(older);
-    try store.save(newer);
+    _ = try store.save(older);
+    _ = try store.save(newer);
 
     var active = try store.loadActiveForSender(
         testing.allocator,
@@ -585,6 +622,108 @@ test "LeaseStore.save removes older active leases for the same sender pair" {
     try testing.expectEqualStrings("agent-new", active.?.agent_id);
     try testing.expect(old_loaded == null);
     try testing.expect(new_loaded != null);
+}
+
+test "LeaseStore.save ignores replayed older lease for the same sender pair" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var current = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-new"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = try testing.allocator.dupe(u8, "current"),
+        .sts = null,
+        .assigned_at_ms = 100,
+        .expires_at_ms = std.time.milliTimestamp() + 120_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer current.deinit(testing.allocator);
+    var replay = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-old"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = try testing.allocator.dupe(u8, "stale"),
+        .sts = null,
+        .assigned_at_ms = 200,
+        .expires_at_ms = current.expires_at_ms - 60_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer replay.deinit(testing.allocator);
+
+    try testing.expectEqual(SaveDecision.saved, try store.save(current));
+    try testing.expectEqual(SaveDecision.kept_existing, try store.save(replay));
+
+    var active = try store.loadActiveForSender(
+        testing.allocator,
+        "@alice:example.com",
+        "device-a",
+        std.time.milliTimestamp(),
+    );
+    defer if (active) |*value| value.deinit(testing.allocator);
+    try testing.expect(active != null);
+    try testing.expectEqualStrings("agent-new", active.?.agent_id);
+    try testing.expectEqualStrings("current", active.?.soul.?);
+
+    var stale_loaded = try store.load(testing.allocator, replay.key(), std.time.milliTimestamp());
+    defer if (stale_loaded) |*value| value.deinit(testing.allocator);
+    try testing.expect(stale_loaded == null);
+}
+
+test "LeaseStore.save keeps current lease when expiry matches but content differs" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var current = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = try testing.allocator.dupe(u8, "current"),
+        .sts = null,
+        .assigned_at_ms = 100,
+        .expires_at_ms = std.time.milliTimestamp() + 120_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer current.deinit(testing.allocator);
+    var ambiguous = try current.clone(testing.allocator);
+    defer ambiguous.deinit(testing.allocator);
+    ambiguous.assigned_at_ms = 200;
+    testing.allocator.free(ambiguous.soul.?);
+    ambiguous.soul = try testing.allocator.dupe(u8, "different");
+
+    try testing.expectEqual(SaveDecision.saved, try store.save(current));
+    try testing.expectEqual(SaveDecision.kept_existing, try store.save(ambiguous));
+
+    var loaded = try store.load(testing.allocator, ambiguous.key(), std.time.milliTimestamp());
+    defer if (loaded) |*value| value.deinit(testing.allocator);
+    try testing.expect(loaded != null);
+    try testing.expectEqualStrings("current", loaded.?.soul.?);
 }
 
 test "LeaseStore.save releases content hash safely on allocation failure" {
@@ -621,7 +760,7 @@ test "LeaseStore.pruneExpired leaves unrelated json files alone" {
 
     const owned_path = try leasePath(testing.allocator, lease_dir, owned.key());
     defer testing.allocator.free(owned_path);
-    try store.save(owned);
+    _ = try store.save(owned);
 
     const unrelated_path = try std.fs.path.join(testing.allocator, &.{ lease_dir, "other.json" });
     defer testing.allocator.free(unrelated_path);
@@ -657,6 +796,7 @@ test "LeaseStore overwrites when content hash changes" {
     defer lease_b.deinit(testing.allocator);
     testing.allocator.free(lease_b.soul.?);
     lease_b.soul = try testing.allocator.dupe(u8, "very helpful");
+    lease_b.expires_at_ms = lease_a.expires_at_ms + 60_000;
 
     const hash_a = try lease_mod.RuntimeLease.computeContentHash(testing.allocator, lease_a);
     defer testing.allocator.free(hash_a);
@@ -672,8 +812,8 @@ test "LeaseStore overwrites when content hash changes" {
     var store = try LeaseStore.init(testing.allocator, lease_dir);
     defer store.deinit();
 
-    try store.save(lease_a);
-    try store.save(lease_b);
+    _ = try store.save(lease_a);
+    _ = try store.save(lease_b);
 
     var loaded = try store.load(testing.allocator, lease_b.key(), std.time.milliTimestamp());
     defer if (loaded) |*value| value.deinit(testing.allocator);

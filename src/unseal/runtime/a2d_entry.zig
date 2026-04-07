@@ -28,6 +28,35 @@ fn roomIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol.D2DPayl
     return null;
 }
 
+fn validateContextAssignContent(content: protocol.ContextAssignContent) !void {
+    if (content.agent_id.len == 0) return error.InvalidContextAssignAgentId;
+    if (content.provider.len == 0) return error.InvalidContextAssignProvider;
+    if (content.model.len == 0) return error.InvalidContextAssignModel;
+
+    const api_key = content.api_key orelse return error.InvalidContextAssignApiKey;
+    if (api_key.len == 0) return error.InvalidContextAssignApiKey;
+
+    if (content.expires_at_ms <= 0) return error.InvalidContextAssignExpiresAt;
+
+    if (content.sts) |sts| {
+        if (sts.credentials.access_key_id.len == 0 or
+            sts.credentials.secret_access_key.len == 0 or
+            sts.credentials.session_token.len == 0 or
+            sts.credentials.expiration.len == 0)
+        {
+            return error.InvalidContextAssignStsCredentials;
+        }
+
+        if (sts.s3_config.endpoint.len == 0 or
+            sts.s3_config.region.len == 0 or
+            sts.s3_config.bucket.len == 0 or
+            sts.s3_config.prefix.len == 0)
+        {
+            return error.InvalidContextAssignStsS3Config;
+        }
+    }
+}
+
 fn transportContextFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol.D2DPayload) !?A2DTransportContext {
     if (payload) |value| {
         var context = A2DTransportContext{
@@ -182,7 +211,7 @@ fn runtimeLeaseFromContextAssign(
     lease.agent_id = try allocator.dupe(u8, content.agent_id);
     lease.provider = try allocator.dupe(u8, content.provider);
     lease.model = try allocator.dupe(u8, content.model);
-    lease.api_key = try allocator.dupe(u8, content.api_key orelse "");
+    lease.api_key = try allocator.dupe(u8, content.api_key.?);
     lease.base_url = try dupeOptional(allocator, content.base_url);
     lease.soul = try dupeOptional(allocator, content.soul);
     lease.sts = try normalizeStsJson(allocator, content.sts);
@@ -194,6 +223,20 @@ fn replaceContentHash(allocator: std.mem.Allocator, lease: *lease_mod.RuntimeLea
     const new_hash = try lease_mod.RuntimeLease.computeContentHash(allocator, lease.*);
     allocator.free(lease.content_hash);
     lease.content_hash = new_hash;
+}
+
+fn leaseAssignedOutcomeFromLease(
+    allocator: std.mem.Allocator,
+    lease: lease_mod.RuntimeLease,
+) !LeaseAssignedOutcome {
+    var outcome = LeaseAssignedOutcome{
+        .agent_id = try allocator.dupe(u8, lease.agent_id),
+        .content_hash = undefined,
+        .expires_at_ms = lease.expires_at_ms,
+    };
+    errdefer allocator.free(outcome.agent_id);
+    outcome.content_hash = try allocator.dupe(u8, lease.content_hash);
+    return outcome;
 }
 
 fn contextAssignFailureImpl(allocator: std.mem.Allocator) !void {
@@ -340,19 +383,26 @@ pub const A2DEntry = struct {
             .context_assign => {
                 var content = try protocol.parseContextAssignContent(allocator, inner_content);
                 defer content.deinit(allocator);
+                try validateContextAssignContent(content);
 
                 var lease = try runtimeLeaseFromContextAssign(allocator, sender, content, now_ms);
                 defer lease.deinit(allocator);
                 try replaceContentHash(allocator, &lease);
 
-                try self.lease_store.save(lease);
-                var lease_assigned = LeaseAssignedOutcome{
-                    .agent_id = try allocator.dupe(u8, lease.agent_id),
-                    .content_hash = &.{},
-                    .expires_at_ms = lease.expires_at_ms,
+                const save_decision = try self.lease_store.save(lease);
+                const lease_assigned = switch (save_decision) {
+                    .saved => try leaseAssignedOutcomeFromLease(allocator, lease),
+                    .kept_existing => blk: {
+                        var current = (try self.lease_store.loadActiveForSender(
+                            allocator,
+                            sender.sender_user_id,
+                            sender.sender_device_id,
+                            now_ms,
+                        )) orelse return error.MissingActiveLeaseAfterSave;
+                        defer current.deinit(allocator);
+                        break :blk try leaseAssignedOutcomeFromLease(allocator, current);
+                    },
                 };
-                errdefer lease_assigned.deinit(allocator);
-                lease_assigned.content_hash = try allocator.dupe(u8, lease.content_hash);
                 return .{
                     .lease_assigned = lease_assigned,
                 };
@@ -436,6 +486,35 @@ pub const A2DEntry = struct {
     }
 };
 
+fn expectRejectedContextAssign(content_json: []const u8, expected_error: anytype) !void {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var entry = A2DEntry.init(&store);
+    try testing.expectError(expected_error, entry.handle(
+        testing.allocator,
+        .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        content_json,
+        1_700_000_000_000,
+    ));
+
+    var active = try store.loadActiveForSender(
+        testing.allocator,
+        "@alice:example.com",
+        "device-a",
+        1_700_000_000_000,
+    );
+    defer if (active) |*value| value.deinit(testing.allocator);
+    try testing.expect(active == null);
+}
+
 test "context.assign through A2DEntry persists a lease and yields lease outcome" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
@@ -481,6 +560,120 @@ test "context.assign through A2DEntry persists a lease and yields lease outcome"
     try testing.expectEqualStrings("Be helpful.", loaded.?.soul.?);
 }
 
+test "context.assign replay with older expiry does not evict fresher active lease" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var entry = A2DEntry.init(&store);
+    const current_json =
+        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-new","apiKey":"sk-live","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"current","expires_at":"2026-04-07T12:30:00Z"}}
+    ;
+    const replay_json =
+        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-old","apiKey":"sk-live","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"stale","expires_at":"2026-04-07T12:00:00Z"}}
+    ;
+
+    var first = try entry.handle(
+        testing.allocator,
+        .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        current_json,
+        1_700_000_000_000,
+    );
+    defer first.deinit(testing.allocator);
+    var replay = try entry.handle(
+        testing.allocator,
+        .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        replay_json,
+        1_700_000_000_500,
+    );
+    defer replay.deinit(testing.allocator);
+
+    switch (replay) {
+        .lease_assigned => |value| {
+            try testing.expectEqualStrings("agent-new", value.agent_id);
+        },
+        else => return error.UnexpectedOutcome,
+    }
+
+    var active = try store.loadActiveForSender(
+        testing.allocator,
+        "@alice:example.com",
+        "device-a",
+        1_700_000_000_500,
+    );
+    defer if (active) |*value| value.deinit(testing.allocator);
+    try testing.expect(active != null);
+    try testing.expectEqualStrings("agent-new", active.?.agent_id);
+    try testing.expectEqualStrings("current", active.?.soul.?);
+}
+
+test "A2DEntry rejects valid-json non-object envelopes" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var entry = A2DEntry.init(&store);
+    try testing.expectError(error.InvalidA2DEnvelope, entry.handle(
+        testing.allocator,
+        .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        \\[]
+    ,
+        1_700_000_000_000,
+    ));
+}
+
+test "context.assign rejects empty agent id at ingress" {
+    try expectRejectedContextAssign(
+        \\{"msgtype":"context.assign","content":{"agent":{"id":"","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"expires_at":"2026-04-07T12:30:00Z"}}
+    ,
+        error.InvalidContextAssignAgentId,
+    );
+}
+
+test "context.assign rejects empty api key at ingress" {
+    try expectRejectedContextAssign(
+        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"","provider":"openai","model":"gpt-4.1"},"expires_at":"2026-04-07T12:30:00Z"}}
+    ,
+        error.InvalidContextAssignApiKey,
+    );
+}
+
+test "context.assign rejects non-positive expiry at ingress" {
+    try expectRejectedContextAssign(
+        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"expires_at":0}}
+    ,
+        error.InvalidContextAssignExpiresAt,
+    );
+}
+
+test "context.assign rejects incomplete sts credentials at ingress" {
+    try expectRejectedContextAssign(
+        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"sts":{"credentials":{"accessKeyId":"AKIA","secretAccessKey":"","sessionToken":"TOKEN","expiration":"2026-04-07T12:00:00Z"},"s3Config":{"endpoint":"https://s3.example.com","region":"us-east-1","bucket":"agents","prefix":"agents/agent-a/"}},"expires_at":"2026-04-07T12:30:00Z"}}
+    ,
+        error.InvalidContextAssignStsCredentials,
+    );
+}
+
+test "context.assign rejects incomplete sts s3 config at ingress" {
+    try expectRejectedContextAssign(
+        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"sts":{"credentials":{"accessKeyId":"AKIA","secretAccessKey":"SECRET","sessionToken":"TOKEN","expiration":"2026-04-07T12:00:00Z"},"s3Config":{"endpoint":"https://s3.example.com","region":"us-east-1","bucket":"","prefix":"agents/agent-a/"}},"expires_at":"2026-04-07T12:30:00Z"}}
+    ,
+        error.InvalidContextAssignStsS3Config,
+    );
+}
+
 test "task.execute with active lease yields execution request with resolved agent and prompt" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
@@ -507,7 +700,7 @@ test "task.execute with active lease yields execution request with resolved agen
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer lease.deinit(testing.allocator);
-    try store.save(lease);
+    _ = try store.save(lease);
 
     var entry = A2DEntry.init(&store);
     const content_json =
@@ -559,7 +752,7 @@ test "tool.execute with active lease yields normalized tool request" {
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer lease.deinit(testing.allocator);
-    try store.save(lease);
+    _ = try store.save(lease);
 
     var entry = A2DEntry.init(&store);
     const content_json =
@@ -611,7 +804,7 @@ test "task.execute derives thread binding from d2d payload in A2D entry" {
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer lease.deinit(testing.allocator);
-    try store.save(lease);
+    _ = try store.save(lease);
 
     var entry = A2DEntry.init(&store);
     const content_json =
@@ -663,7 +856,7 @@ test "task.execute tolerates malformed d2d payload content when deriving thread 
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer lease.deinit(testing.allocator);
-    try store.save(lease);
+    _ = try store.save(lease);
 
     var entry = A2DEntry.init(&store);
     const content_json =
@@ -716,7 +909,7 @@ test "tool.execute tolerates malformed d2d payload content when deriving thread 
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer lease.deinit(testing.allocator);
-    try store.save(lease);
+    _ = try store.save(lease);
 
     var entry = A2DEntry.init(&store);
     const content_json =
@@ -820,7 +1013,7 @@ test "tool.execute without valid lease yields context-request-needed outcome" {
     }
 }
 
-test "sender-pair resolution chooses newest matching lease" {
+test "sender-pair resolution chooses freshest matching lease" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -857,12 +1050,12 @@ test "sender-pair resolution chooses newest matching lease" {
         .soul = try testing.allocator.dupe(u8, "new"),
         .sts = null,
         .assigned_at_ms = 200,
-        .expires_at_ms = 1_700_000_100_000,
+        .expires_at_ms = 1_700_000_160_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer newer.deinit(testing.allocator);
-    try store.save(older);
-    try store.save(newer);
+    _ = try store.save(older);
+    _ = try store.save(newer);
 
     var entry = A2DEntry.init(&store);
     const content_json =

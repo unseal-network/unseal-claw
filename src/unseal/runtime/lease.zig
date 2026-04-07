@@ -190,7 +190,6 @@ pub const RuntimeLease = struct {
         updateOptionalBytes(&hasher, lease.base_url);
         updateOptionalBytes(&hasher, lease.soul);
         updateOptionalBytes(&hasher, lease.sts);
-        updateInt64(&hasher, lease.assigned_at_ms);
         updateInt64(&hasher, lease.expires_at_ms);
 
         var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
@@ -268,7 +267,38 @@ test "RuntimeLease content hash changes when lease content changes" {
     try testing.expect(!std.mem.eql(u8, base_hash, changed_hash));
 }
 
-test "RuntimeLease content hash changes when assigned_at changes" {
+test "RuntimeLease content hash ignores local assigned_at timestamp" {
+    const testing = std.testing;
+
+    var lease = RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+        .sts = try testing.allocator.dupe(u8, "{\"role\":\"device\"}"),
+        .assigned_at_ms = 100,
+        .expires_at_ms = 200,
+        .content_hash = &.{},
+    };
+    defer lease.deinit(testing.allocator);
+
+    var replay = try lease.clone(testing.allocator);
+    defer replay.deinit(testing.allocator);
+    replay.assigned_at_ms = 500;
+
+    const hash_a = try RuntimeLease.computeContentHash(testing.allocator, lease);
+    defer testing.allocator.free(hash_a);
+    const hash_b = try RuntimeLease.computeContentHash(testing.allocator, replay);
+    defer testing.allocator.free(hash_b);
+
+    try testing.expectEqualStrings(hash_a, hash_b);
+}
+
+test "RuntimeLease content hash ignores assigned_at changes without optional fields" {
     const testing = std.testing;
 
     var lease_a = RuntimeLease{
@@ -296,7 +326,7 @@ test "RuntimeLease content hash changes when assigned_at changes" {
     const hash_b = try RuntimeLease.computeContentHash(testing.allocator, lease_b);
     defer testing.allocator.free(hash_b);
 
-    try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
+    try testing.expectEqualStrings(hash_a, hash_b);
 }
 
 test "RuntimeLease content hash changes when expires_at changes" {

@@ -1,1 +1,427 @@
-../protocol/a2d.zig
+//! Runtime-local A2D inbound parser surface.
+//!
+//! This mirrors the shared A2D contract used by `src/unseal/protocol/a2d.zig`,
+//! but lives under `src/unseal/runtime/**` so `zig test src/unseal/runtime/root.zig`
+//! can compile without reaching outside the runtime module path.
+
+const std = @import("std");
+
+fn getStringField(map: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const value = map.get(key) orelse return null;
+    return switch (value) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn dupeOptionalString(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
+    if (value) |s| {
+        if (s.len == 0) return null;
+        return try allocator.dupe(u8, s);
+    }
+    return null;
+}
+
+pub const D2DPayload = struct {
+    room_id: []u8,
+    event_type: []u8,
+    content_json: []u8,
+
+    pub fn deinit(self: *D2DPayload, allocator: std.mem.Allocator) void {
+        allocator.free(self.room_id);
+        allocator.free(self.event_type);
+        allocator.free(self.content_json);
+    }
+};
+
+fn parseD2DPayloadValue(allocator: std.mem.Allocator, value: std.json.Value) !D2DPayload {
+    const obj = switch (value) {
+        .object => |o| o,
+        else => return error.InvalidD2DPayload,
+    };
+
+    const room_id_raw = getStringField(obj, "room_id") orelse getStringField(obj, "roomId") orelse return error.MissingD2DRoomId;
+    const event_type_raw = getStringField(obj, "event_type") orelse getStringField(obj, "eventType") orelse return error.MissingD2DEventType;
+    const content_value = obj.get("content") orelse obj.get("content_json") orelse return error.MissingD2DContent;
+
+    const room_id = try allocator.dupe(u8, room_id_raw);
+    errdefer allocator.free(room_id);
+    const event_type = try allocator.dupe(u8, event_type_raw);
+    errdefer allocator.free(event_type);
+
+    const content_json = switch (content_value) {
+        .string => |s| try allocator.dupe(u8, s),
+        else => try std.json.Stringify.valueAlloc(allocator, content_value, .{}),
+    };
+    errdefer allocator.free(content_json);
+
+    return .{
+        .room_id = room_id,
+        .event_type = event_type,
+        .content_json = content_json,
+    };
+}
+
+pub fn parseD2DPayload(allocator: std.mem.Allocator, json: []const u8) !D2DPayload {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+    return parseD2DPayloadValue(allocator, parsed.value);
+}
+
+pub const TaskExecuteContent = struct {
+    task_id: ?[]u8,
+    prompt: []u8,
+    d2d_payload: ?D2DPayload,
+
+    pub fn deinit(self: *TaskExecuteContent, allocator: std.mem.Allocator) void {
+        if (self.task_id) |tid| allocator.free(tid);
+        allocator.free(self.prompt);
+        if (self.d2d_payload) |*payload| payload.deinit(allocator);
+    }
+};
+
+pub fn parseTaskExecuteContent(allocator: std.mem.Allocator, json: []const u8) !TaskExecuteContent {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.InvalidTaskExecuteContent,
+    };
+
+    const prompt_raw = getStringField(obj, "prompt") orelse return error.MissingPrompt;
+    const prompt = try allocator.dupe(u8, prompt_raw);
+    errdefer allocator.free(prompt);
+
+    const task_id_raw = getStringField(obj, "taskId") orelse getStringField(obj, "task_id");
+    const task_id: ?[]u8 = if (task_id_raw) |tid| try allocator.dupe(u8, tid) else null;
+    errdefer if (task_id) |tid| allocator.free(tid);
+
+    const d2d_payload: ?D2DPayload = if (obj.get("d2d_payload")) |payload_value|
+        try parseD2DPayloadValue(allocator, payload_value)
+    else
+        null;
+    errdefer if (d2d_payload) |*payload| payload.deinit(allocator);
+
+    return .{
+        .task_id = task_id,
+        .prompt = prompt,
+        .d2d_payload = d2d_payload,
+    };
+}
+
+pub const StsCredentials = struct {
+    access_key_id: []u8,
+    secret_access_key: []u8,
+    session_token: []u8,
+    expiration: []u8,
+
+    pub fn deinit(self: *StsCredentials, allocator: std.mem.Allocator) void {
+        allocator.free(self.access_key_id);
+        allocator.free(self.secret_access_key);
+        allocator.free(self.session_token);
+        allocator.free(self.expiration);
+    }
+};
+
+pub const S3Config = struct {
+    endpoint: []u8,
+    region: []u8,
+    bucket: []u8,
+    prefix: []u8,
+
+    pub fn deinit(self: *S3Config, allocator: std.mem.Allocator) void {
+        allocator.free(self.endpoint);
+        allocator.free(self.region);
+        allocator.free(self.bucket);
+        allocator.free(self.prefix);
+    }
+};
+
+pub const StsPayload = struct {
+    credentials: StsCredentials,
+    s3_config: S3Config,
+
+    pub fn deinit(self: *StsPayload, allocator: std.mem.Allocator) void {
+        self.credentials.deinit(allocator);
+        self.s3_config.deinit(allocator);
+    }
+};
+
+pub const ContextAssignContent = struct {
+    agent_id: []u8,
+    api_key: ?[]u8,
+    base_url: ?[]u8,
+    provider: []u8,
+    model: []u8,
+    soul: ?[]u8,
+    sts: ?StsPayload,
+    expires_at_ms: i64,
+
+    pub fn deinit(self: *ContextAssignContent, allocator: std.mem.Allocator) void {
+        allocator.free(self.agent_id);
+        if (self.api_key) |s| allocator.free(s);
+        if (self.base_url) |s| allocator.free(s);
+        allocator.free(self.provider);
+        allocator.free(self.model);
+        if (self.soul) |s| allocator.free(s);
+        if (self.sts) |*s| s.deinit(allocator);
+    }
+};
+
+fn parseIso8601ToMs(s: []const u8) !i64 {
+    if (s.len < 20) return error.InvalidIso8601;
+    const year = std.fmt.parseInt(i32, s[0..4], 10) catch return error.InvalidIso8601;
+    const month = std.fmt.parseInt(u8, s[5..7], 10) catch return error.InvalidIso8601;
+    const day = std.fmt.parseInt(u8, s[8..10], 10) catch return error.InvalidIso8601;
+    const hour = std.fmt.parseInt(u8, s[11..13], 10) catch return error.InvalidIso8601;
+    const minute = std.fmt.parseInt(u8, s[14..16], 10) catch return error.InvalidIso8601;
+    const second = std.fmt.parseInt(u8, s[17..19], 10) catch return error.InvalidIso8601;
+
+    const y: i64 = if (month <= 2) year - 1 else year;
+    const era: i64 = @divFloor(y, 400);
+    const yoe: i64 = y - era * 400;
+    const m: i64 = month;
+    const doy: i64 = @divFloor((153 * (if (m > 2) m - 3 else m + 9) + 2), 5) + day - 1;
+    const doe: i64 = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    const days: i64 = era * 146097 + doe - 719468;
+
+    const unix_s: i64 = days * 86400 + @as(i64, hour) * 3600 + @as(i64, minute) * 60 + @as(i64, second);
+    return unix_s * 1000;
+}
+
+pub fn parseContextAssignContent(allocator: std.mem.Allocator, content_json: []const u8) !ContextAssignContent {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content_json, .{});
+    defer parsed.deinit();
+
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.InvalidContextAssignContent,
+    };
+
+    const agent_obj: ?std.json.ObjectMap = if (obj.get("agent")) |a|
+        switch (a) {
+            .object => |o| o,
+            else => null,
+        }
+    else
+        null;
+
+    const agent_id_raw = if (agent_obj) |ao| getStringField(ao, "id") orelse getStringField(obj, "agentId") else getStringField(obj, "agentId");
+    const agent_id = try allocator.dupe(u8, agent_id_raw orelse return error.MissingAgentId);
+    errdefer allocator.free(agent_id);
+
+    const api_key_raw = if (agent_obj) |ao| getStringField(ao, "apiKey") orelse getStringField(obj, "apiKey") else getStringField(obj, "apiKey");
+    const base_url_raw = if (agent_obj) |ao| getStringField(ao, "baseUrl") orelse getStringField(obj, "baseUrl") else getStringField(obj, "baseUrl");
+    const provider_raw = if (agent_obj) |ao| getStringField(ao, "provider") orelse getStringField(obj, "provider") else getStringField(obj, "provider");
+    const model_raw = if (agent_obj) |ao| getStringField(ao, "model") orelse getStringField(obj, "model") else getStringField(obj, "model");
+
+    const api_key = try dupeOptionalString(allocator, api_key_raw);
+    errdefer if (api_key) |s| allocator.free(s);
+    const base_url = try dupeOptionalString(allocator, base_url_raw);
+    errdefer if (base_url) |s| allocator.free(s);
+    const provider = try allocator.dupe(u8, provider_raw orelse return error.MissingProvider);
+    errdefer allocator.free(provider);
+    const model = try allocator.dupe(u8, model_raw orelse return error.MissingModel);
+    errdefer allocator.free(model);
+
+    const soul: ?[]u8 = if (obj.get("soul")) |sv| switch (sv) {
+        .string => |s| try allocator.dupe(u8, s),
+        else => null,
+    } else null;
+    errdefer if (soul) |s| allocator.free(s);
+
+    const sts: ?StsPayload = blk: {
+        const sts_val = obj.get("sts") orelse break :blk null;
+        const sts_obj = switch (sts_val) {
+            .object => |o| o,
+            else => break :blk null,
+        };
+        const creds_val = sts_obj.get("credentials") orelse break :blk null;
+        const creds_obj = switch (creds_val) {
+            .object => |o| o,
+            else => break :blk null,
+        };
+        const s3_val = sts_obj.get("s3Config") orelse break :blk null;
+        const s3_obj = switch (s3_val) {
+            .object => |o| o,
+            else => break :blk null,
+        };
+
+        const access_key_id = try allocator.dupe(u8, getStringField(creds_obj, "accessKeyId") orelse "");
+        errdefer allocator.free(access_key_id);
+        const secret_access_key = try allocator.dupe(u8, getStringField(creds_obj, "secretAccessKey") orelse "");
+        errdefer allocator.free(secret_access_key);
+        const session_token = try allocator.dupe(u8, getStringField(creds_obj, "sessionToken") orelse "");
+        errdefer allocator.free(session_token);
+        const expiration = try allocator.dupe(u8, getStringField(creds_obj, "expiration") orelse "");
+        errdefer allocator.free(expiration);
+
+        const endpoint = try allocator.dupe(u8, getStringField(s3_obj, "endpoint") orelse "");
+        errdefer allocator.free(endpoint);
+        const region = try allocator.dupe(u8, getStringField(s3_obj, "region") orelse "");
+        errdefer allocator.free(region);
+        const bucket = try allocator.dupe(u8, getStringField(s3_obj, "bucket") orelse "");
+        errdefer allocator.free(bucket);
+        const prefix = try allocator.dupe(u8, getStringField(s3_obj, "prefix") orelse "");
+        errdefer allocator.free(prefix);
+
+        break :blk StsPayload{
+            .credentials = .{
+                .access_key_id = access_key_id,
+                .secret_access_key = secret_access_key,
+                .session_token = session_token,
+                .expiration = expiration,
+            },
+            .s3_config = .{
+                .endpoint = endpoint,
+                .region = region,
+                .bucket = bucket,
+                .prefix = prefix,
+            },
+        };
+    };
+    errdefer if (sts) |*s| {
+        var mut_sts = s;
+        mut_sts.deinit(allocator);
+    };
+
+    const expires_at_ms: i64 = blk: {
+        const expires_at = obj.get("expires_at") orelse break :blk 0;
+        switch (expires_at) {
+            .integer => |value| break :blk value,
+            .string => |value| break :blk parseIso8601ToMs(value) catch 0,
+            else => break :blk 0,
+        }
+    };
+
+    return .{
+        .agent_id = agent_id,
+        .api_key = api_key,
+        .base_url = base_url,
+        .provider = provider,
+        .model = model,
+        .soul = soul,
+        .sts = sts,
+        .expires_at_ms = expires_at_ms,
+    };
+}
+
+pub const ToolExecuteContent = struct {
+    call_id: []u8,
+    tool_name: []u8,
+    arguments_json: []u8,
+    d2d_payload: ?D2DPayload,
+
+    pub fn deinit(self: *ToolExecuteContent, allocator: std.mem.Allocator) void {
+        allocator.free(self.call_id);
+        allocator.free(self.tool_name);
+        allocator.free(self.arguments_json);
+        if (self.d2d_payload) |*payload| payload.deinit(allocator);
+    }
+};
+
+pub fn parseToolExecuteContent(allocator: std.mem.Allocator, json: []const u8) !ToolExecuteContent {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.InvalidToolExecuteContent,
+    };
+
+    const call_id_raw = getStringField(obj, "callId") orelse getStringField(obj, "call_id") orelse return error.MissingCallId;
+    const tool_name_raw = getStringField(obj, "toolName") orelse getStringField(obj, "tool_name") orelse return error.MissingToolName;
+    const arguments_value = obj.get("arguments") orelse obj.get("arguments_json") orelse return error.MissingToolArguments;
+
+    const call_id = try allocator.dupe(u8, call_id_raw);
+    errdefer allocator.free(call_id);
+    const tool_name = try allocator.dupe(u8, tool_name_raw);
+    errdefer allocator.free(tool_name);
+
+    const arguments_json = switch (arguments_value) {
+        .string => |s| try allocator.dupe(u8, s),
+        else => try std.json.Stringify.valueAlloc(allocator, arguments_value, .{}),
+    };
+    errdefer allocator.free(arguments_json);
+
+    const d2d_payload: ?D2DPayload = if (obj.get("d2d_payload")) |payload_value|
+        try parseD2DPayloadValue(allocator, payload_value)
+    else
+        null;
+    errdefer if (d2d_payload) |*payload| payload.deinit(allocator);
+
+    return .{
+        .call_id = call_id,
+        .tool_name = tool_name,
+        .arguments_json = arguments_json,
+        .d2d_payload = d2d_payload,
+    };
+}
+
+pub const A2DMsgtype = enum {
+    task_execute,
+    tool_execute,
+    task_result,
+    task_forward,
+    task_progress,
+    context_request,
+    context_assign,
+    unknown,
+};
+
+pub fn parseMsgtype(content_json: []const u8) A2DMsgtype {
+    const needle = "\"msgtype\"";
+    const idx = std.mem.indexOf(u8, content_json, needle) orelse return .unknown;
+    const after = content_json[idx + needle.len ..];
+
+    var i: usize = 0;
+    while (i < after.len and (after[i] == ' ' or after[i] == ':' or after[i] == '\t')) : (i += 1) {}
+    if (i >= after.len or after[i] != '"') return .unknown;
+
+    i += 1;
+    const start = i;
+    while (i < after.len and after[i] != '"') : (i += 1) {}
+    const value = after[start..i];
+
+    if (std.mem.eql(u8, value, "task.execute")) return .task_execute;
+    if (std.mem.eql(u8, value, "tool.execute")) return .tool_execute;
+    if (std.mem.eql(u8, value, "task.result")) return .task_result;
+    if (std.mem.eql(u8, value, "task.forward")) return .task_forward;
+    if (std.mem.eql(u8, value, "task.progress")) return .task_progress;
+    if (std.mem.eql(u8, value, "context.request")) return .context_request;
+    if (std.mem.eql(u8, value, "context.assign")) return .context_assign;
+    return .unknown;
+}
+
+pub fn extractInnerContent(allocator: std.mem.Allocator, content_json: []const u8) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content_json, .{});
+    defer parsed.deinit();
+
+    const obj = switch (parsed.value) {
+        .object => |value| value,
+        else => return error.InvalidA2DEnvelope,
+    };
+
+    if (obj.get("content")) |content_value| {
+        return std.json.Stringify.valueAlloc(allocator, content_value, .{});
+    }
+
+    return allocator.dupe(u8, content_json);
+}
+
+test "runtime a2d_protocol rejects valid-json non-object envelopes" {
+    const testing = std.testing;
+    try testing.expectError(error.InvalidA2DEnvelope, extractInnerContent(testing.allocator,
+        \\["not","an","object"]
+    ));
+}
+
+test "runtime a2d_protocol still supports legacy flat envelopes" {
+    const testing = std.testing;
+    const inner = try extractInnerContent(testing.allocator,
+        \\{"msgtype":"task.execute","prompt":"hello"}
+    );
+    defer testing.allocator.free(inner);
+
+    try testing.expectEqualStrings("{\"msgtype\":\"task.execute\",\"prompt\":\"hello\"}", inner);
+}

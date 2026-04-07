@@ -72,8 +72,8 @@ test "lease store isolates sender contexts with same agent" {
     var lease_b = try makeLease(testing.allocator, "@bob:example.com", "device-b", "agent-a", "helpful", std.time.milliTimestamp() + 60_000);
     defer lease_b.deinit(testing.allocator);
 
-    try store.save(lease_a);
-    try store.save(lease_b);
+    _ = try store.save(lease_a);
+    _ = try store.save(lease_b);
 
     var loaded_a = try store.load(testing.allocator, lease_a.key(), std.time.milliTimestamp());
     try testing.expect(loaded_a != null);
@@ -109,7 +109,7 @@ test "lease store round trips lease storage" {
     const expected_hash = try RuntimeLease.computeContentHash(testing.allocator, runtime_lease);
     defer testing.allocator.free(expected_hash);
 
-    try store.save(runtime_lease);
+    _ = try store.save(runtime_lease);
     var loaded = try store.load(testing.allocator, runtime_lease.key(), std.time.milliTimestamp());
     try testing.expect(loaded != null);
     defer if (loaded) |*value| value.deinit(testing.allocator);
@@ -135,7 +135,7 @@ test "lease store prunes expired lease entries" {
     var runtime_lease = try makeLease(testing.allocator, "@alice:example.com", "device-a", "agent-a", "helpful", std.time.milliTimestamp() - 1);
     defer runtime_lease.deinit(testing.allocator);
 
-    try store.save(runtime_lease);
+    _ = try store.save(runtime_lease);
     try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
 
     var loaded = try store.load(testing.allocator, runtime_lease.key(), std.time.milliTimestamp());
@@ -156,7 +156,7 @@ test "lease store overwrites when content hash changes" {
 
     var lease_a = try makeLease(testing.allocator, "@alice:example.com", "device-a", "agent-a", "helpful", std.time.milliTimestamp() + 60_000);
     defer lease_a.deinit(testing.allocator);
-    var lease_b = try makeLease(testing.allocator, "@alice:example.com", "device-a", "agent-a", "very helpful", std.time.milliTimestamp() + 60_000);
+    var lease_b = try makeLease(testing.allocator, "@alice:example.com", "device-a", "agent-a", "very helpful", lease_a.expires_at_ms + 60_000);
     defer lease_b.deinit(testing.allocator);
 
     const hash_a = try RuntimeLease.computeContentHash(testing.allocator, lease_a);
@@ -165,8 +165,8 @@ test "lease store overwrites when content hash changes" {
     defer testing.allocator.free(hash_b);
     try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
 
-    try store.save(lease_a);
-    try store.save(lease_b);
+    _ = try store.save(lease_a);
+    _ = try store.save(lease_b);
 
     var loaded = try store.load(testing.allocator, lease_b.key(), std.time.milliTimestamp());
     try testing.expect(loaded != null);
