@@ -6,6 +6,7 @@ const device_verification_debug = @import("device_verification_debug.zig");
 const matrix_client_mod = @import("../matrix/client.zig");
 const matrix_daemon_mod = @import("../matrix/daemon.zig");
 const matrix_store_mod = @import("../matrix/store.zig");
+const runtime_auth_mod = @import("../runtime_auth.zig");
 const olm_mod = @import("olm.zig");
 
 // Matrix SAS emoji set (64 emojis for 6-bit values)
@@ -91,6 +92,88 @@ pub const VerificationMethod = enum {
     recovery_key,
 };
 
+const VerifiedDeviceOption = struct {
+    device_id: []u8,
+    display_name: ?[]u8,
+
+    fn deinit(self: VerifiedDeviceOption, allocator: std.mem.Allocator) void {
+        allocator.free(self.device_id);
+        if (self.display_name) |name| allocator.free(name);
+    }
+};
+
+const SasEmojiLabel = struct {
+    symbol: []const u8,
+    name: []const u8,
+};
+
+const SAS_EMOJI_LABELS = [64]SasEmojiLabel{
+    .{ .symbol = "\xf0\x9f\x90\xb6", .name = "Dog" },
+    .{ .symbol = "\xf0\x9f\x90\xb1", .name = "Cat" },
+    .{ .symbol = "\xf0\x9f\xa6\x81", .name = "Lion" },
+    .{ .symbol = "\xf0\x9f\x90\x8e", .name = "Horse" },
+    .{ .symbol = "\xf0\x9f\xa6\x84", .name = "Unicorn" },
+    .{ .symbol = "\xf0\x9f\x90\xb7", .name = "Pig" },
+    .{ .symbol = "\xf0\x9f\x90\x98", .name = "Elephant" },
+    .{ .symbol = "\xf0\x9f\x90\xb0", .name = "Rabbit" },
+    .{ .symbol = "\xf0\x9f\x90\xbc", .name = "Panda" },
+    .{ .symbol = "\xf0\x9f\x90\x93", .name = "Rooster" },
+    .{ .symbol = "\xf0\x9f\x90\xa7", .name = "Penguin" },
+    .{ .symbol = "\xf0\x9f\x90\xa2", .name = "Turtle" },
+    .{ .symbol = "\xf0\x9f\x90\x9f", .name = "Fish" },
+    .{ .symbol = "\xf0\x9f\x90\x99", .name = "Octopus" },
+    .{ .symbol = "\xf0\x9f\xa6\x8b", .name = "Butterfly" },
+    .{ .symbol = "\xf0\x9f\x8c\xb7", .name = "Flower" },
+    .{ .symbol = "\xf0\x9f\x8c\xb3", .name = "Tree" },
+    .{ .symbol = "\xf0\x9f\x8c\xb5", .name = "Cactus" },
+    .{ .symbol = "\xf0\x9f\x8d\x84", .name = "Mushroom" },
+    .{ .symbol = "\xf0\x9f\x8c\x8f", .name = "Globe" },
+    .{ .symbol = "\xf0\x9f\x8c\x99", .name = "Moon" },
+    .{ .symbol = "\xe2\x98\x81\xef\xb8\x8f", .name = "Cloud" },
+    .{ .symbol = "\xf0\x9f\x94\xa5", .name = "Fire" },
+    .{ .symbol = "\xf0\x9f\x8d\x8c", .name = "Banana" },
+    .{ .symbol = "\xf0\x9f\x8d\x8e", .name = "Apple" },
+    .{ .symbol = "\xf0\x9f\x8d\x93", .name = "Strawberry" },
+    .{ .symbol = "\xf0\x9f\x8c\xbd", .name = "Corn" },
+    .{ .symbol = "\xf0\x9f\x8d\x95", .name = "Pizza" },
+    .{ .symbol = "\xf0\x9f\x8e\x82", .name = "Cake" },
+    .{ .symbol = "\xe2\x9d\xa4\xef\xb8\x8f", .name = "Heart" },
+    .{ .symbol = "\xf0\x9f\x99\x82", .name = "Smiley" },
+    .{ .symbol = "\xf0\x9f\xa4\x96", .name = "Robot" },
+    .{ .symbol = "\xf0\x9f\x8e\xa9", .name = "Hat" },
+    .{ .symbol = "\xf0\x9f\x91\x93", .name = "Glasses" },
+    .{ .symbol = "\xf0\x9f\x94\xa7", .name = "Spanner" },
+    .{ .symbol = "\xf0\x9f\x8e\x85", .name = "Santa" },
+    .{ .symbol = "\xf0\x9f\x91\x8d", .name = "Thumbs Up" },
+    .{ .symbol = "\xe2\x98\x82\xef\xb8\x8f", .name = "Umbrella" },
+    .{ .symbol = "\xe2\x8c\x9b", .name = "Hourglass" },
+    .{ .symbol = "\xe2\x8f\xb0", .name = "Clock" },
+    .{ .symbol = "\xf0\x9f\x8e\x81", .name = "Gift" },
+    .{ .symbol = "\xf0\x9f\x92\xa1", .name = "Light Bulb" },
+    .{ .symbol = "\xf0\x9f\x93\x95", .name = "Book" },
+    .{ .symbol = "\xe2\x9c\x8f\xef\xb8\x8f", .name = "Pencil" },
+    .{ .symbol = "\xf0\x9f\x93\x8e", .name = "Paperclip" },
+    .{ .symbol = "\xe2\x9c\x82\xef\xb8\x8f", .name = "Scissors" },
+    .{ .symbol = "\xf0\x9f\x94\x92", .name = "Lock" },
+    .{ .symbol = "\xf0\x9f\x94\x91", .name = "Key" },
+    .{ .symbol = "\xf0\x9f\x94\xa8", .name = "Hammer" },
+    .{ .symbol = "\xe2\x98\x8e\xef\xb8\x8f", .name = "Telephone" },
+    .{ .symbol = "\xf0\x9f\x8f\x81", .name = "Flag" },
+    .{ .symbol = "\xf0\x9f\x9a\x82", .name = "Train" },
+    .{ .symbol = "\xf0\x9f\x9a\xb2", .name = "Bicycle" },
+    .{ .symbol = "\xe2\x9c\x88\xef\xb8\x8f", .name = "Aeroplane" },
+    .{ .symbol = "\xf0\x9f\x9a\x80", .name = "Rocket" },
+    .{ .symbol = "\xf0\x9f\x8f\x86", .name = "Trophy" },
+    .{ .symbol = "\xe2\x9a\xbd", .name = "Ball" },
+    .{ .symbol = "\xf0\x9f\x8e\xb8", .name = "Guitar" },
+    .{ .symbol = "\xf0\x9f\x8e\xba", .name = "Trumpet" },
+    .{ .symbol = "\xf0\x9f\x94\x94", .name = "Bell" },
+    .{ .symbol = "\xe2\x9a\x93", .name = "Anchor" },
+    .{ .symbol = "\xf0\x9f\x8e\xa7", .name = "Headphones" },
+    .{ .symbol = "\xf0\x9f\x93\x81", .name = "Folder" },
+    .{ .symbol = "\xf0\x9f\x93\x8c", .name = "Pin" },
+};
+
 pub const DeviceVerification = struct {
     allocator: std.mem.Allocator,
     state: VerificationState,
@@ -100,6 +183,7 @@ pub const DeviceVerification = struct {
     user_id: []const u8,
     debug_verify: bool = false,
     matrix_daemon: ?*matrix_daemon_mod.MatrixDaemon = null,
+    runtime_auth: ?*runtime_auth_mod.RuntimeAuth = null,
     test_sas_keypair: ?olm_mod.SasKeyPair = null,
     /// Our Ed25519 identity public key (base64, no padding).
     /// Set by uploadDeviceKeys(); used by sendVerificationMac().
@@ -122,6 +206,7 @@ pub const DeviceVerification = struct {
             .user_id = user_id,
             .debug_verify = debug_verify,
             .matrix_daemon = null,
+            .runtime_auth = null,
             .test_sas_keypair = null,
             .ed25519_pubkey = null,
         };
@@ -141,6 +226,57 @@ pub const DeviceVerification = struct {
         daemon: *matrix_daemon_mod.MatrixDaemon,
     ) void {
         self.matrix_daemon = daemon;
+    }
+
+    pub fn setRuntimeAuth(
+        self: *DeviceVerification,
+        runtime_auth: *runtime_auth_mod.RuntimeAuth,
+    ) void {
+        self.runtime_auth = runtime_auth;
+    }
+
+    fn sendAuthorizedRequest(
+        self: *DeviceVerification,
+        transport: matrix_client_mod.TransportFn,
+        req: matrix_client_mod.HttpRequest,
+        extra_headers: []const [2][]const u8,
+    ) !matrix_client_mod.HttpResponse {
+        return self.sendAuthorizedRequestWithRetry(transport, req, extra_headers, true);
+    }
+
+    fn sendAuthorizedRequestWithRetry(
+        self: *DeviceVerification,
+        transport: matrix_client_mod.TransportFn,
+        req: matrix_client_mod.HttpRequest,
+        extra_headers: []const [2][]const u8,
+        allow_refresh_retry: bool,
+    ) !matrix_client_mod.HttpResponse {
+        var owned_token: ?[]u8 = null;
+        defer if (owned_token) |token| self.allocator.free(token);
+
+        const access_token = if (self.runtime_auth) |runtime_auth| blk: {
+            owned_token = try runtime_auth.currentAccessToken();
+            break :blk owned_token.?;
+        } else self.access_token;
+        const auth_value = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{access_token});
+        defer self.allocator.free(auth_value);
+
+        var headers: std.ArrayListUnmanaged([2][]const u8) = .empty;
+        defer headers.deinit(self.allocator);
+        try headers.append(self.allocator, .{ "Authorization", auth_value });
+        try headers.appendSlice(self.allocator, extra_headers);
+
+        var request = req;
+        request.headers = try headers.toOwnedSlice(self.allocator);
+        defer self.allocator.free(request.headers.?);
+
+        const response = try transport(self.allocator, request);
+        if (!allow_refresh_retry or self.runtime_auth == null) return response;
+        if (response.status != 401 and response.status != 403) return response;
+
+        self.runtime_auth.?.refreshAccessToken(access_token) catch return response;
+        self.allocator.free(response.body);
+        return self.sendAuthorizedRequestWithRetry(transport, req, extra_headers, false);
     }
 
     fn generateSasKeyPair(self: *DeviceVerification) !olm_mod.SasKeyPair {
@@ -169,22 +305,17 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(request_body);
 
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-
-        var headers = [_][2][]const u8{
+        const headers = [_][2][]const u8{
             .{ "Content-Type", "application/json" },
-            .{ "Authorization", auth_header },
         };
 
         const req = matrix_client_mod.HttpRequest{
             .method = "POST",
             .url = url,
             .body = request_body,
-            .headers = &headers,
         };
 
-        const resp = try transport(self.allocator, req);
+        const resp = try self.sendAuthorizedRequest(transport, req, &headers);
         defer self.allocator.free(resp.body);
 
         if (resp.status != 200) {
@@ -221,7 +352,7 @@ pub const DeviceVerification = struct {
     }
 
     /// Find other verified devices that can verify us
-    pub fn findVerifiedDevices(self: *DeviceVerification, transport: matrix_client_mod.TransportFn) ![][]const u8 {
+    pub fn findVerifiedDevices(self: *DeviceVerification, transport: matrix_client_mod.TransportFn) ![]VerifiedDeviceOption {
         const url = try std.fmt.allocPrint(
             self.allocator,
             "{s}/_matrix/client/v3/keys/query",
@@ -236,22 +367,17 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(request_body);
 
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-
-        var headers = [_][2][]const u8{
+        const headers = [_][2][]const u8{
             .{ "Content-Type", "application/json" },
-            .{ "Authorization", auth_header },
         };
 
         const req = matrix_client_mod.HttpRequest{
             .method = "POST",
             .url = url,
             .body = request_body,
-            .headers = &headers,
         };
 
-        const resp = try transport(self.allocator, req);
+        const resp = try self.sendAuthorizedRequest(transport, req, &headers);
         defer self.allocator.free(resp.body);
 
         if (resp.status != 200) {
@@ -261,9 +387,9 @@ pub const DeviceVerification = struct {
         const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{});
         defer parsed.deinit();
 
-        var verified_devices: std.ArrayListUnmanaged([]const u8) = .empty;
+        var verified_devices: std.ArrayListUnmanaged(VerifiedDeviceOption) = .empty;
         errdefer {
-            for (verified_devices.items) |d| self.allocator.free(d);
+            for (verified_devices.items) |d| d.deinit(self.allocator);
             verified_devices.deinit(self.allocator);
         }
 
@@ -293,7 +419,25 @@ pub const DeviceVerification = struct {
                 }
             }
             if (has_cross_sig) {
-                try verified_devices.append(self.allocator, try self.allocator.dupe(u8, device_id));
+                const owned_device_id = try self.allocator.dupe(u8, device_id);
+                errdefer self.allocator.free(owned_device_id);
+
+                var display_name: ?[]u8 = null;
+                if (device_info.object.get("unsigned")) |unsigned_value| {
+                    if (unsigned_value == .object) {
+                        if (unsigned_value.object.get("device_display_name")) |display_name_value| {
+                            if (display_name_value == .string and display_name_value.string.len != 0) {
+                                display_name = try self.allocator.dupe(u8, display_name_value.string);
+                            }
+                        }
+                    }
+                }
+                errdefer if (display_name) |name| self.allocator.free(name);
+
+                try verified_devices.append(self.allocator, .{
+                    .device_id = owned_device_id,
+                    .display_name = display_name,
+                });
             }
         }
 
@@ -389,20 +533,15 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(url);
 
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-
-        var headers = [_][2][]const u8{
+        const headers = [_][2][]const u8{
             .{ "Content-Type", "application/json" },
-            .{ "Authorization", auth_header },
         };
 
-        const resp = try transport(self.allocator, .{
+        const resp = try self.sendAuthorizedRequest(transport, .{
             .method = "POST",
             .url = url,
             .body = upload_body,
-            .headers = &headers,
-        });
+        }, &headers);
         defer self.allocator.free(resp.body);
 
         if (resp.status < 200 or resp.status >= 300) {
@@ -453,22 +592,17 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(body);
 
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-
-        var headers = [_][2][]const u8{
+        const headers = [_][2][]const u8{
             .{ "Content-Type", "application/json" },
-            .{ "Authorization", auth_header },
         };
 
         const req = matrix_client_mod.HttpRequest{
             .method = "PUT",
             .url = url,
             .body = body,
-            .headers = &headers,
         };
 
-        const resp = try transport(self.allocator, req);
+        const resp = try self.sendAuthorizedRequest(transport, req, &headers);
         defer self.allocator.free(resp.body);
 
         if (resp.status < 200 or resp.status >= 300) {
@@ -752,7 +886,7 @@ pub const DeviceVerification = struct {
         // Step 1: Find other verified devices that can verify us
         const verified_devices = try self.findVerifiedDevices(transport);
         defer {
-            for (verified_devices) |d| self.allocator.free(d);
+            for (verified_devices) |d| d.deinit(self.allocator);
             self.allocator.free(verified_devices);
         }
 
@@ -769,8 +903,10 @@ pub const DeviceVerification = struct {
 
         // Step 2: Display available devices and let user choose
         try w.print("\nFound {d} verified device(s) that can verify you:\n", .{verified_devices.len});
-        for (verified_devices, 0..) |device_id, i| {
-            try w.print("  [{d}] {s}\n", .{ i + 1, device_id });
+        for (verified_devices, 0..) |device, i| {
+            const label = try DeviceVerification.formatVerifiedDeviceLabel(self.allocator, device.device_id, device.display_name);
+            defer self.allocator.free(label);
+            try w.print("  [{d}] {s}\n", .{ i + 1, label });
         }
         try w.print("\nSelect device to verify with (1-{d}): ", .{verified_devices.len});
         try w.flush();
@@ -797,7 +933,7 @@ pub const DeviceVerification = struct {
             self.state = .failed;
             return .{ .success = false, .method_used = .emoji };
         }
-        const target_device = verified_devices[device_idx];
+        const target_device = verified_devices[device_idx].device_id;
 
         var session = device_verification_session.VerificationSession.init(
             self.allocator,
@@ -1016,8 +1152,6 @@ pub const DeviceVerification = struct {
             target_device,
             self.user_id,
             self.device_id,
-            self.user_id,
-            target_device,
             session_txn_id,
         );
         if (!mac_verified) {
@@ -1185,9 +1319,9 @@ pub const DeviceVerification = struct {
             &sas_kp,
             their_pubkey_b64,
             self.user_id,
-            target_device,
-            self.user_id,
             self.device_id,
+            self.user_id,
+            target_device,
         );
 
         // Wait for their MAC.
@@ -1215,8 +1349,6 @@ pub const DeviceVerification = struct {
             try session.getNegotiatedMacMethod(),
             &sas_kp,
             their_pubkey_b64,
-            self.user_id,
-            target_device,
             self.user_id,
             target_device,
             self.user_id,
@@ -1277,19 +1409,15 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(body);
 
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-        var headers = [_][2][]const u8{
+        const headers = [_][2][]const u8{
             .{ "Content-Type", "application/json" },
-            .{ "Authorization", auth_header },
         };
 
-        const resp = try transport(self.allocator, .{
+        const resp = try self.sendAuthorizedRequest(transport, .{
             .method = "PUT",
             .url = url,
             .body = body,
-            .headers = &headers,
-        });
+        }, &headers);
         defer self.allocator.free(resp.body);
         if (resp.status < 200 or resp.status >= 300) {
             std.log.warn("sendVerificationStart: server returned {d}", .{resp.status});
@@ -1334,19 +1462,15 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(body);
 
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-        var headers = [_][2][]const u8{
+        const headers = [_][2][]const u8{
             .{ "Content-Type", "application/json" },
-            .{ "Authorization", auth_header },
         };
 
-        const resp = try transport(self.allocator, .{
+        const resp = try self.sendAuthorizedRequest(transport, .{
             .method = "PUT",
             .url = url,
             .body = body,
-            .headers = &headers,
-        });
+        }, &headers);
         defer self.allocator.free(resp.body);
 
         if (resp.status != 200) {
@@ -1384,19 +1508,15 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(body);
 
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-        var headers = [_][2][]const u8{
+        const headers = [_][2][]const u8{
             .{ "Content-Type", "application/json" },
-            .{ "Authorization", auth_header },
         };
 
-        const resp = try transport(self.allocator, .{
+        const resp = try self.sendAuthorizedRequest(transport, .{
             .method = "PUT",
             .url = url,
             .body = body,
-            .headers = &headers,
-        });
+        }, &headers);
         defer self.allocator.free(resp.body);
         if (resp.status < 200 or resp.status >= 300) {
             std.log.warn("sendVerificationKey: server returned {d}", .{resp.status});
@@ -1415,16 +1535,16 @@ pub const DeviceVerification = struct {
         mac_method: []const u8,
         sas_kp: *olm_mod.SasKeyPair,
         their_pubkey_b64: []const u8,
-        initiator_user_id: []const u8,
-        initiator_device_id: []const u8,
-        responder_user_id: []const u8,
-        responder_device_id: []const u8,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        receiver_user_id: []const u8,
+        receiver_device_id: []const u8,
     ) !void {
         // Retrieve our cached Ed25519 pubkey (set by uploadDeviceKeys).
         const our_ed25519_pubkey = self.ed25519_pubkey orelse return error.Ed25519PubkeyNotAvailable;
         self.debugCheckpoint(
-            "event=send type=m.key.verification.mac txn={s} target_device={s} initiator_device={s} responder_device={s}",
-            .{ txn_id, target_device_id, initiator_device_id, responder_device_id },
+            "event=send type=m.key.verification.mac txn={s} target_device={s} sender_device={s} receiver_device={s}",
+            .{ txn_id, target_device_id, sender_device_id, receiver_device_id },
         );
 
         const key_id = try std.fmt.allocPrint(self.allocator, "ed25519:{s}", .{self.device_id});
@@ -1436,7 +1556,7 @@ pub const DeviceVerification = struct {
         const mac_info_key = try std.fmt.allocPrint(
             self.allocator,
             "MATRIX_KEY_VERIFICATION_MAC{s}{s}{s}{s}{s}{s}",
-            .{ initiator_user_id, initiator_device_id, responder_user_id, responder_device_id, txn_id, key_id },
+            .{ sender_user_id, sender_device_id, receiver_user_id, receiver_device_id, txn_id, key_id },
         );
         defer self.allocator.free(mac_info_key);
 
@@ -1455,7 +1575,7 @@ pub const DeviceVerification = struct {
         const mac_info_key_ids = try std.fmt.allocPrint(
             self.allocator,
             "MATRIX_KEY_VERIFICATION_MAC{s}{s}{s}{s}{s}KEY_IDS",
-            .{ initiator_user_id, initiator_device_id, responder_user_id, responder_device_id, txn_id },
+            .{ sender_user_id, sender_device_id, receiver_user_id, receiver_device_id, txn_id },
         );
         defer self.allocator.free(mac_info_key_ids);
 
@@ -1490,19 +1610,15 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(body);
 
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-        var headers = [_][2][]const u8{
+        const headers = [_][2][]const u8{
             .{ "Content-Type", "application/json" },
-            .{ "Authorization", auth_header },
         };
 
-        const resp = try transport(self.allocator, .{
+        const resp = try self.sendAuthorizedRequest(transport, .{
             .method = "PUT",
             .url = url,
             .body = body,
-            .headers = &headers,
-        });
+        }, &headers);
         defer self.allocator.free(resp.body);
         if (resp.status < 200 or resp.status >= 300) {
             std.log.warn("sendVerificationMac: server returned {d}", .{resp.status});
@@ -1542,19 +1658,15 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(body);
 
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-        var headers = [_][2][]const u8{
+        const headers = [_][2][]const u8{
             .{ "Content-Type", "application/json" },
-            .{ "Authorization", auth_header },
         };
 
-        const resp = try transport(self.allocator, .{
+        const resp = try self.sendAuthorizedRequest(transport, .{
             .method = "PUT",
             .url = url,
             .body = body,
-            .headers = &headers,
-        });
+        }, &headers);
         defer self.allocator.free(resp.body);
         if (resp.status < 200 or resp.status >= 300) {
             std.log.warn("sendVerificationDone: server returned {d}", .{resp.status});
@@ -1592,19 +1704,15 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(body);
 
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-        var headers = [_][2][]const u8{
+        const headers = [_][2][]const u8{
             .{ "Content-Type", "application/json" },
-            .{ "Authorization", auth_header },
         };
 
-        const resp = try transport(self.allocator, .{
+        const resp = try self.sendAuthorizedRequest(transport, .{
             .method = "PUT",
             .url = url,
             .body = body,
-            .headers = &headers,
-        });
+        }, &headers);
         defer self.allocator.free(resp.body);
         if (resp.status < 200 or resp.status >= 300) {
             std.log.warn("sendVerificationCancel: server returned {d}", .{resp.status});
@@ -1704,19 +1812,15 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(request_body);
 
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-        var headers = [_][2][]const u8{
+        const headers = [_][2][]const u8{
             .{ "Content-Type", "application/json" },
-            .{ "Authorization", auth_header },
         };
 
-        const resp = try transport(self.allocator, .{
+        const resp = try self.sendAuthorizedRequest(transport, .{
             .method = "POST",
             .url = url,
             .body = request_body,
-            .headers = &headers,
-        });
+        }, &headers);
         defer self.allocator.free(resp.body);
         if (resp.status != 200) return error.DeviceKeysQueryFailed;
 
@@ -1752,19 +1856,15 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(request_body);
 
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-        var headers = [_][2][]const u8{
+        const headers = [_][2][]const u8{
             .{ "Content-Type", "application/json" },
-            .{ "Authorization", auth_header },
         };
 
-        const resp = try transport(self.allocator, .{
+        const resp = try self.sendAuthorizedRequest(transport, .{
             .method = "POST",
             .url = url,
             .body = request_body,
-            .headers = &headers,
-        });
+        }, &headers);
 
         if (resp.status != 200) {
             self.allocator.free(resp.body);
@@ -1862,12 +1962,10 @@ pub const DeviceVerification = struct {
         mac_method: []const u8,
         sas_kp: *olm_mod.SasKeyPair,
         their_pubkey_b64: []const u8,
-        their_user_id: []const u8,
-        their_device_id: []const u8,
-        initiator_user_id: []const u8,
-        initiator_device_id: []const u8,
-        responder_user_id: []const u8,
-        responder_device_id: []const u8,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        receiver_user_id: []const u8,
+        receiver_device_id: []const u8,
         txn_id: []const u8,
     ) !bool {
         const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, mac_content, .{});
@@ -1900,7 +1998,7 @@ pub const DeviceVerification = struct {
             self.debugCheckpoint("mac=verify key_id={s}", .{key_id});
         }
 
-        const query_body = try self.queryUserKeysResponse(transport, their_user_id);
+        const query_body = try self.queryUserKeysResponse(transport, sender_user_id);
         defer self.allocator.free(query_body);
         self.debugCheckpoint("mac=verify keys_query_bytes={d}", .{query_body.len});
 
@@ -1915,8 +2013,8 @@ pub const DeviceVerification = struct {
             };
             const remote_key_value = lookupVerificationKeyInQuery(
                 query_root,
-                their_user_id,
-                their_device_id,
+                sender_user_id,
+                sender_device_id,
                 remote_key_id,
             ) orelse {
                 self.debugCheckpoint("mac=verify key_lookup_missing key_id={s}", .{remote_key_id});
@@ -1926,7 +2024,7 @@ pub const DeviceVerification = struct {
             const mac_info_key = try std.fmt.allocPrint(
                 self.allocator,
                 "MATRIX_KEY_VERIFICATION_MAC{s}{s}{s}{s}{s}{s}",
-                .{ initiator_user_id, initiator_device_id, responder_user_id, responder_device_id, txn_id, remote_key_id },
+                .{ sender_user_id, sender_device_id, receiver_user_id, receiver_device_id, txn_id, remote_key_id },
             );
             defer self.allocator.free(mac_info_key);
 
@@ -1951,7 +2049,7 @@ pub const DeviceVerification = struct {
         const mac_info_key_ids = try std.fmt.allocPrint(
             self.allocator,
             "MATRIX_KEY_VERIFICATION_MAC{s}{s}{s}{s}{s}KEY_IDS",
-            .{ initiator_user_id, initiator_device_id, responder_user_id, responder_device_id, txn_id },
+            .{ sender_user_id, sender_device_id, receiver_user_id, receiver_device_id, txn_id },
         );
         defer self.allocator.free(mac_info_key_ids);
 
@@ -2198,6 +2296,24 @@ pub const DeviceVerification = struct {
         try w.flush();
     }
 
+    fn emojiName(symbol: []const u8) []const u8 {
+        for (SAS_EMOJI_LABELS) |entry| {
+            if (std.mem.eql(u8, entry.symbol, symbol)) return entry.name;
+        }
+        return "Unknown";
+    }
+
+    fn formatVerifiedDeviceLabel(
+        allocator: std.mem.Allocator,
+        device_id: []const u8,
+        display_name: ?[]const u8,
+    ) ![]u8 {
+        if (display_name) |name| {
+            return std.fmt.allocPrint(allocator, "{s} ({s})", .{ name, device_id });
+        }
+        return allocator.dupe(u8, device_id);
+    }
+
     /// Base58 alphabet used by Matrix recovery keys.
     const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -2333,11 +2449,7 @@ pub const DeviceVerification = struct {
     /// Fetch the SSSS default key ID and key info (iv, mac) for key check.
     /// Caller must free key_id, iv, mac.
     fn fetchSsssKeyInfo(self: *DeviceVerification, transport: matrix_client_mod.TransportFn) !SsssKeyInfo {
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-        var headers = [_][2][]const u8{
-            .{ "Authorization", auth_header },
-        };
+        const headers = [_][2][]const u8{};
 
         // Step 1: fetch default key ID
         const default_key_url = try std.fmt.allocPrint(
@@ -2347,11 +2459,10 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(default_key_url);
 
-        const resp1 = try transport(self.allocator, .{
+        const resp1 = try self.sendAuthorizedRequest(transport, .{
             .method = "GET",
             .url = default_key_url,
-            .headers = &headers,
-        });
+        }, &headers);
         defer self.allocator.free(resp1.body);
 
         if (resp1.status != 200) return error.SsssDefaultKeyNotFound;
@@ -2370,11 +2481,10 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(key_info_url);
 
-        const resp2 = try transport(self.allocator, .{
+        const resp2 = try self.sendAuthorizedRequest(transport, .{
             .method = "GET",
             .url = key_info_url,
-            .headers = &headers,
-        });
+        }, &headers);
         defer self.allocator.free(resp2.body);
 
         if (resp2.status != 200) return error.SsssKeyInfoNotFound;
@@ -2515,9 +2625,7 @@ pub const DeviceVerification = struct {
         }
 
         // --- Fetch the encrypted secret ---
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-        var headers = [_][2][]const u8{.{ "Authorization", auth_header }};
+        const headers = [_][2][]const u8{};
 
         const secret_url = try std.fmt.allocPrint(
             self.allocator,
@@ -2526,11 +2634,10 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(secret_url);
 
-        const resp = try transport(self.allocator, .{
+        const resp = try self.sendAuthorizedRequest(transport, .{
             .method = "GET",
             .url = secret_url,
-            .headers = &headers,
-        });
+        }, &headers);
         defer self.allocator.free(resp.body);
 
         if (resp.status != 200) return error.SsssSecretNotFound;
@@ -2619,19 +2726,15 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(query_body);
 
-        const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
-        defer self.allocator.free(auth_header);
-        var headers = [_][2][]const u8{
+        const headers = [_][2][]const u8{
             .{ "Content-Type", "application/json" },
-            .{ "Authorization", auth_header },
         };
 
-        const qresp = try transport(self.allocator, .{
+        const qresp = try self.sendAuthorizedRequest(transport, .{
             .method = "POST",
             .url = query_url,
             .body = query_body,
-            .headers = &headers,
-        });
+        }, &headers);
         defer self.allocator.free(qresp.body);
 
         if (qresp.status != 200) return error.KeysQueryFailed;
@@ -2734,12 +2837,11 @@ pub const DeviceVerification = struct {
         );
         defer self.allocator.free(upload_url);
 
-        const uresp = try transport(self.allocator, .{
+        const uresp = try self.sendAuthorizedRequest(transport, .{
             .method = "POST",
             .url = upload_url,
             .body = upload_body,
-            .headers = &headers,
-        });
+        }, &headers);
         defer self.allocator.free(uresp.body);
 
         if (uresp.status < 200 or uresp.status >= 300) {
@@ -2903,9 +3005,8 @@ pub const DeviceVerification = struct {
         try w.print("\n", .{});
         try w.print("=== VERIFY THESE EMOJI MATCH ON YOUR OTHER DEVICE ===\n", .{});
         try w.print("\n", .{});
-        try w.print("  ", .{});
         for (emoji) |e| {
-            try w.print("{s} ", .{e});
+            try w.print("  {s} {s}\n", .{ e, DeviceVerification.emojiName(e) });
         }
         try w.print("\n", .{});
         try w.print("\n", .{});
@@ -4011,4 +4112,104 @@ test "start parameter negotiation selects supported hash protocol mac and sas" {
     try std.testing.expectEqualStrings("curve25519-hkdf-sha256", params.key_agreement_protocol);
     try std.testing.expectEqualStrings("hkdf-hmac-sha256.v2", params.message_authentication_code);
     try std.testing.expectEqualStrings("emoji", params.short_authentication_string);
+}
+
+test "formatVerifiedDeviceLabel prefers display name and keeps device id" {
+    const allocator = std.testing.allocator;
+
+    const label = try DeviceVerification.formatVerifiedDeviceLabel(
+        allocator,
+        "DEVICE123",
+        "Element Web",
+    );
+    defer allocator.free(label);
+
+    try std.testing.expectEqualStrings("Element Web (DEVICE123)", label);
+}
+
+test "emojiName returns matrix emoji descriptions" {
+    try std.testing.expectEqualStrings("Pizza", DeviceVerification.emojiName("\xf0\x9f\x8d\x95"));
+    try std.testing.expectEqualStrings("Light Bulb", DeviceVerification.emojiName("\xf0\x9f\x92\xa1"));
+}
+
+const RefreshingCheckStatusState = struct {
+    keys_query_calls: usize = 0,
+    refresh_calls: usize = 0,
+};
+
+var refreshing_check_status_state: ?*RefreshingCheckStatusState = null;
+
+fn refreshingCheckStatusTransport(
+    allocator: std.mem.Allocator,
+    req: matrix_client_mod.HttpRequest,
+) anyerror!matrix_client_mod.HttpResponse {
+    const state = refreshing_check_status_state orelse return error.MissingTransportState;
+    if (std.mem.indexOf(u8, req.url, "/oauth/device-sessions") != null) {
+        state.refresh_calls += 1;
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(
+                u8,
+                "{\"access_token\":\"fresh_token\",\"token_type\":\"Bearer\",\"expires_in\":300}",
+            ),
+        };
+    }
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/keys/query") != null) {
+        state.keys_query_calls += 1;
+        const auth_header = if (req.headers) |headers| blk: {
+            for (headers) |header| {
+                if (std.mem.eql(u8, header[0], "Authorization")) break :blk header[1];
+            }
+            break :blk "";
+        } else "";
+        if (std.mem.eql(u8, auth_header, "Bearer stale_token")) {
+            return .{ .status = 401, .body = try allocator.dupe(u8, "{}") };
+        }
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(
+                u8,
+                "{\"device_keys\":{\"@alice:example.com\":{\"DEV123\":{\"signatures\":{\"@alice:example.com\":{\"ed25519:DEV123\":\"selfsig\"}}}}}}",
+            ),
+        };
+    }
+    return error.UnexpectedRequest;
+}
+
+// Regression: device verification requests must refresh stale access tokens
+// via device_session_token instead of failing the whole verification flow.
+test "checkStatus refreshes access token after 401" {
+    const allocator = std.testing.allocator;
+
+    var state = RefreshingCheckStatusState{};
+    refreshing_check_status_state = &state;
+    defer refreshing_check_status_state = null;
+
+    var runtime_auth = try runtime_auth_mod.RuntimeAuth.initOwned(allocator, .{
+        .homeserver = "https://api.example.com",
+        .user_id = "@alice:example.com",
+        .device_id = "DEV123",
+        .access_token = "stale_token",
+        .device_session_token = "dst_123",
+        .issuer = "https://account.example.com/",
+        .credentials_path = null,
+        .transport = refreshingCheckStatusTransport,
+    });
+    defer runtime_auth.deinit();
+
+    var dv = DeviceVerification.init(
+        allocator,
+        "https://api.example.com",
+        "stale_token",
+        "DEV123",
+        "@alice:example.com",
+        false,
+    );
+    defer dv.deinit();
+    dv.setRuntimeAuth(&runtime_auth);
+
+    const verified = try dv.checkStatus(refreshingCheckStatusTransport);
+    try std.testing.expect(!verified);
+    try std.testing.expectEqual(@as(usize, 2), state.keys_query_calls);
+    try std.testing.expectEqual(@as(usize, 1), state.refresh_calls);
 }

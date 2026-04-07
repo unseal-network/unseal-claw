@@ -4,6 +4,9 @@
 //! for a mock in tests without touching any networking code.
 
 const std = @import("std");
+const runtime_auth_mod = @import("../runtime_auth.zig");
+const setup_mod = @import("../setup.zig");
+const user_agent_mod = @import("../user_agent.zig");
 
 pub const HttpRequest = struct {
     method: []const u8,
@@ -193,6 +196,7 @@ pub const MatrixClient = struct {
     access_token: []const u8,
     device_id: []const u8,
     transport: TransportFn,
+    runtime_auth: ?*runtime_auth_mod.RuntimeAuth,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -207,6 +211,7 @@ pub const MatrixClient = struct {
             .access_token = access_token,
             .device_id = device_id,
             .transport = transport,
+            .runtime_auth = null,
         };
     }
 
@@ -488,7 +493,31 @@ pub const MatrixClient = struct {
         req: HttpRequest,
         extra_headers: []const [2][]const u8,
     ) !HttpResponse {
-        const auth_value = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.access_token});
+        return self.sendAuthorizedRequestWithRetry(req, extra_headers, true);
+    }
+
+    pub fn sendAuthorizedRaw(
+        self: *MatrixClient,
+        req: HttpRequest,
+        extra_headers: []const [2][]const u8,
+    ) !HttpResponse {
+        return self.sendAuthorizedRequest(req, extra_headers);
+    }
+
+    fn sendAuthorizedRequestWithRetry(
+        self: *MatrixClient,
+        req: HttpRequest,
+        extra_headers: []const [2][]const u8,
+        allow_refresh_retry: bool,
+    ) !HttpResponse {
+        var owned_token: ?[]u8 = null;
+        defer if (owned_token) |token| self.allocator.free(token);
+
+        const access_token = if (self.runtime_auth) |runtime_auth| blk: {
+            owned_token = try runtime_auth.currentAccessToken();
+            break :blk owned_token.?;
+        } else self.access_token;
+        const auth_value = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{access_token});
         defer self.allocator.free(auth_value);
 
         var headers: std.ArrayListUnmanaged([2][]const u8) = .empty;
@@ -498,7 +527,14 @@ pub const MatrixClient = struct {
         var request = req;
         request.headers = try headers.toOwnedSlice(self.allocator);
         defer self.allocator.free(request.headers.?);
-        return self.sendRequest(request);
+        const response = try self.sendRequest(request);
+        if (!allow_refresh_retry or self.runtime_auth == null) return response;
+        if (response.status != 401 and response.status != 403) return response;
+
+        self.runtime_auth.?.refreshAccessToken(access_token) catch return response;
+
+        self.allocator.free(response.body);
+        return self.sendAuthorizedRequestWithRetry(req, extra_headers, false);
     }
 
     fn sendRequest(self: *MatrixClient, req: HttpRequest) !HttpResponse {
@@ -1241,6 +1277,62 @@ fn mockSyncBadStateEventsTransport(allocator: std.mem.Allocator, req: HttpReques
     };
 }
 
+const RetryScenario = enum {
+    refresh_succeeds,
+    second_request_forbidden,
+    refresh_fails,
+};
+
+const RetryCaptureState = struct {
+    allocator: std.mem.Allocator,
+    scenario: RetryScenario,
+    matrix_calls: usize = 0,
+    refresh_calls: usize = 0,
+};
+
+var retry_capture_state: ?*RetryCaptureState = null;
+
+fn retryMatrixTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    const state = retry_capture_state orelse return error.MissingRetryCaptureState;
+
+    state.matrix_calls += 1;
+    try std.testing.expectEqualStrings("GET", req.method);
+    try std.testing.expectEqualStrings("https://hs.example.com/_matrix/client/v3/account/whoami", req.url);
+
+    const auth_value = findHeader(req.headers.?, "Authorization") orelse return error.MissingAuthorization;
+    if (state.matrix_calls == 1) {
+        try std.testing.expectEqualStrings("Bearer old_tok", auth_value);
+        return .{
+            .status = 401,
+            .body = try allocator.dupe(u8, "{}"),
+        };
+    }
+
+    try std.testing.expectEqualStrings("Bearer fresh_tok", auth_value);
+    return .{
+        .status = if (state.scenario == .second_request_forbidden) 403 else 200,
+        .body = if (state.scenario == .second_request_forbidden)
+            try allocator.dupe(u8, "{}")
+        else
+            try allocator.dupe(u8, "{\"user_id\":\"@alice:hs\"}"),
+    };
+}
+
+fn retryRefreshTransport(allocator: std.mem.Allocator, req: setup_mod.HttpRequest) anyerror!setup_mod.HttpResponse {
+    const state = retry_capture_state orelse return error.MissingRetryCaptureState;
+
+    state.refresh_calls += 1;
+    try std.testing.expectEqualStrings("POST", req.method);
+    try std.testing.expect(std.mem.indexOf(u8, req.url, "/oauth2/device-session/exchange") != null);
+    try std.testing.expect(req.body != null);
+    try std.testing.expect(std.mem.indexOf(u8, req.body.?, "dst_123") != null);
+
+    return .{
+        .status = 200,
+        .body = try allocator.dupe(u8, "{\"access_token\":\"fresh_tok\",\"expires_in\":300}"),
+    };
+}
+
 fn parseSyncResponseAllocationTest(allocator: std.mem.Allocator) !void {
     const body =
         \\{"next_batch":"s-alloc",
@@ -1301,6 +1393,7 @@ test "MatrixClient.init and deinit no leaks" {
     const alloc = std.testing.allocator;
     var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockSyncTransport);
     defer client.deinit();
+    try std.testing.expect(client.runtime_auth == null);
 }
 
 test "MatrixClient.sync parses to_device events" {
@@ -1356,6 +1449,96 @@ test "MatrixClient.whoami returns user_id" {
     defer result.deinit(alloc);
     try std.testing.expectEqualStrings("@alice:hs", result.user_id);
     try std.testing.expect(result.device_id == null);
+}
+
+test "MatrixClient retries once after runtime auth refresh on 401" {
+    const alloc = std.testing.allocator;
+    var state = RetryCaptureState{
+        .allocator = alloc,
+        .scenario = .refresh_succeeds,
+    };
+    retry_capture_state = &state;
+    defer retry_capture_state = null;
+
+    var auth = try runtime_auth_mod.RuntimeAuth.initOwned(alloc, .{
+        .homeserver = "https://hs.example.com",
+        .user_id = "@alice:hs",
+        .device_id = "DEV",
+        .access_token = "old_tok",
+        .device_session_token = "dst_123",
+        .issuer = "https://issuer.example.com",
+        .transport = retryRefreshTransport,
+    });
+    defer auth.deinit();
+
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "old_tok", "DEV", retryMatrixTransport);
+    defer client.deinit();
+    client.runtime_auth = &auth;
+
+    const result = try client.whoami();
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqualStrings("@alice:hs", result.user_id);
+    try std.testing.expectEqual(@as(usize, 2), state.matrix_calls);
+    try std.testing.expectEqual(@as(usize, 1), state.refresh_calls);
+}
+
+test "MatrixClient retries at most once after runtime auth refresh" {
+    const alloc = std.testing.allocator;
+    var state = RetryCaptureState{
+        .allocator = alloc,
+        .scenario = .second_request_forbidden,
+    };
+    retry_capture_state = &state;
+    defer retry_capture_state = null;
+
+    var auth = try runtime_auth_mod.RuntimeAuth.initOwned(alloc, .{
+        .homeserver = "https://hs.example.com",
+        .user_id = "@alice:hs",
+        .device_id = "DEV",
+        .access_token = "old_tok",
+        .device_session_token = "dst_123",
+        .issuer = "https://issuer.example.com",
+        .transport = retryRefreshTransport,
+    });
+    defer auth.deinit();
+
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "old_tok", "DEV", retryMatrixTransport);
+    defer client.deinit();
+    client.runtime_auth = &auth;
+
+    try std.testing.expectError(error.WhoamiFailed, client.whoami());
+    try std.testing.expectEqual(@as(usize, 2), state.matrix_calls);
+    try std.testing.expectEqual(@as(usize, 1), state.refresh_calls);
+}
+
+test "MatrixClient returns original auth error when runtime auth refresh fails" {
+    const alloc = std.testing.allocator;
+    var state = RetryCaptureState{
+        .allocator = alloc,
+        .scenario = .refresh_fails,
+    };
+    retry_capture_state = &state;
+    defer retry_capture_state = null;
+
+    var auth = try runtime_auth_mod.RuntimeAuth.initOwned(alloc, .{
+        .homeserver = "https://hs.example.com",
+        .user_id = "@alice:hs",
+        .device_id = "DEV",
+        .access_token = "old_tok",
+        .device_session_token = null,
+        .issuer = "https://issuer.example.com",
+        .transport = retryRefreshTransport,
+    });
+    defer auth.deinit();
+
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "old_tok", "DEV", retryMatrixTransport);
+    defer client.deinit();
+    client.runtime_auth = &auth;
+
+    try std.testing.expectError(error.WhoamiFailed, client.whoami());
+    try std.testing.expectEqual(@as(usize, 1), state.matrix_calls);
+    try std.testing.expectEqual(@as(usize, 0), state.refresh_calls);
 }
 
 test "MatrixClient.sync parses joined_rooms and device_lists_changed" {

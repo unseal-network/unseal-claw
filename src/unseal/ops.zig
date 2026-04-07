@@ -1,5 +1,4 @@
 const std = @import("std");
-const yc = @import("nullclaw");
 
 const api_unseal_mod = @import("matrix/api_unseal.zig");
 const client_mod = @import("matrix/client.zig");
@@ -7,8 +6,12 @@ const events_mod = @import("matrix/events.zig");
 const store_mod = @import("matrix/store.zig");
 const key_manager_mod = @import("crypto/key_manager.zig");
 const olm_mod = @import("crypto/olm.zig");
-const a2d_mod = @import("protocol/a2d.zig");
+const runtime_read_mod = @import("runtime/read.zig");
+const runtime_send_mod = @import("runtime/send.zig");
+const runtime_auth_mod = @import("runtime_auth.zig");
 const unseal_setup = @import("setup.zig");
+
+const log = std.log.scoped(.unseal_ops);
 
 pub const Command = union(enum) {
     rooms,
@@ -35,6 +38,7 @@ pub const Command = union(enum) {
         txn_id: []const u8,
         messages_json: []const u8,
     },
+    runtime_health,
     request_config: struct {
         selector: []const u8,
         reason: ?[]const u8,
@@ -43,18 +47,6 @@ pub const Command = union(enum) {
 
 pub const ParsedCli = struct {
     command: Command,
-};
-
-pub const RoomSummary = struct {
-    room_id: []u8,
-    name: ?[]u8,
-    encryption_algorithm: ?[]u8,
-
-    pub fn deinit(self: *RoomSummary, allocator: std.mem.Allocator) void {
-        allocator.free(self.room_id);
-        if (self.name) |value| allocator.free(value);
-        if (self.encryption_algorithm) |value| allocator.free(value);
-    }
 };
 
 pub const OpsClient = struct {
@@ -104,6 +96,10 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
             .messages_json = args[3],
         } } };
     }
+    if (std.mem.eql(u8, cmd, "runtime-health")) {
+        if (args.len != 1) return error.InvalidArguments;
+        return .{ .command = .runtime_health };
+    }
     if (std.mem.eql(u8, cmd, "request-config")) {
         if (args.len < 2 or args.len > 3) return error.InvalidArguments;
         return .{ .command = .{ .request_config = .{
@@ -115,28 +111,71 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
     return error.UnknownCommand;
 }
 
-pub fn listJoinedRooms(store: *store_mod.MatrixStore, allocator: std.mem.Allocator) ![]RoomSummary {
-    const rows = try store.getRooms(allocator);
-    defer {
-        for (rows) |*row| row.deinit(allocator);
-        allocator.free(rows);
+fn writeJoinedRooms(writer: anytype, rooms: []const store_mod.RoomRow) !void {
+    for (rooms) |room| {
+        try writer.print("{s}", .{room.room_id});
+        if (room.name) |value| try writer.print("\t{s}", .{value});
+        if (room.encryption_algorithm) |value| try writer.print("\t{s}", .{value});
+        try writer.writeByte('\n');
     }
+}
 
-    var rooms: std.ArrayListUnmanaged(RoomSummary) = .empty;
-    errdefer {
-        for (rooms.items) |*room| room.deinit(allocator);
-        rooms.deinit(allocator);
-    }
-
+fn writeRoomMembers(writer: anytype, rows: []const store_mod.RoomMemberRow) !void {
     for (rows) |row| {
-        try rooms.append(allocator, .{
-            .room_id = try allocator.dupe(u8, row.room_id),
-            .name = if (row.name) |value| try allocator.dupe(u8, value) else null,
-            .encryption_algorithm = if (row.encryption_algorithm) |value| try allocator.dupe(u8, value) else null,
+        try writer.print("{s}\t{s}", .{ row.user_id, row.membership });
+        if (row.display_name) |value| try writer.print("\t{s}", .{value});
+        try writer.writeByte('\n');
+    }
+}
+
+fn writeRoomHistory(writer: anytype, events: []const store_mod.StoredEvent) !void {
+    for (events) |event| {
+        const payload = event.decrypted_json orelse event.content_json;
+        try writer.print("{d}\t{s}\t{s}\t{s}\n", .{
+            event.origin_server_ts,
+            event.event_id,
+            event.sender,
+            payload,
         });
     }
+}
 
-    return try rooms.toOwnedSlice(allocator);
+fn writeRuntimeHealth(writer: anytype, health: runtime_read_mod.MatrixRuntimeHealth) !void {
+    const status = switch (health.state) {
+        .unknown => "unknown",
+        .healthy => "healthy",
+        .degraded => "degraded",
+    };
+    try writer.print("status: {s}\n", .{status});
+    if (health.last_sync_success_at) |value| {
+        try writer.print("last_sync_success_at: {d}\n", .{value});
+    }
+    if (health.last_sync_failure_at) |value| {
+        try writer.print("last_sync_failure_at: {d}\n", .{value});
+    }
+    if (health.failure_error_name) |value| {
+        try writer.print("last_sync_failure_error_name: {s}\n", .{value});
+    }
+    if (health.failure_error_message) |value| {
+        try writer.print("last_sync_failure_error_message: {s}\n", .{value});
+    }
+    try writer.print("consecutive_sync_failures: {d}\n", .{health.consecutive_sync_failures});
+}
+
+fn renderRuntimeHealthForCredentialsPath(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    writer: anytype,
+) !void {
+    var creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
+    defer creds.deinit(allocator);
+
+    var store = try openStoreForCredentials(allocator, creds_path, creds);
+    defer store.close();
+
+    const health = try runtime_read_mod.readMatrixRuntimeHealth(&store, allocator);
+    defer health.deinit(allocator);
+    try writeRuntimeHealth(writer, health);
 }
 
 pub fn requestConfigForSelectedAgent(
@@ -147,26 +186,13 @@ pub fn requestConfigForSelectedAgent(
     sender_user_id: []const u8,
     key_manager: *key_manager_mod.KeyManager,
 ) !void {
-    const agents_json = try client.unseal_api.listAgents();
-    defer allocator.free(agents_json);
-
-    const target_user_id = try api_unseal_mod.selectAgentUserId(allocator, agents_json, selector);
-    defer allocator.free(target_user_id);
-
-    const content_json = try a2d_mod.serializeContextRequest(allocator, reason);
-    defer allocator.free(content_json);
-
-    const txn_id = try std.fmt.allocPrint(allocator, "ctx-req-{d}", .{std.time.timestamp()});
-    defer allocator.free(txn_id);
-
-    try key_manager.sendEncryptedToUserDevices(
+    try runtime_send_mod.requestConfigForSelectedAgent(
         allocator,
+        client.unseal_api,
+        key_manager,
+        selector,
+        reason,
         sender_user_id,
-        target_user_id,
-        null,
-        events_mod.EVENT_A2D,
-        content_json,
-        txn_id,
     );
 }
 
@@ -179,17 +205,14 @@ pub fn sendEncryptedToMatrixTarget(
     event_type: []const u8,
     content_json: []const u8,
 ) !void {
-    const txn_id = try std.fmt.allocPrint(allocator, "ops-td-{d}", .{std.time.timestamp()});
-    defer allocator.free(txn_id);
-
-    try key_manager.sendEncryptedToUserDevices(
+    try runtime_send_mod.sendEncryptedToDevice(
         allocator,
+        key_manager,
         sender_user_id,
         target_user_id,
         target_device_id,
         event_type,
         content_json,
-        txn_id,
     );
 }
 
@@ -204,67 +227,56 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
     const creds_path = try credentialsPath(allocator);
     defer allocator.free(creds_path);
 
-    const db_path = try matrixDbPath(allocator, creds_path);
-    defer allocator.free(db_path);
-
     switch (parsed.command) {
         .rooms => {
-            var store = try store_mod.MatrixStore.open(allocator, db_path);
+            var creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
+            defer creds.deinit(allocator);
+
+            var store = try openStoreForCredentials(allocator, creds_path, creds);
             defer store.close();
 
-            const rooms = try listJoinedRooms(&store, allocator);
+            const rooms = try runtime_read_mod.listJoinedRooms(&store, allocator);
             defer {
                 for (rooms) |*room| room.deinit(allocator);
                 allocator.free(rooms);
             }
-
-            for (rooms) |room| {
-                try out.print("{s}", .{room.room_id});
-                if (room.name) |value| try out.print("\t{s}", .{value});
-                if (room.encryption_algorithm) |value| try out.print("\t{s}", .{value});
-                try out.writeByte('\n');
-            }
+            try writeJoinedRooms(out, rooms);
         },
         .members => |members| {
-            var store = try store_mod.MatrixStore.open(allocator, db_path);
+            var creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
+            defer creds.deinit(allocator);
+
+            var store = try openStoreForCredentials(allocator, creds_path, creds);
             defer store.close();
 
-            const rows = try store.getRoomMembers(allocator, members.room_id);
+            const rows = try runtime_read_mod.listRoomMembers(&store, allocator, members.room_id);
             defer {
                 for (rows) |*row| row.deinit(allocator);
                 allocator.free(rows);
             }
-
-            for (rows) |row| {
-                try out.print("{s}\t{s}", .{ row.user_id, row.membership });
-                if (row.display_name) |value| try out.print("\t{s}", .{value});
-                try out.writeByte('\n');
-            }
+            try writeRoomMembers(out, rows);
         },
         .history => |history| {
-            var store = try store_mod.MatrixStore.open(allocator, db_path);
+            var creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
+            defer creds.deinit(allocator);
+
+            var store = try openStoreForCredentials(allocator, creds_path, creds);
             defer store.close();
 
-            const events = try store.getRecentRoomEvents(allocator, history.room_id, history.limit);
+            const events = try runtime_read_mod.readRecentRoomHistory(&store, allocator, history.room_id, history.limit);
             defer {
                 for (events) |*event| event.deinit(allocator);
                 allocator.free(events);
             }
-
-            for (events) |event| {
-                const payload = event.decrypted_json orelse event.content_json;
-                try out.print("{d}\t{s}\t{s}\t{s}\n", .{
-                    event.origin_server_ts,
-                    event.event_id,
-                    event.sender,
-                    payload,
-                });
-            }
+            try writeRoomHistory(out, events);
+        },
+        .runtime_health => {
+            try renderRuntimeHealthForCredentialsPath(allocator, creds_path, out);
         },
         .send_room => |send_room| {
             var ops_client = try loadOpsClient(allocator, creds_path);
             defer ops_client.deinit(allocator);
-            var store = try openStoreForCredentials(allocator, creds_path);
+            var store = try openStoreForCredentials(allocator, creds_path, ops_client.creds);
             defer store.close();
             var key_manager = try key_manager_mod.KeyManager.init(
                 allocator,
@@ -276,16 +288,13 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             defer key_manager.deinit();
             try key_manager.loadFromStore();
 
-            const txn_id = try std.fmt.allocPrint(allocator, "ops-room-{d}", .{std.time.timestamp()});
-            defer allocator.free(txn_id);
-
-            const event_id = try key_manager.sendRoomEvent(
+            const event_id = try runtime_send_mod.sendRoomEvent(
                 allocator,
+                &key_manager,
                 ops_client.creds.user_id,
                 send_room.room_id,
                 send_room.event_type,
                 send_room.content_json,
-                txn_id,
             );
             defer allocator.free(event_id);
 
@@ -294,7 +303,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
         .send_to_device => |send_to_device| {
             var ops_client = try loadOpsClient(allocator, creds_path);
             defer ops_client.deinit(allocator);
-            var store = try openStoreForCredentials(allocator, creds_path);
+            var store = try openStoreForCredentials(allocator, creds_path, ops_client.creds);
             defer store.close();
             var key_manager = try key_manager_mod.KeyManager.init(
                 allocator,
@@ -306,10 +315,10 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             defer key_manager.deinit();
             try key_manager.loadFromStore();
 
-            try sendEncryptedToMatrixTarget(
+            try runtime_send_mod.sendEncryptedToDevice(
                 allocator,
-                ops_client.creds.user_id,
                 &key_manager,
+                ops_client.creds.user_id,
                 send_to_device.target_user_id,
                 send_to_device.target_device_id,
                 send_to_device.event_type,
@@ -321,7 +330,8 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             var ops_client = try loadOpsClient(allocator, creds_path);
             defer ops_client.deinit(allocator);
 
-            try ops_client.matrix.sendToDevice(
+            try runtime_send_mod.sendToDeviceRaw(
+                &ops_client.matrix,
                 send_to_device_raw.event_type,
                 send_to_device_raw.txn_id,
                 send_to_device_raw.messages_json,
@@ -331,7 +341,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
         .request_config => |request_config| {
             var ops_client = try loadOpsClient(allocator, creds_path);
             defer ops_client.deinit(allocator);
-            var store = try openStoreForCredentials(allocator, creds_path);
+            var store = try openStoreForCredentials(allocator, creds_path, ops_client.creds);
             defer store.close();
             var key_manager = try key_manager_mod.KeyManager.init(
                 allocator,
@@ -345,10 +355,14 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
 
             var api = api_unseal_mod.UnsealApiClient.init(allocator, &ops_client.matrix);
 
-            try requestConfigForSelectedAgent(allocator, .{
-                .matrix = &ops_client.matrix,
-                .unseal_api = &api,
-            }, request_config.selector, request_config.reason, ops_client.creds.user_id, &key_manager);
+            try runtime_send_mod.requestConfigForSelectedAgent(
+                allocator,
+                &api,
+                &key_manager,
+                request_config.selector,
+                request_config.reason,
+                ops_client.creds.user_id,
+            );
             try out.writeAll("ok\n");
         },
     }
@@ -364,6 +378,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  unseal ops send-room <room-id> <event-type> <content-json>
         \\  unseal ops send-to-device <target-user-id> <target-device-id|*> <event-type> <content-json>
         \\  unseal ops send-to-device-raw <event-type> <txn-id> <messages-json>
+        \\  unseal ops runtime-health
         \\  unseal ops request-config <agent-selector> [reason]
         \\
     );
@@ -371,10 +386,15 @@ pub fn printUsage(writer: anytype) !void {
 
 const LoadedOpsClient = struct {
     creds: unseal_setup.Credentials,
+    runtime_auth: ?*runtime_auth_mod.RuntimeAuth = null,
     matrix: client_mod.MatrixClient,
 
     fn deinit(self: *LoadedOpsClient, allocator: std.mem.Allocator) void {
         self.matrix.deinit();
+        if (self.runtime_auth) |runtime_auth| {
+            runtime_auth.deinit();
+            allocator.destroy(runtime_auth);
+        }
         self.creds.deinit(allocator);
     }
 };
@@ -396,18 +416,49 @@ fn opsTransport(
 }
 
 fn loadOpsClient(allocator: std.mem.Allocator, creds_path: []const u8) !LoadedOpsClient {
+    return loadOpsClientWithTransports(allocator, creds_path, opsTransport, unseal_setup.stdTransport);
+}
+
+fn loadOpsClientWithTransports(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    matrix_transport: client_mod.TransportFn,
+    runtime_auth_transport: unseal_setup.TransportFn,
+) !LoadedOpsClient {
     var creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
     errdefer creds.deinit(allocator);
 
     var client: LoadedOpsClient = undefined;
     client.creds = creds;
+    client.runtime_auth = null;
+    const maybe_runtime_auth = runtime_auth_mod.initForCredentials(
+        allocator,
+        client.creds,
+        creds_path,
+        runtime_auth_transport,
+    ) catch |err| blk: {
+        log.warn("ops runtime auth unavailable: {s}", .{@errorName(err)});
+        break :blk null;
+    };
+    if (maybe_runtime_auth) |runtime_auth| {
+        const runtime_auth_ptr = allocator.create(runtime_auth_mod.RuntimeAuth) catch |err| {
+            var owned_runtime_auth = runtime_auth;
+            owned_runtime_auth.deinit();
+            return err;
+        };
+        runtime_auth_ptr.* = runtime_auth;
+        client.runtime_auth = runtime_auth_ptr;
+    }
     client.matrix = client_mod.MatrixClient.init(
         allocator,
         client.creds.homeserver,
         client.creds.access_token,
         client.creds.device_id,
-        opsTransport,
+        matrix_transport,
     );
+    if (client.runtime_auth) |runtime_auth| {
+        client.matrix.runtime_auth = runtime_auth;
+    }
     return client;
 }
 
@@ -420,15 +471,17 @@ fn credentialsPath(allocator: std.mem.Allocator) ![]u8 {
     return std.fs.path.join(allocator, &.{ home, ".config/nullclaw/credentials.json" });
 }
 
-fn matrixDbPath(allocator: std.mem.Allocator, creds_path: []const u8) ![]u8 {
-    const dir = std.fs.path.dirname(creds_path) orelse ".";
-    return std.fs.path.join(allocator, &.{ dir, "matrix.db" });
+fn openStoreForCredentials(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    creds: unseal_setup.Credentials,
+) !store_mod.MatrixStore {
+    return unseal_setup.openMatrixStoreForCredentials(allocator, creds_path, creds);
 }
 
-fn openStoreForCredentials(allocator: std.mem.Allocator, creds_path: []const u8) !store_mod.MatrixStore {
-    const db_path = try matrixDbPath(allocator, creds_path);
-    defer allocator.free(db_path);
-    return store_mod.MatrixStore.open(allocator, db_path);
+fn absolutePathExists(path: []const u8) bool {
+    std.fs.accessAbsolute(path, .{}) catch return false;
+    return true;
 }
 
 fn extractServerName(user_id: []const u8) []const u8 {
@@ -499,7 +552,17 @@ test "parseCli parses request-config with optional reason" {
     }
 }
 
-test "listJoinedRooms reads persisted store state" {
+test "parseCli parses runtime-health command" {
+    const parsed = try parseCli(&.{"runtime-health"});
+    switch (parsed.command) {
+        .runtime_health => {},
+        else => return error.UnexpectedCommand,
+    }
+}
+
+// Regression: read commands must stay store-only and should not depend on the
+// MatrixClient or sync daemon control flow.
+test "ops read commands render persisted state through runtime read surface" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -512,20 +575,132 @@ test "listJoinedRooms reads persisted store state" {
 
     try store.upsertRoom("!alpha:hs", "Alpha", "m.megolm.v1.aes-sha2");
     try store.upsertRoom("!beta:hs", null, null);
+    try store.upsertRoomMember("!alpha:hs", "@alice:hs", "join", "Alice");
+    try store.insertRoomEvent(
+        "$ev1",
+        "!alpha:hs",
+        "@alice:hs",
+        "m.room.message",
+        "{\"body\":\"hello\"}",
+        null,
+        100,
+    );
 
-    const rooms = try listJoinedRooms(&store, std.testing.allocator);
+    const rooms = try runtime_read_mod.listJoinedRooms(&store, std.testing.allocator);
     defer {
         for (rooms) |*room| room.deinit(std.testing.allocator);
         std.testing.allocator.free(rooms);
     }
 
-    try std.testing.expectEqual(@as(usize, 2), rooms.len);
-    try std.testing.expectEqualStrings("!alpha:hs", rooms[0].room_id);
-    try std.testing.expectEqualStrings("Alpha", rooms[0].name.?);
-    try std.testing.expectEqualStrings("m.megolm.v1.aes-sha2", rooms[0].encryption_algorithm.?);
-    try std.testing.expectEqualStrings("!beta:hs", rooms[1].room_id);
-    try std.testing.expect(rooms[1].name == null);
-    try std.testing.expect(rooms[1].encryption_algorithm == null);
+    const members = try runtime_read_mod.listRoomMembers(&store, std.testing.allocator, "!alpha:hs");
+    defer {
+        for (members) |*member| member.deinit(std.testing.allocator);
+        std.testing.allocator.free(members);
+    }
+
+    const events = try runtime_read_mod.readRecentRoomHistory(&store, std.testing.allocator, "!alpha:hs", 10);
+    defer {
+        for (events) |*event| event.deinit(std.testing.allocator);
+        std.testing.allocator.free(events);
+    }
+
+    var buffer: std.ArrayListUnmanaged(u8) = .empty;
+    defer buffer.deinit(std.testing.allocator);
+    {
+        const writer = buffer.writer(std.testing.allocator);
+        try writeJoinedRooms(writer, rooms);
+        try writeRoomMembers(writer, members);
+        try writeRoomHistory(writer, events);
+    }
+
+    const expected =
+        "!alpha:hs\tAlpha\tm.megolm.v1.aes-sha2\n" ++
+        "!beta:hs\n" ++
+        "@alice:hs\tjoin\tAlice\n" ++
+        "100\t$ev1\t@alice:hs\t{\"body\":\"hello\"}\n";
+    try std.testing.expectEqualStrings(expected, buffer.items);
+}
+
+test "ops runtime-health migrates a legacy matrix db without Matrix client access" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
+        .access_token = try std.testing.allocator.dupe(u8, "token"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEV1"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:hs.example"),
+        .device_session_token = null,
+    };
+    defer creds.deinit(std.testing.allocator);
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const flat_db_path = try std.fs.path.join(std.testing.allocator, &.{ dir, "matrix.db" });
+    defer std.testing.allocator.free(flat_db_path);
+    {
+        var store = try store_mod.MatrixStore.open(std.testing.allocator, flat_db_path);
+        defer store.close();
+        try store.recordSyncSuccess();
+    }
+
+    const profile_db_path = try unseal_setup.matrixDbPath(std.testing.allocator, creds_path, creds);
+    defer std.testing.allocator.free(profile_db_path);
+    try std.testing.expect(!absolutePathExists(profile_db_path));
+
+    var stdout_buffer: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buffer.deinit(std.testing.allocator);
+
+    try renderRuntimeHealthForCredentialsPath(std.testing.allocator, creds_path, stdout_buffer.writer(std.testing.allocator));
+
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buffer.items, 1, "status: healthy"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buffer.items, 1, "last_sync_success_at:"));
+    try std.testing.expect(absolutePathExists(profile_db_path));
+}
+
+test "ops runtime-health resolves a profile-scoped matrix db path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const base_creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
+        .access_token = try std.testing.allocator.dupe(u8, "token"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEV1"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:hs.example"),
+        .device_session_token = null,
+    };
+    defer base_creds.deinit(std.testing.allocator);
+
+    const other_creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
+        .access_token = try std.testing.allocator.dupe(u8, "token"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEV2"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:hs.example"),
+        .device_session_token = null,
+    };
+    defer other_creds.deinit(std.testing.allocator);
+
+    const db_path_one = try unseal_setup.matrixDbPath(std.testing.allocator, creds_path, base_creds);
+    defer std.testing.allocator.free(db_path_one);
+    const db_path_two = try unseal_setup.matrixDbPath(std.testing.allocator, creds_path, other_creds);
+    defer std.testing.allocator.free(db_path_two);
+
+    try std.testing.expect(!std.mem.eql(u8, db_path_one, db_path_two));
+    try std.testing.expect(std.mem.startsWith(u8, db_path_one, dir));
+    try std.testing.expect(std.mem.startsWith(u8, db_path_two, dir));
+    try std.testing.expect(std.mem.indexOf(u8, db_path_one, "matrix-") != null);
+    try std.testing.expect(std.mem.indexOf(u8, db_path_two, "matrix-") != null);
+    try std.testing.expect(std.mem.endsWith(u8, db_path_one, ".db"));
+    try std.testing.expect(std.mem.endsWith(u8, db_path_two, ".db"));
 }
 
 const CaptureState = struct {
@@ -744,4 +919,67 @@ test "sendEncryptedToMatrixTarget targets selected matrix user and device" {
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"CLOUDDEV\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"ciphertext\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"manual\"") == null);
+}
+
+test "loadOpsClientWithTransports wires runtime auth onto Matrix client" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(root);
+    const creds_path = try std.fs.path.join(allocator, &.{ root, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    const homeserver = try allocator.dupe(u8, "https://api.example.com");
+    defer allocator.free(homeserver);
+    const access_token = try allocator.dupe(u8, "old_tok");
+    defer allocator.free(access_token);
+    const device_id = try allocator.dupe(u8, "DEV123");
+    defer allocator.free(device_id);
+    const user_id = try allocator.dupe(u8, "@alice:example.com");
+    defer allocator.free(user_id);
+    const device_session_token = try allocator.dupe(u8, "dst_123");
+    defer allocator.free(device_session_token);
+
+    try unseal_setup.saveCredentials(allocator, creds_path, .{
+        .homeserver = homeserver,
+        .access_token = access_token,
+        .device_id = device_id,
+        .user_id = user_id,
+        .device_session_token = device_session_token,
+    });
+
+    var client = try loadOpsClientWithTransports(
+        allocator,
+        creds_path,
+        captureTransport,
+        opsRuntimeAuthTransport,
+    );
+    defer client.deinit(allocator);
+
+    try std.testing.expect(client.runtime_auth != null);
+    try std.testing.expect(client.matrix.runtime_auth != null);
+    try std.testing.expect(client.matrix.runtime_auth.? == client.runtime_auth.?);
+
+    const token = try client.matrix.runtime_auth.?.currentAccessToken();
+    defer allocator.free(token);
+    try std.testing.expectEqualStrings("old_tok", token);
+}
+
+fn opsRuntimeAuthTransport(allocator: std.mem.Allocator, req: unseal_setup.HttpRequest) anyerror!unseal_setup.HttpResponse {
+    if (std.mem.indexOf(u8, req.url, "auth_metadata") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8,
+                \\{"issuer":"https://auth.example.com/",
+                \\"device_authorization_endpoint":"https://auth.example.com/device_authorization",
+                \\"token_endpoint":"https://auth.example.com/token",
+                \\"registration_endpoint":"https://auth.example.com/oauth2/registration"}
+            ),
+        };
+    }
+
+    return error.UnexpectedRequest;
 }

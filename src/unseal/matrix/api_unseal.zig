@@ -286,12 +286,8 @@ pub const UnsealApiClient = struct {
         const url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ self.client.base_url, path });
         defer self.allocator.free(url);
 
-        const auth_value = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.client.access_token});
-        defer self.allocator.free(auth_value);
-
         var headers_list: std.ArrayListUnmanaged([2][]const u8) = .empty;
         defer headers_list.deinit(self.allocator);
-        try headers_list.append(self.allocator, .{ "Authorization", auth_value });
         if (content_type) |value| {
             try headers_list.append(self.allocator, .{ "Content-Type", value });
         }
@@ -299,12 +295,11 @@ pub const UnsealApiClient = struct {
         const headers = try headers_list.toOwnedSlice(self.allocator);
         defer self.allocator.free(headers);
 
-        const response = try self.client.transport(self.allocator, .{
+        const response = try self.client.sendAuthorizedRaw(.{
             .method = method,
             .url = url,
-            .headers = headers,
             .body = body,
-        });
+        }, headers);
         if (response.status < 200 or response.status >= 300) {
             self.allocator.free(response.body);
             return error.UnsealApiRequestFailed;
