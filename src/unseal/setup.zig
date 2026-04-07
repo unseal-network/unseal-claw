@@ -275,6 +275,33 @@ const MatrixRuntime = struct {
     }
 };
 
+pub const MatrixRuntimeSession = struct {
+    runtime: MatrixRuntime,
+    daemon_thread: ?std.Thread = null,
+
+    pub fn startSync(self: *MatrixRuntimeSession) !void {
+        if (self.daemon_thread != null) return;
+        self.daemon_thread = try std.Thread.spawn(.{}, runMatrixDaemonThread, .{&self.runtime.daemon});
+    }
+
+    pub fn daemon(self: *MatrixRuntimeSession) *daemon_mod.MatrixDaemon {
+        return &self.runtime.daemon;
+    }
+
+    pub fn keyManager(self: *MatrixRuntimeSession) *key_manager_mod.KeyManager {
+        return &self.runtime.key_manager;
+    }
+
+    pub fn deinit(self: *MatrixRuntimeSession) void {
+        if (self.daemon_thread) |thread| {
+            self.runtime.daemon.stop();
+            thread.join();
+            self.daemon_thread = null;
+        }
+        self.runtime.deinit();
+    }
+};
+
 fn runMatrixDaemonThread(daemon: *daemon_mod.MatrixDaemon) void {
     daemon.run() catch |err| {
         log.warn("matrix daemon stopped during verification: {}", .{err});
@@ -330,6 +357,30 @@ fn bootstrapMatrixRuntime(
         &runtime.store,
         &runtime.key_manager,
     );
+}
+
+pub fn startMatrixRuntimeSession(
+    allocator: std.mem.Allocator,
+    transport: TransportFn,
+    homeserver: []const u8,
+    access_token: []const u8,
+    device_id: []const u8,
+    user_id: []const u8,
+    credentials_path: []const u8,
+) !MatrixRuntimeSession {
+    var session: MatrixRuntimeSession = undefined;
+    try bootstrapMatrixRuntime(
+        &session.runtime,
+        allocator,
+        transport,
+        homeserver,
+        access_token,
+        device_id,
+        user_id,
+        credentials_path,
+    );
+    session.daemon_thread = null;
+    return session;
 }
 
 test "matrixDbPath scopes runtime store by profile" {
@@ -1198,11 +1249,12 @@ pub fn verifyCrossSigning(
 }
 
 // ---------------------------------------------------------------------------
-// runMasSetup — full first-launch flow
+// runMasSetup — first-launch login bootstrap
 // ---------------------------------------------------------------------------
 
-/// Run the complete MAS Device Authorization Grant + cross-signing setup.
-/// Returns freshly issued credentials; caller must deinit.
+/// Run MAS Device Authorization Grant and persist freshly issued credentials.
+/// Post-login runtime startup, verification, and cross-signing are handled by
+/// the caller's long-lived runtime session.
 pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials {
     // Configure HTTP debug logging if enabled
     if (cfg.debug_http) {
@@ -1250,70 +1302,9 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
     errdefer creds.deinit(allocator);
 
     // Persist credentials immediately after auth so that if verification is
-    // interrupted or fails the credentials are not lost.
+    // interrupted later the credentials are not lost.
     try saveCredentials(allocator, cfg.credentials_path, creds);
     log.info("unseal setup: credentials saved to {s}", .{cfg.credentials_path});
-
-    var runtime: MatrixRuntime = undefined;
-    try bootstrapMatrixRuntime(
-        &runtime,
-        allocator,
-        transport,
-        homeserver,
-        creds.access_token,
-        creds.device_id,
-        creds.user_id,
-        cfg.credentials_path,
-    );
-    defer runtime.deinit();
-
-    // Upload device keys to the homeserver before running verification.
-    var verification = device_verification_mod.DeviceVerification.init(
-        allocator,
-        homeserver,
-        creds.access_token,
-        creds.device_id,
-        creds.user_id,
-        cfg.debug_verify,
-    );
-    defer verification.deinit();
-    verification.setMatrixDaemon(&runtime.daemon);
-
-    const account = runtime.key_manager.account orelse return error.AccountNotLoaded;
-    verification.uploadDeviceKeys(transport, account) catch |err| {
-        log.warn("unseal setup: uploadDeviceKeys failed ({}), continuing", .{err});
-    };
-
-    const is_verified = verification.checkStatus(transport) catch |err| blk: {
-        log.warn("Could not check verification status: {}", .{err});
-        break :blk false;
-    };
-
-    if (!is_verified) {
-        // Show menu and run verification
-        const method = try unseal_verification_mod.displayVerificationMenu();
-        var daemon_thread = try std.Thread.spawn(.{}, runMatrixDaemonThread, .{&runtime.daemon});
-        defer {
-            runtime.daemon.stop();
-            daemon_thread.join();
-        }
-
-        const result = try verification.runFlow(transport, .{
-            .preferred_method = method,
-            .timeout_ms = 120000,
-            .retry_count = 3,
-        });
-
-        if (!result.success) {
-            return error.DeviceVerificationFailed;
-        }
-    }
-
-    // Upload cross-signing keys (MSC4153) after device verification.
-    verifyCrossSigning(allocator, transport, homeserver, creds.access_token) catch |err| {
-        log.warn("cross-signing skipped: {}", .{err});
-    };
-    log.info("unseal setup: cross-signing keys uploaded", .{});
 
     return creds;
 }
@@ -1332,24 +1323,12 @@ pub fn runMasSetup(allocator: std.mem.Allocator, cfg: SetupConfig) !Credentials 
 pub fn runVerificationIfNeeded(
     allocator: std.mem.Allocator,
     transport_fn: matrix_client_mod.TransportFn,
+    runtime_session: *MatrixRuntimeSession,
     creds: Credentials,
-    credentials_path: []const u8,
     debug_verify: bool,
 ) !void {
     const transport = matrix_client_mod.wrapTransport(transport_fn);
-
-    var runtime: MatrixRuntime = undefined;
-    try bootstrapMatrixRuntime(
-        &runtime,
-        allocator,
-        transport,
-        creds.homeserver,
-        creds.access_token,
-        creds.device_id,
-        creds.user_id,
-        credentials_path,
-    );
-    defer runtime.deinit();
+    try runtime_session.startSync();
 
     var verification = device_verification_mod.DeviceVerification.init(
         allocator,
@@ -1360,10 +1339,10 @@ pub fn runVerificationIfNeeded(
         debug_verify,
     );
     defer verification.deinit();
-    verification.setMatrixDaemon(&runtime.daemon);
+    verification.setMatrixDaemon(runtime_session.daemon());
 
     // (Re-)upload device keys so the homeserver always has our current key material.
-    const account = runtime.key_manager.account orelse return error.AccountNotLoaded;
+    const account = runtime_session.keyManager().account orelse return error.AccountNotLoaded;
     verification.uploadDeviceKeys(transport, account) catch |err| {
         log.warn("runVerificationIfNeeded: uploadDeviceKeys failed ({}), continuing", .{err});
     };
@@ -1377,12 +1356,6 @@ pub fn runVerificationIfNeeded(
 
     // Show menu and run verification
     const method = try unseal_verification_mod.displayVerificationMenu();
-    var daemon_thread = try std.Thread.spawn(.{}, runMatrixDaemonThread, .{&runtime.daemon});
-    defer {
-        runtime.daemon.stop();
-        daemon_thread.join();
-    }
-
     const result = try verification.runFlow(transport, .{
         .preferred_method = method,
         .timeout_ms = 120000,
@@ -1652,6 +1625,95 @@ test "bootstrapMatrixRuntime keeps daemon and key manager pointers bound to retu
     try std.testing.expect(runtime.daemon.store == &runtime.store);
     try std.testing.expect(runtime.daemon.client == &runtime.client);
     try std.testing.expect(runtime.daemon.key_manager == &runtime.key_manager);
+}
+
+const RuntimeSessionSyncTransportState = struct {
+    sync_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+};
+
+var runtime_session_sync_transport_state: ?*RuntimeSessionSyncTransportState = null;
+
+fn runtimeSessionSyncTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    const state = runtime_session_sync_transport_state orelse return error.MissingRuntimeSessionSyncTransportState;
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/sync") != null) {
+        _ = state.sync_calls.fetchAdd(1, .acq_rel);
+        return HttpResponse{
+            .status = 200,
+            .body = try allocator.dupe(
+                u8,
+                "{\"next_batch\":\"s-runtime\",\"rooms\":{\"join\":{}},\"device_lists\":{}}",
+            ),
+        };
+    }
+    return HttpResponse{ .status = 404, .body = try allocator.dupe(u8, "not found") };
+}
+
+test "startMatrixRuntimeSession keeps daemon and key manager pointers bound to returned session" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    var session = try startMatrixRuntimeSession(
+        allocator,
+        mockTransport,
+        "https://example.com",
+        "tok_abc",
+        "DEVTEST",
+        "@alice:example.com",
+        creds_path,
+    );
+    defer session.deinit();
+
+    try std.testing.expect(session.keyManager().store == &session.runtime.store);
+    try std.testing.expect(session.keyManager().client == &session.runtime.client);
+    try std.testing.expect(session.daemon() == &session.runtime.daemon);
+    try std.testing.expect(session.daemon().store == &session.runtime.store);
+    try std.testing.expect(session.daemon().client == &session.runtime.client);
+    try std.testing.expect(session.daemon().key_manager == session.keyManager());
+}
+
+test "MatrixRuntimeSession.startSync starts and owns a live daemon thread" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    var state = RuntimeSessionSyncTransportState{};
+    runtime_session_sync_transport_state = &state;
+    defer runtime_session_sync_transport_state = null;
+
+    var session = try startMatrixRuntimeSession(
+        allocator,
+        runtimeSessionSyncTransport,
+        "https://example.com",
+        "tok_abc",
+        "DEVTEST",
+        "@alice:example.com",
+        creds_path,
+    );
+    defer session.deinit();
+
+    try session.startSync();
+    try session.startSync();
+
+    const deadline_ns = std.time.nanoTimestamp() + (2 * std.time.ns_per_s);
+    while (state.sync_calls.load(.acquire) == 0 and std.time.nanoTimestamp() < deadline_ns) {
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+
+    try std.testing.expect(state.sync_calls.load(.acquire) > 0);
+    try std.testing.expect(session.daemon_thread != null);
 }
 
 test "runDeviceAuth returns credentials via mock transport" {
