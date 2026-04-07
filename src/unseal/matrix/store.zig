@@ -564,10 +564,6 @@ pub const MatrixStore = struct {
         if (step_rc != c.SQLITE_DONE) return error.StepFailed;
     }
 
-    pub fn getSyncToken(self: *MatrixStore, allocator: std.mem.Allocator) !?[]u8 {
-        return try self.getSyncStateText(allocator, SYNC_TOKEN_KEY);
-    }
-
     pub fn setSyncToken(self: *MatrixStore, token: []const u8) !void {
         try self.setSyncTokenAt(token, std.time.milliTimestamp());
     }
