@@ -19,6 +19,7 @@ const chat_local_mod = @import("chat_local.zig");
 const chat_online_mod = @import("chat_online.zig");
 const chat_repl_mod = @import("chat_repl.zig");
 const message_tracker_mod = @import("message_tracker.zig");
+pub const a2d = @import("../a2d/root.zig");
 
 // When `zig test src/unseal/runtime/root.zig` is run directly, this file
 // becomes the root module. Export a local `tools` module so runtime-local test

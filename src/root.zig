@@ -51,6 +51,7 @@ pub const channel_probe = @import("channel_probe.zig");
 pub const from_json = @import("from_json.zig");
 pub const inbound_debounce = @import("inbound_debounce.zig");
 // Unseal product entrypoints live under src/unseal/ so shared startup code stays isolated there.
+pub const a2d = @import("unseal/a2d/root.zig");
 pub const unseal_runtime = @import("unseal/runtime/root.zig");
 pub const unseal_runtime_ingress = if (builtin.is_test)
     struct {}
