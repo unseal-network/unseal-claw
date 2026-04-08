@@ -142,6 +142,10 @@ fn toTaskResultStatus(success: bool) a2d_protocol_mod.TaskResultStatus {
     return if (success) .completed else .failed;
 }
 
+fn toToolResultStatus(success: bool) a2d_protocol_mod.ToolResultStatus {
+    return if (success) .completed else .failed;
+}
+
 fn makeResponseId(allocator: std.mem.Allocator, prefix: []const u8, request_id: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}-{s}", .{ prefix, request_id });
 }
@@ -626,6 +630,7 @@ pub const DeviceRuntimeHost = struct {
 
     fn executeTool(
         self: *DeviceRuntimeHost,
+        envelope: *const a2d_protocol_mod.ParsedEnvelope,
         execution: *const a2d_entry_mod.ExecutionOutcome,
         tracker_agent_id: ?[]const u8,
         tracker_message_id: ?[]const u8,
@@ -656,16 +661,30 @@ pub const DeviceRuntimeHost = struct {
             .user_id = execution.execution_request.sender_user_id,
             .device_id = execution.execution_request.sender_device_id,
         };
-        const reply_content: a2d_protocol_mod.TaskResultContent = .{
-            .task_id = call_id,
-            .status = toTaskResultStatus(result.success),
-            .message = if (result.success) result.output else null,
-            .err = if (!result.success) result.output else null,
+        var meta = try buildReplyMeta(self.allocator, "tool-result", envelope);
+        defer meta.deinit(self.allocator);
+        const reply_content: a2d_protocol_mod.ToolResultContent = .{
+            .meta = .{
+                .id = meta.id,
+                .agent_id = meta.agent_id,
+                .lease_id = meta.lease_id,
+                .reply_to = meta.reply_to,
+                .causation_id = meta.causation_id,
+                .ts = meta.ts,
+                .attempt = meta.attempt,
+                .deadline_ms = meta.deadline_ms,
+            },
+            .call_id = call_id,
+            .status = toToolResultStatus(result.success),
+            .output_text = if (result.success) result.output else null,
+            .structured_output = null,
+            .error_code = if (!result.success) "tool_execution_failed" else null,
+            .error_message = if (!result.success) result.output else null,
         };
-        try bridge.sendTaskResult(reply_target, reply_content);
+        try bridge.sendToolResult(reply_target, reply_content);
         if (tracker_agent_id) |agent_id| {
             if (tracker_message_id) |message_id| {
-                const reply_json = try a2d_protocol_mod.serializeTaskResult(self.allocator, reply_content);
+                const reply_json = try a2d_protocol_mod.serializeToolResult(self.allocator, reply_content);
                 defer self.allocator.free(reply_json);
                 try self.message_tracker.recordTerminalReply(
                     execution.execution_request.sender_user_id,
@@ -892,7 +911,7 @@ pub const DeviceRuntimeHost = struct {
             },
             .execution_ready => |execution| switch (execution.execution_request.mode) {
                 .conversational_turn => try self.executeTask(&execution, envelope.agent_id, envelope.id),
-                .tool_call => try self.executeTool(&execution, envelope.agent_id, envelope.id),
+                .tool_call => try self.executeTool(&envelope, &execution, envelope.agent_id, envelope.id),
             },
         }
     }
@@ -924,6 +943,7 @@ const TestTransportState = struct {
     room_memory_request: RecordedRequest,
     skill_list_request: RecordedRequest,
     send_to_device_request: RecordedRequest,
+    send_to_device_history: std.ArrayListUnmanaged([]u8) = .empty,
     room_event_request: RecordedRequest,
     agent_memory_fetch_count: usize = 0,
     room_memory_fetch_count: usize = 0,
@@ -947,6 +967,8 @@ const TestTransportState = struct {
         self.room_memory_request.deinit();
         self.skill_list_request.deinit();
         self.send_to_device_request.deinit();
+        for (self.send_to_device_history.items) |body| self.allocator.free(body);
+        self.send_to_device_history.deinit(self.allocator);
         self.room_event_request.deinit();
     }
 };
@@ -1021,6 +1043,8 @@ const DeviceHostFixture = struct {
     fn handleTaskExecuteWithLease(self: *DeviceHostFixture, lease_id: []const u8) !SentReply {
         self.state.send_to_device_request.deinit();
         self.state.send_to_device_count = 0;
+        for (self.state.send_to_device_history.items) |body| self.allocator.free(body);
+        self.state.send_to_device_history.clearRetainingCapacity();
 
         const task_execute_json = try std.fmt.allocPrint(
             self.allocator,
@@ -1057,6 +1081,8 @@ const DeviceHostFixture = struct {
     fn handleTaskExecuteRaw(self: *DeviceHostFixture, lease_id: []const u8, request_id: []const u8) !void {
         self.state.send_to_device_request.deinit();
         self.state.send_to_device_count = 0;
+        for (self.state.send_to_device_history.items) |body| self.allocator.free(body);
+        self.state.send_to_device_history.clearRetainingCapacity();
 
         const task_execute_json = try std.fmt.allocPrint(
             self.allocator,
@@ -1113,6 +1139,7 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
     if (std.mem.indexOf(u8, req.url, "/sendToDevice/") != null) {
         state.send_to_device_count += 1;
         try captureRequest(&state.send_to_device_request, req);
+        if (req.body) |body| try state.send_to_device_history.append(state.allocator, try state.allocator.dupe(u8, body));
         return .{
             .status = 200,
             .body = try allocator.dupe(u8, "{}"),
@@ -1129,6 +1156,20 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
     }
 
     return error.UnexpectedTransportRequest;
+}
+
+fn extractA2DMsgtypeFromSendBody(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const messages = root.get("messages").?.object;
+    var user_it = messages.iterator();
+    const user_entry = user_it.next() orelse return error.MissingUserEntry;
+    const devices = user_entry.value_ptr.object;
+    var device_it = devices.iterator();
+    const device_entry = device_it.next() orelse return error.MissingDeviceEntry;
+    const payload = device_entry.value_ptr.object;
+    return try allocator.dupe(u8, payload.get("msgtype").?.string);
 }
 
 fn makeHost(
@@ -1302,7 +1343,7 @@ test "task.execute includes agent and room memory in prompt" {
     try testing.expect(std.mem.containsAtLeast(u8, result.assistant_output, 1, "Summarize the repo"));
 }
 
-test "tool.execute sends task.result after successful execution" {
+test "DeviceRuntimeHost emits tool.accepted then tool.result for tool.execute" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
@@ -1336,17 +1377,44 @@ test "tool.execute sends task.result after successful execution" {
     try host.handleVerifiedA2D("@alice:example.com", "device-a", tool_execute_json, 1_700_000_000_500);
 
     try testing.expectEqual(@as(usize, 1), state.skill_list_fetch_count);
-    try testing.expectEqual(@as(usize, 1), state.send_to_device_count);
+    try testing.expectEqual(@as(usize, 2), state.send_to_device_count);
     try testing.expectEqual(@as(usize, 1), state.room_event_count);
     try testing.expectEqualStrings("PUT", state.send_to_device_request.method.?);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_request.url.?, "/sendToDevice/") != null);
-    try testing.expect(std.mem.indexOf(u8, state.send_to_device_request.body.?, "\"task.result\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_request.body.?, "\"tool.result\"") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_request.body.?, "\"call-1\"") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_request.body.?, "\"completed\"") != null);
+
+    try testing.expectEqual(@as(usize, 2), state.send_to_device_history.items.len);
+    const first_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, state.send_to_device_history.items[0]);
+    defer testing.allocator.free(first_msgtype);
+    const second_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, state.send_to_device_history.items[1]);
+    defer testing.allocator.free(second_msgtype);
+    try testing.expectEqualStrings("tool.accepted", first_msgtype);
+    try testing.expectEqualStrings("tool.result", second_msgtype);
 
     try testing.expectEqualStrings("PUT", state.room_event_request.method.?);
     try testing.expect(std.mem.indexOf(u8, state.room_event_request.url.?, "/rooms/%21room%3Ahs/send/m.room.message/") != null);
     try testing.expectEqualStrings("{\"body\":\"persist me\"}", state.room_event_request.body.?);
+}
+
+test "DeviceRuntimeHost emits task.accepted then task.result for task.execute" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleTaskExecuteRaw("lease-current", "req-1");
+
+    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_count);
+    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_history.items.len);
+
+    const first_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, fixture.state.send_to_device_history.items[0]);
+    defer testing.allocator.free(first_msgtype);
+    const second_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, fixture.state.send_to_device_history.items[1]);
+    defer testing.allocator.free(second_msgtype);
+
+    try testing.expectEqualStrings("task.accepted", first_msgtype);
+    try testing.expectEqualStrings("task.result", second_msgtype);
 }
 
 test "tool.execute skill discovery merges cloud and local catalogs" {
