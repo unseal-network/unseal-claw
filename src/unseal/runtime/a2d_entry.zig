@@ -187,6 +187,7 @@ fn executionRequestFromToolExecute(
 fn runtimeLeaseFromContextAssign(
     allocator: std.mem.Allocator,
     sender: SenderIdentity,
+    lease_id: ?[]const u8,
     content: protocol.ContextAssignContent,
     now_ms: i64,
 ) !lease_mod.RuntimeLease {
@@ -194,6 +195,7 @@ fn runtimeLeaseFromContextAssign(
         .sender_user_id = &.{},
         .sender_device_id = &.{},
         .agent_id = &.{},
+        .lease_id = &.{},
         .provider = &.{},
         .model = &.{},
         .api_key = &.{},
@@ -209,6 +211,7 @@ fn runtimeLeaseFromContextAssign(
     lease.sender_user_id = try allocator.dupe(u8, sender.sender_user_id);
     lease.sender_device_id = try allocator.dupe(u8, sender.sender_device_id);
     lease.agent_id = try allocator.dupe(u8, content.agent_id);
+    lease.lease_id = try allocator.dupe(u8, lease_id orelse "");
     lease.provider = try allocator.dupe(u8, content.provider);
     lease.model = try allocator.dupe(u8, content.model);
     lease.api_key = try allocator.dupe(u8, content.api_key.?);
@@ -270,6 +273,7 @@ fn contextAssignFailureImpl(allocator: std.mem.Allocator) !void {
     var lease = try runtimeLeaseFromContextAssign(
         allocator,
         .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        "lease-a",
         content,
         1_700_000_000_000,
     );
@@ -407,7 +411,7 @@ pub const A2DEntry = struct {
                 defer content.deinit(allocator);
                 try validateContextAssignContent(content);
 
-                var lease = try runtimeLeaseFromContextAssign(allocator, sender, content, now_ms);
+                var lease = try runtimeLeaseFromContextAssign(allocator, sender, envelope.lease_id, content, now_ms);
                 defer lease.deinit(allocator);
                 try replaceContentHash(allocator, &lease);
 

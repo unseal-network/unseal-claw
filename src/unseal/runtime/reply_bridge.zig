@@ -56,6 +56,42 @@ pub const ReplyBridge = struct {
         try self.send_reply(self.callback_ctx, self.allocator, target, message_json);
     }
 
+    pub fn sendTaskAccepted(self: *ReplyBridge, target: ReplyTarget, content: a2d_protocol_mod.TaskAcceptedContent) !void {
+        const message_json = try a2d_protocol_mod.serializeTaskAccepted(self.allocator, content);
+        defer self.allocator.free(message_json);
+        try self.send_reply(self.callback_ctx, self.allocator, target, message_json);
+    }
+
+    pub fn sendToolAccepted(self: *ReplyBridge, target: ReplyTarget, content: a2d_protocol_mod.ToolAcceptedContent) !void {
+        const message_json = try a2d_protocol_mod.serializeToolAccepted(self.allocator, content);
+        defer self.allocator.free(message_json);
+        try self.send_reply(self.callback_ctx, self.allocator, target, message_json);
+    }
+
+    pub fn sendToolResult(self: *ReplyBridge, target: ReplyTarget, content: a2d_protocol_mod.ToolResultContent) !void {
+        const message_json = try a2d_protocol_mod.serializeToolResult(self.allocator, content);
+        defer self.allocator.free(message_json);
+        try self.send_reply(self.callback_ctx, self.allocator, target, message_json);
+    }
+
+    pub fn sendCapabilityListResult(self: *ReplyBridge, target: ReplyTarget, content: a2d_protocol_mod.CapabilityListResultContent) !void {
+        const message_json = try a2d_protocol_mod.serializeCapabilityListResult(self.allocator, content);
+        defer self.allocator.free(message_json);
+        try self.send_reply(self.callback_ctx, self.allocator, target, message_json);
+    }
+
+    pub fn sendCapabilityDescribeResult(self: *ReplyBridge, target: ReplyTarget, content: a2d_protocol_mod.CapabilityDescribeResultContent) !void {
+        const message_json = try a2d_protocol_mod.serializeCapabilityDescribeResult(self.allocator, content);
+        defer self.allocator.free(message_json);
+        try self.send_reply(self.callback_ctx, self.allocator, target, message_json);
+    }
+
+    pub fn sendError(self: *ReplyBridge, target: ReplyTarget, content: a2d_protocol_mod.ErrorContent) !void {
+        const message_json = try a2d_protocol_mod.serializeError(self.allocator, content);
+        defer self.allocator.free(message_json);
+        try self.send_reply(self.callback_ctx, self.allocator, target, message_json);
+    }
+
     /// Pass a borrowed payload to the persistence callback.
     /// The callback may inspect the payload during the call and must clone it
     /// if it needs to retain ownership after return.
@@ -103,6 +139,18 @@ fn captureRoomPayload(_: *anyopaque, allocator: std.mem.Allocator, payload: *con
     state.event_type = try state.allocator.dupe(u8, owned.event_type);
     state.content_json = try state.allocator.dupe(u8, owned.content_json);
     _ = allocator;
+}
+
+fn makeMessageMetaView(id: []const u8, reply_to: []const u8) a2d_protocol_mod.MessageMetaView {
+    return .{
+        .id = id,
+        .agent_id = "@agent:example.com",
+        .lease_id = "lease-1",
+        .reply_to = reply_to,
+        .causation_id = reply_to,
+        .ts = 1,
+        .attempt = 1,
+    };
 }
 
 test "ReplyBridge serializes task.result to explicit recipient" {
@@ -164,6 +212,185 @@ test "ReplyBridge serializes task.progress to explicit recipient" {
     const progress = content.get("progress").?.object;
     try testing.expectEqual(@as(i64, 45), progress.get("percent").?.integer);
     try testing.expectEqualStrings("halfway", progress.get("message").?.string);
+}
+
+test "ReplyBridge serializes task.accepted to explicit recipient" {
+    const testing = std.testing;
+    var state = CaptureState{ .allocator = testing.allocator };
+    defer state.deinit();
+    send_capture_state = &state;
+    defer send_capture_state = null;
+
+    var bridge = ReplyBridge.init(testing.allocator, undefined, captureSendReply, null);
+    try bridge.sendTaskAccepted(.{
+        .user_id = "@alice:example.com",
+        .device_id = "DEVICE",
+    }, .{
+        .meta = makeMessageMetaView("reply-3", "req-3"),
+        .task_id = "task-1",
+    });
+
+    try testing.expectEqualStrings("@alice:example.com", state.target.?.user_id);
+    try testing.expectEqualStrings("DEVICE", state.target.?.device_id);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, state.message_json.?, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("task.accepted", obj.get("msgtype").?.string);
+    const content = obj.get("content").?.object;
+    try testing.expectEqualStrings("task-1", content.get("task_id").?.string);
+}
+
+test "ReplyBridge serializes tool.accepted to explicit recipient" {
+    const testing = std.testing;
+    var state = CaptureState{ .allocator = testing.allocator };
+    defer state.deinit();
+    send_capture_state = &state;
+    defer send_capture_state = null;
+
+    var bridge = ReplyBridge.init(testing.allocator, undefined, captureSendReply, null);
+    try bridge.sendToolAccepted(.{
+        .user_id = "@alice:example.com",
+        .device_id = "DEVICE",
+    }, .{
+        .meta = makeMessageMetaView("reply-4", "req-4"),
+        .call_id = "call-1",
+    });
+
+    try testing.expectEqualStrings("@alice:example.com", state.target.?.user_id);
+    try testing.expectEqualStrings("DEVICE", state.target.?.device_id);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, state.message_json.?, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("tool.accepted", obj.get("msgtype").?.string);
+    const content = obj.get("content").?.object;
+    try testing.expectEqualStrings("call-1", content.get("call_id").?.string);
+}
+
+test "ReplyBridge serializes tool.result to explicit recipient" {
+    const testing = std.testing;
+    var state = CaptureState{ .allocator = testing.allocator };
+    defer state.deinit();
+    send_capture_state = &state;
+    defer send_capture_state = null;
+
+    var bridge = ReplyBridge.init(testing.allocator, undefined, captureSendReply, null);
+    try bridge.sendToolResult(.{
+        .user_id = "@alice:example.com",
+        .device_id = "DEVICE",
+    }, .{
+        .meta = makeMessageMetaView("reply-5", "req-5"),
+        .call_id = "call-2",
+        .status = .completed,
+        .output_text = "pwd output",
+        .structured_output = null,
+        .error_code = null,
+        .error_message = null,
+    });
+
+    try testing.expectEqualStrings("@alice:example.com", state.target.?.user_id);
+    try testing.expectEqualStrings("DEVICE", state.target.?.device_id);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, state.message_json.?, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("tool.result", obj.get("msgtype").?.string);
+    const content = obj.get("content").?.object;
+    try testing.expectEqualStrings("call-2", content.get("call_id").?.string);
+    try testing.expectEqualStrings("completed", content.get("status").?.string);
+    try testing.expectEqualStrings("pwd output", content.get("output_text").?.string);
+}
+
+test "ReplyBridge serializes error to explicit recipient" {
+    const testing = std.testing;
+    var state = CaptureState{ .allocator = testing.allocator };
+    defer state.deinit();
+    send_capture_state = &state;
+    defer send_capture_state = null;
+
+    var bridge = ReplyBridge.init(testing.allocator, undefined, captureSendReply, null);
+    try bridge.sendError(.{
+        .user_id = "@alice:example.com",
+        .device_id = "DEVICE",
+    }, .{
+        .meta = makeMessageMetaView("reply-6", "req-6"),
+        .code = "tool.failed",
+        .message = "tool execution failed",
+        .retryable = false,
+        .related_id = "call-3",
+        .details_json = "{\"stderr\":\"denied\"}",
+    });
+
+    try testing.expectEqualStrings("@alice:example.com", state.target.?.user_id);
+    try testing.expectEqualStrings("DEVICE", state.target.?.device_id);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, state.message_json.?, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("error", obj.get("msgtype").?.string);
+    const content = obj.get("content").?.object;
+    try testing.expectEqualStrings("tool.failed", content.get("code").?.string);
+    try testing.expectEqualStrings("tool execution failed", content.get("message").?.string);
+    try testing.expect(!content.get("retryable").?.bool);
+    try testing.expectEqualStrings("call-3", content.get("related_id").?.string);
+    try testing.expectEqualStrings("{\"stderr\":\"denied\"}", content.get("details_json").?.string);
+}
+
+test "ReplyBridge serializes capability.list.result to explicit recipient" {
+    const testing = std.testing;
+    var state = CaptureState{ .allocator = testing.allocator };
+    defer state.deinit();
+    send_capture_state = &state;
+    defer send_capture_state = null;
+
+    var bridge = ReplyBridge.init(testing.allocator, undefined, captureSendReply, null);
+    try bridge.sendCapabilityListResult(.{
+        .user_id = "@alice:example.com",
+        .device_id = "DEVICE",
+    }, .{
+        .meta = makeMessageMetaView("reply-7", "req-7"),
+        .capabilities = &.{
+            .{
+                .name = "shell",
+                .kind = .tool,
+                .summary = "Run shell commands",
+                .direct_callable = true,
+                .requires_agent = false,
+                .parameters_json = "{\"type\":\"object\"}",
+            },
+        },
+    });
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, state.message_json.?, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("capability.list.result", obj.get("msgtype").?.string);
+}
+
+test "ReplyBridge serializes capability.describe.result to explicit recipient" {
+    const testing = std.testing;
+    var state = CaptureState{ .allocator = testing.allocator };
+    defer state.deinit();
+    send_capture_state = &state;
+    defer send_capture_state = null;
+
+    var bridge = ReplyBridge.init(testing.allocator, undefined, captureSendReply, null);
+    try bridge.sendCapabilityDescribeResult(.{
+        .user_id = "@alice:example.com",
+        .device_id = "DEVICE",
+    }, .{
+        .meta = makeMessageMetaView("reply-8", "req-8"),
+        .capability = .{
+            .name = "shell",
+            .kind = .tool,
+            .summary = "Run shell commands",
+            .direct_callable = true,
+            .requires_agent = false,
+            .parameters_json = "{\"type\":\"object\"}",
+        },
+    });
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, state.message_json.?, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("capability.describe.result", obj.get("msgtype").?.string);
 }
 
 test "ReplyBridge persists requested room payload through explicit callback" {

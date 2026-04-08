@@ -310,6 +310,16 @@ pub const LeaseStore = struct {
         return loadLeaseValidated(allocator, path, file, key, now_ms);
     }
 
+    pub fn invalidate(self: *LeaseStore, key: lease_mod.RuntimeLeaseKey) !void {
+        const path = try leasePath(self.allocator, self.lease_dir, key);
+        defer self.allocator.free(path);
+
+        std.fs.deleteFileAbsolute(path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+
     pub fn loadActiveForSender(
         self: *LeaseStore,
         allocator: std.mem.Allocator,

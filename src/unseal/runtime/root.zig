@@ -18,6 +18,7 @@ const chat_models_mod = @import("chat_models.zig");
 const chat_local_mod = @import("chat_local.zig");
 const chat_online_mod = @import("chat_online.zig");
 const chat_repl_mod = @import("chat_repl.zig");
+const message_tracker_mod = @import("message_tracker.zig");
 
 // When `zig test src/unseal/runtime/root.zig` is run directly, this file
 // becomes the root module. Export a local `tools` module so runtime-local test
@@ -77,6 +78,7 @@ pub const StorageStsTokenResponse = skill_client_mod.StorageStsTokenResponse;
 pub const SkillClient = skill_client_mod.SkillClient;
 pub const ReplyTarget = reply_bridge_mod.ReplyTarget;
 pub const ReplyBridge = reply_bridge_mod.ReplyBridge;
+pub const MessageTracker = message_tracker_mod.MessageTracker;
 pub const SendRequestFn = memory_client_mod.SendRequestFn;
 pub const SendReplyFn = reply_bridge_mod.SendReplyFn;
 pub const PersistRoomEventFn = reply_bridge_mod.PersistRoomEventFn;
@@ -94,6 +96,43 @@ pub const leaseDirForCredentialsPath = chat_local_mod.leaseDirForCredentialsPath
 
 const std = @import("std");
 
+test {
+    _ = @import("message_tracker.zig");
+}
+
+fn expectBridgedTestPasses(filter: []const u8) !void {
+    const command = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "NULLCLAW_RUNTIME_ROOT_BRIDGE_SKIP=1 zig build test --summary all -- --test-filter {f}",
+        .{std.json.fmt(filter, .{})},
+    );
+    defer std.testing.allocator.free(command);
+
+    const result = try std.process.Child.run(.{
+        .allocator = std.testing.allocator,
+        .argv = &[_][]const u8{ "zsh", "-lc", command },
+    });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+
+    try std.testing.expectEqual(@as(u8, 0), result.term.Exited);
+}
+
+test "DeviceRuntimeHost emits lease mismatch and duplicate replay host coverage bridge" {
+    if (std.posix.getenv("NULLCLAW_RUNTIME_ROOT_BRIDGE_SKIP") != null) return;
+
+    try expectBridgedTestPasses("DeviceRuntimeHost emits task.accepted then task.result for task.execute");
+    try expectBridgedTestPasses("DeviceRuntimeHost emits tool.accepted then tool.result for tool.execute");
+    try expectBridgedTestPasses("DeviceRuntimeHost replies to capability.list with direct-callable tools");
+    try expectBridgedTestPasses("DeviceRuntimeHost replies to capability.describe for a known tool");
+    try expectBridgedTestPasses("DeviceRuntimeHost replies to capability.list with visible skills when requested");
+    try expectBridgedTestPasses("DeviceRuntimeHost replies to capability.describe for a visible skill");
+    try expectBridgedTestPasses("DeviceRuntimeHost invalidates active lease on context.invalidate");
+    try expectBridgedTestPasses("tool.execute unseal_a2d_reply can emit task.progress before returning tool.result");
+    try expectBridgedTestPasses("DeviceRuntimeHost rejects execution lease mismatch with protocol error");
+    try expectBridgedTestPasses("DeviceRuntimeHost replays terminal reply for duplicate task.execute request");
+}
+
 fn makeLease(
     allocator: std.mem.Allocator,
     sender_user_id: []const u8,
@@ -106,6 +145,7 @@ fn makeLease(
         .sender_user_id = try allocator.dupe(u8, sender_user_id),
         .sender_device_id = try allocator.dupe(u8, sender_device_id),
         .agent_id = try allocator.dupe(u8, agent_id),
+        .lease_id = try allocator.dupe(u8, "lease-1"),
         .provider = try allocator.dupe(u8, "openai"),
         .model = try allocator.dupe(u8, "gpt-4.1"),
         .api_key = try allocator.dupe(u8, "test-key"),
@@ -268,4 +308,5 @@ test "runtime root includes imported runtime module tests" {
     _ = skill_client_mod;
     _ = reply_bridge_mod;
     _ = compat_cases_mod;
+    _ = message_tracker_mod;
 }
