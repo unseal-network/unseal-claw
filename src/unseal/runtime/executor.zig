@@ -38,14 +38,15 @@ pub const Executor = struct {
 
     pub fn executeDelegatedTask(
         self: *Executor,
+        comptime ToolsApi: type,
         spec: runtime_spec_mod.RuntimeSpec,
         request: execution_request_mod.ExecutionRequest,
-        tools: ?[]const tool_executor_mod.Tool,
+        tools: ?[]const ToolsApi.Tool,
     ) !tool_executor_mod.ToolExecutionResult {
         try spec.validate();
         try request.validate();
         if (request.mode != .tool_call) return error.UnsupportedExecutionMode;
-        return try self.tool_executor.execute(tools orelse &.{}, request);
+        return try self.tool_executor.execute(ToolsApi, tools orelse &[_]ToolsApi.Tool{}, request);
     }
 };
 
@@ -275,14 +276,14 @@ test "executor executes delegated task directly when tool is configured" {
         pub const tool_name = "echo";
         pub const tool_description = "echo";
         pub const tool_params = "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}},\"required\":[\"message\"]}";
-        pub const vtable = tool_executor_mod.ToolVTable(Self);
+        pub const vtable = tool_executor_mod.SharedTools.ToolVTable(Self);
 
-        fn tool(self: *Self) tool_executor_mod.Tool {
+        fn tool(self: *Self) tool_executor_mod.SharedTools.Tool {
             return .{ .ptr = @ptrCast(self), .vtable = &vtable };
         }
 
-        pub fn execute(_: *Self, allocator: std.mem.Allocator, args: tool_executor_mod.JsonObjectMap) !tool_executor_mod.ToolResult {
-            const message = tool_executor_mod.getString(args, "message") orelse return tool_executor_mod.ToolResult.fail("Missing 'message' parameter");
+        pub fn execute(_: *Self, allocator: std.mem.Allocator, args: tool_executor_mod.SharedTools.JsonObjectMap) !tool_executor_mod.SharedTools.ToolResult {
+            const message = tool_executor_mod.SharedTools.getString(args, "message") orelse return tool_executor_mod.SharedTools.ToolResult.fail("Missing 'message' parameter");
             return .{
                 .success = true,
                 .output = try std.fmt.allocPrint(allocator, "echo:{s}", .{message}),
@@ -291,7 +292,7 @@ test "executor executes delegated task directly when tool is configured" {
     };
 
     var tool_state = EchoTool{};
-    const tools = [_]tool_executor_mod.Tool{tool_state.tool()};
+    const tools = [_]tool_executor_mod.SharedTools.Tool{tool_state.tool()};
 
     var spec = try makeSpec(
         testing.allocator,
@@ -323,7 +324,7 @@ test "executor executes delegated task directly when tool is configured" {
     };
     defer tool_request.deinit(testing.allocator);
 
-    var result = try executor.executeDelegatedTask(spec, tool_request, &tools);
+    var result = try executor.executeDelegatedTask(tool_executor_mod.SharedTools, spec, tool_request, &tools);
     defer result.deinit();
 
     try testing.expect(result.success);
@@ -348,7 +349,7 @@ test "executor delegated task rejects invalid spec before deferral" {
     var request = try makeToolRequest(testing.allocator, "agent-a", "!room:a");
     defer request.deinit(testing.allocator);
 
-    try testing.expectError(error.InvalidRuntimeSpec, executor.executeDelegatedTask(invalid_spec, request, null));
+    try testing.expectError(error.InvalidRuntimeSpec, executor.executeDelegatedTask(tool_executor_mod.SharedTools, invalid_spec, request, null));
 }
 
 test "executor delegated task rejects invalid request before deferral" {
@@ -383,7 +384,7 @@ test "executor delegated task rejects invalid request before deferral" {
         },
     };
 
-    try testing.expectError(error.MissingToolName, executor.executeDelegatedTask(spec, invalid_request, null));
+    try testing.expectError(error.MissingToolName, executor.executeDelegatedTask(tool_executor_mod.SharedTools, spec, invalid_request, null));
 }
 
 test "executor delegated task rejects unsupported request modes explicitly" {
@@ -405,7 +406,7 @@ test "executor delegated task rejects unsupported request modes explicitly" {
     var request = try makeConversationRequest(testing.allocator, "agent-a", "!room:a", "prompt");
     defer request.deinit(testing.allocator);
 
-    try testing.expectError(error.UnsupportedExecutionMode, executor.executeDelegatedTask(spec, request, null));
+    try testing.expectError(error.UnsupportedExecutionMode, executor.executeDelegatedTask(tool_executor_mod.SharedTools, spec, request, null));
 }
 
 test "executor delegated task rejects unknown tools explicitly" {
@@ -427,7 +428,7 @@ test "executor delegated task rejects unknown tools explicitly" {
     var request = try makeToolRequest(testing.allocator, "agent-a", "!room:a");
     defer request.deinit(testing.allocator);
 
-    try testing.expectError(error.UnknownTool, executor.executeDelegatedTask(spec, request, &.{}));
+    try testing.expectError(error.UnknownTool, executor.executeDelegatedTask(tool_executor_mod.SharedTools, spec, request, &[_]tool_executor_mod.SharedTools.Tool{}));
 }
 
 test "executor delegated task rejects invalid tool arguments explicitly" {
@@ -438,14 +439,14 @@ test "executor delegated task rejects invalid tool arguments explicitly" {
         pub const tool_name = "noop";
         pub const tool_description = "noop";
         pub const tool_params = "{\"type\":\"object\",\"properties\":{}}";
-        pub const vtable = tool_executor_mod.ToolVTable(Self);
+        pub const vtable = tool_executor_mod.SharedTools.ToolVTable(Self);
 
-        fn tool(self: *Self) tool_executor_mod.Tool {
+        fn tool(self: *Self) tool_executor_mod.SharedTools.Tool {
             return .{ .ptr = @ptrCast(self), .vtable = &vtable };
         }
 
-        pub fn execute(_: *Self, _: std.mem.Allocator, _: tool_executor_mod.JsonObjectMap) !tool_executor_mod.ToolResult {
-            return tool_executor_mod.ToolResult.ok("noop");
+        pub fn execute(_: *Self, _: std.mem.Allocator, _: tool_executor_mod.SharedTools.JsonObjectMap) !tool_executor_mod.SharedTools.ToolResult {
+            return tool_executor_mod.SharedTools.ToolResult.ok("noop");
         }
     };
 
@@ -463,7 +464,7 @@ test "executor delegated task rejects invalid tool arguments explicitly" {
     defer executor.deinit();
 
     var tool_state = NoopTool{};
-    const tools = [_]tool_executor_mod.Tool{tool_state.tool()};
+    const tools = [_]tool_executor_mod.SharedTools.Tool{tool_state.tool()};
 
     var request = try makeToolRequest(testing.allocator, "agent-a", "!room:a");
     defer request.deinit(testing.allocator);
@@ -472,7 +473,7 @@ test "executor delegated task rejects invalid tool arguments explicitly" {
     testing.allocator.free(request.payload.tool_call.arguments_json);
     request.payload.tool_call.arguments_json = try testing.allocator.dupe(u8, "not-json");
 
-    try testing.expectError(error.InvalidToolArguments, executor.executeDelegatedTask(spec, request, &tools));
+    try testing.expectError(error.InvalidToolArguments, executor.executeDelegatedTask(tool_executor_mod.SharedTools, spec, request, &tools));
 }
 
 test "executor invalid conversation turn does not replace cached runtime" {

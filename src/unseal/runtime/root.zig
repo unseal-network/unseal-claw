@@ -14,6 +14,11 @@ const skill_client_mod = @import("skill_client.zig");
 const reply_bridge_mod = @import("reply_bridge.zig");
 const compat_cases_mod = @import("compat_cases.zig");
 
+// When `zig test src/unseal/runtime/root.zig` is run directly, this file
+// becomes the root module. Export a local `tools` module so runtime-local test
+// code can resolve the same interface shape without importing parent paths.
+pub const tools = @import("tool_test_compat.zig");
+
 pub const RuntimeLeaseKey = lease_mod.RuntimeLeaseKey;
 pub const RuntimeLease = lease_mod.RuntimeLease;
 pub const LeaseStore = lease_store.LeaseStore;
@@ -33,12 +38,12 @@ pub const RuntimeManager = runtime_manager_mod.RuntimeManager;
 pub const ConversationTurnResult = runtime_mod.ConversationTurnResult;
 pub const Runtime = runtime_mod.Runtime;
 pub const Executor = executor_mod.Executor;
-pub const JsonObjectMap = tool_executor_mod.JsonObjectMap;
-pub const JsonValue = tool_executor_mod.JsonValue;
-pub const getString = tool_executor_mod.getString;
-pub const Tool = tool_executor_mod.Tool;
-pub const ToolResult = tool_executor_mod.ToolResult;
-pub const ToolVTable = tool_executor_mod.ToolVTable;
+pub const JsonObjectMap = tool_executor_mod.SharedTools.JsonObjectMap;
+pub const JsonValue = tool_executor_mod.SharedTools.JsonValue;
+pub const getString = tool_executor_mod.SharedTools.getString;
+pub const Tool = tool_executor_mod.SharedTools.Tool;
+pub const ToolResult = tool_executor_mod.SharedTools.ToolResult;
+pub const ToolVTable = tool_executor_mod.SharedTools.ToolVTable;
 pub const ToolExecutionResult = tool_executor_mod.ToolExecutionResult;
 pub const ToolExecutor = tool_executor_mod.ToolExecutor;
 pub const A2DEntry = a2d_entry_mod.A2DEntry;

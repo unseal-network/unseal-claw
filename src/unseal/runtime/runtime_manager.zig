@@ -5,14 +5,18 @@ const execution_request_mod = @import("execution_request.zig");
 const runtime_mod = @import("runtime.zig");
 const runtime_spec_mod = @import("runtime_spec.zig");
 
+const MAX_CACHED_RUNTIMES: usize = 16;
+
 pub const RuntimeManager = struct {
     allocator: std.mem.Allocator,
     runtimes: std.StringHashMapUnmanaged(*runtime_mod.Runtime) = .empty,
+    runtime_order: std.ArrayListUnmanaged([]const u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) RuntimeManager {
         return .{
             .allocator = allocator,
             .runtimes = .empty,
+            .runtime_order = .empty,
         };
     }
 
@@ -24,6 +28,7 @@ pub const RuntimeManager = struct {
             self.allocator.free(entry.key_ptr.*);
         }
         self.runtimes.deinit(self.allocator);
+        self.runtime_order.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -37,14 +42,50 @@ pub const RuntimeManager = struct {
         return runtime_ptr;
     }
 
+    fn makeRuntimeKey(
+        allocator: std.mem.Allocator,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        agent_id: []const u8,
+    ) ![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}\x1f{s}\x1f{s}", .{
+            sender_user_id,
+            sender_device_id,
+            agent_id,
+        });
+    }
+
+    fn touchRuntime(self: *RuntimeManager, runtime_key: []const u8) !void {
+        for (self.runtime_order.items, 0..) |existing_key, index| {
+            if (!std.mem.eql(u8, existing_key, runtime_key)) continue;
+            if (index + 1 == self.runtime_order.items.len) return;
+
+            const touched_key = self.runtime_order.orderedRemove(index);
+            try self.runtime_order.append(self.allocator, touched_key);
+            return;
+        }
+    }
+
+    fn evictOldestRuntime(self: *RuntimeManager) void {
+        const oldest_key = self.runtime_order.orderedRemove(0);
+        if (self.runtimes.fetchRemove(oldest_key)) |entry| {
+            entry.value.deinit();
+            self.allocator.destroy(entry.value);
+            self.allocator.free(@constCast(entry.key));
+        }
+    }
+
     fn ensureRuntime(
         self: *RuntimeManager,
-        sender_user_id: []const u8,
+        runtime_key: []const u8,
         spec: runtime_spec_mod.RuntimeSpec,
     ) !*runtime_mod.Runtime {
-        if (self.runtimes.getPtr(sender_user_id)) |runtime_ptr| {
+        if (self.runtimes.getPtr(runtime_key)) |runtime_ptr| {
             const reuse_decision = try execution_planner_mod.ExecutionPlanner.decideRuntimeReuse(runtime_ptr.*.spec().*, spec);
-            if (reuse_decision == .reuse) return runtime_ptr.*;
+            if (reuse_decision == .reuse) {
+                try self.touchRuntime(runtime_key);
+                return runtime_ptr.*;
+            }
 
             const next_runtime = try self.createRuntime(spec);
             errdefer {
@@ -55,11 +96,16 @@ pub const RuntimeManager = struct {
             runtime_ptr.*.deinit();
             self.allocator.destroy(runtime_ptr.*);
             runtime_ptr.* = next_runtime;
+            try self.touchRuntime(runtime_key);
             return next_runtime;
         }
 
-        const sender_key = try self.allocator.dupe(u8, sender_user_id);
-        errdefer self.allocator.free(sender_key);
+        while (self.runtime_order.items.len >= MAX_CACHED_RUNTIMES) {
+            self.evictOldestRuntime();
+        }
+
+        const owned_runtime_key = try self.allocator.dupe(u8, runtime_key);
+        errdefer self.allocator.free(owned_runtime_key);
 
         const runtime_ptr = try self.createRuntime(spec);
         errdefer {
@@ -67,7 +113,13 @@ pub const RuntimeManager = struct {
             self.allocator.destroy(runtime_ptr);
         }
 
-        try self.runtimes.put(self.allocator, sender_key, runtime_ptr);
+        try self.runtimes.put(self.allocator, owned_runtime_key, runtime_ptr);
+        errdefer if (self.runtimes.fetchRemove(owned_runtime_key)) |entry| {
+            entry.value.deinit();
+            self.allocator.destroy(entry.value);
+            self.allocator.free(@constCast(entry.key));
+        };
+        try self.runtime_order.append(self.allocator, owned_runtime_key);
         return runtime_ptr;
     }
 
@@ -83,7 +135,15 @@ pub const RuntimeManager = struct {
         var session_key = try execution_planner_mod.ExecutionPlanner.deriveSessionKey(self.allocator, request);
         defer session_key.deinit(self.allocator);
 
-        const runtime = try self.ensureRuntime(request.sender_user_id, spec);
+        const runtime_key = try makeRuntimeKey(
+            self.allocator,
+            request.sender_user_id,
+            request.sender_device_id,
+            request.agent_id,
+        );
+        defer self.allocator.free(runtime_key);
+
+        const runtime = try self.ensureRuntime(runtime_key, spec);
         return try runtime.executeConversationTurn(request);
     }
 };
@@ -143,4 +203,170 @@ test "runtime manager isolates sender users with identical specs" {
     try testing.expectEqual(@as(usize, 1), result_a.session_turn_index);
     try testing.expectEqual(@as(usize, 1), result_b.session_turn_index);
     try testing.expect(std.mem.containsAtLeast(u8, result_b.assistant_output, 1, "previous_prompt=none"));
+}
+
+test "runtime manager isolates same sender across distinct agent ids" {
+    const testing = std.testing;
+
+    var spec = runtime_spec_mod.RuntimeSpec{
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+    };
+    defer spec.deinit(testing.allocator);
+
+    var manager = RuntimeManager.init(testing.allocator);
+    defer manager.deinit();
+
+    var request_a = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .conversational_turn,
+        .room_id = try testing.allocator.dupe(u8, "!room:a"),
+        .thread_id = null,
+        .payload = .{
+            .conversational_turn = .{
+                .task_id = null,
+                .prompt = try testing.allocator.dupe(u8, "first prompt"),
+            },
+        },
+    };
+    defer request_a.deinit(testing.allocator);
+
+    var request_b = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-b"),
+        .mode = .conversational_turn,
+        .room_id = try testing.allocator.dupe(u8, "!room:b"),
+        .thread_id = null,
+        .payload = .{
+            .conversational_turn = .{
+                .task_id = null,
+                .prompt = try testing.allocator.dupe(u8, "second prompt"),
+            },
+        },
+    };
+    defer request_b.deinit(testing.allocator);
+
+    var result_a = try manager.executeConversationTurn(spec, request_a);
+    defer result_a.deinit();
+    var result_b = try manager.executeConversationTurn(spec, request_b);
+    defer result_b.deinit();
+
+    try testing.expectEqual(@as(usize, 1), result_a.session_turn_index);
+    try testing.expectEqual(@as(usize, 1), result_b.session_turn_index);
+    try testing.expect(std.mem.containsAtLeast(u8, result_b.assistant_output, 1, "previous_prompt=none"));
+}
+
+test "runtime manager evicts oldest sender runtime when cache limit is exceeded" {
+    const testing = std.testing;
+
+    var spec = runtime_spec_mod.RuntimeSpec{
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+    };
+    defer spec.deinit(testing.allocator);
+
+    var manager = RuntimeManager.init(testing.allocator);
+    defer manager.deinit();
+
+    var first_request = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@user00:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-00"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .conversational_turn,
+        .room_id = try testing.allocator.dupe(u8, "!room:a"),
+        .thread_id = null,
+        .payload = .{
+            .conversational_turn = .{
+                .task_id = null,
+                .prompt = try testing.allocator.dupe(u8, "first sender prompt"),
+            },
+        },
+    };
+    defer first_request.deinit(testing.allocator);
+
+    var first_result = try manager.executeConversationTurn(spec, first_request);
+    defer first_result.deinit();
+    try testing.expectEqual(@as(usize, 1), first_result.session_turn_index);
+
+    var sender_index: usize = 1;
+    while (sender_index <= MAX_CACHED_RUNTIMES) : (sender_index += 1) {
+        const sender_user_id = try std.fmt.allocPrint(testing.allocator, "@user{d:0>2}:example.com", .{sender_index});
+        defer testing.allocator.free(sender_user_id);
+        const sender_device_id = try std.fmt.allocPrint(testing.allocator, "device-{d:0>2}", .{sender_index});
+        defer testing.allocator.free(sender_device_id);
+        const prompt = try std.fmt.allocPrint(testing.allocator, "prompt-{d}", .{sender_index});
+        defer testing.allocator.free(prompt);
+
+        var request = execution_request_mod.ExecutionRequest{
+            .sender_user_id = try testing.allocator.dupe(u8, sender_user_id),
+            .sender_device_id = try testing.allocator.dupe(u8, sender_device_id),
+            .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+            .mode = .conversational_turn,
+            .room_id = try testing.allocator.dupe(u8, "!room:a"),
+            .thread_id = null,
+            .payload = .{
+                .conversational_turn = .{
+                    .task_id = null,
+                    .prompt = try testing.allocator.dupe(u8, prompt),
+                },
+            },
+        };
+        defer request.deinit(testing.allocator);
+
+        var result = try manager.executeConversationTurn(spec, request);
+        defer result.deinit();
+        try testing.expectEqual(@as(usize, 1), result.session_turn_index);
+    }
+
+    var newest_request_again = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@user16:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-16"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .conversational_turn,
+        .room_id = try testing.allocator.dupe(u8, "!room:a"),
+        .thread_id = null,
+        .payload = .{
+            .conversational_turn = .{
+                .task_id = null,
+                .prompt = try testing.allocator.dupe(u8, "newest sender prompt again"),
+            },
+        },
+    };
+    defer newest_request_again.deinit(testing.allocator);
+
+    var newest_result_again = try manager.executeConversationTurn(spec, newest_request_again);
+    defer newest_result_again.deinit();
+
+    try testing.expectEqual(@as(usize, 2), newest_result_again.session_turn_index);
+
+    var first_request_again = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@user00:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-00"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .conversational_turn,
+        .room_id = try testing.allocator.dupe(u8, "!room:a"),
+        .thread_id = null,
+        .payload = .{
+            .conversational_turn = .{
+                .task_id = null,
+                .prompt = try testing.allocator.dupe(u8, "first sender prompt again"),
+            },
+        },
+    };
+    defer first_request_again.deinit(testing.allocator);
+
+    var first_result_again = try manager.executeConversationTurn(spec, first_request_again);
+    defer first_result_again.deinit();
+
+    try testing.expectEqual(@as(usize, 1), first_result_again.session_turn_index);
+    try testing.expect(std.mem.containsAtLeast(u8, first_result_again.assistant_output, 1, "previous_prompt=none"));
 }
