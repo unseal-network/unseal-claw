@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const build_options = @import("build_options");
 const c = @cImport({
@@ -11,6 +12,7 @@ const store_mod = @import("matrix/store.zig");
 const key_manager_mod = @import("crypto/key_manager.zig");
 const olm_mod = @import("crypto/olm.zig");
 const ops_models_mod = @import("runtime/ops_models.zig");
+const ops_surface_mod = @import("runtime/ops_surface.zig");
 const runtime_read_mod = @import("runtime/read.zig");
 const runtime_send_mod = @import("runtime/send.zig");
 const unseal_setup = @import("setup.zig");
@@ -337,6 +339,19 @@ pub fn sendToDeviceRaw(
 pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !void {
     var out = stdout;
     const err_writer = stderr;
+    if (!builtin.is_test) {
+        if (ops_surface_mod.parseCli(args)) |parsed| {
+            return ops_surface_mod.runParsed(allocator, parsed, out);
+        } else |err| switch (err) {
+            error.UnknownCommand => {},
+            error.MissingCommand, error.InvalidArguments => {
+                try ops_surface_mod.printUsage(err_writer);
+                return err;
+            },
+            else => return err,
+        }
+    }
+
     const parsed = parseCli(args) catch |parse_err| {
         try printUsage(err_writer);
         return parse_err;
@@ -490,17 +505,12 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
 
 pub fn printUsage(writer: anytype) !void {
     var out = writer;
+    try ops_surface_mod.printUsage(out);
     try out.writeAll(
         \\Usage:
-        \\  unseal ops rooms
-        \\  unseal ops sync-status
-        \\  unseal ops members <room-id>
-        \\  unseal ops history <room-id> [limit]
         \\  unseal ops send-room <room-id> <event-type> <content-json>
         \\  unseal ops send-to-device <target-user-id> <target-device-id|*> <event-type> <content-json>
         \\  unseal ops send-to-device-raw <event-type> <txn-id> <messages-json>
-        \\  unseal ops runtime-health
-        \\  unseal ops runtime-readiness
         \\  unseal ops request-config <agent-selector> [reason]
         \\
     );

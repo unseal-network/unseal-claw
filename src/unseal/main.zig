@@ -3,7 +3,9 @@ const std = @import("std");
 const entry = if (builtin.is_test) struct {} else @import("entry.zig");
 
 comptime {
-    _ = @import("runtime/read.zig");
+    if (builtin.is_test) {
+        _ = @import("runtime/ops_surface.zig");
+    }
 }
 
 pub fn main() !void {
