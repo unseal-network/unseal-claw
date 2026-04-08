@@ -237,7 +237,7 @@ pub fn run(allocator: std.mem.Allocator) !void {
         var err_buf: [1024]u8 = undefined;
         var stdout = std.fs.File.stdout().writer(&out_buf);
         var stderr = std.fs.File.stderr().writer(&err_buf);
-        ops.run(allocator, if (args.len > 2) args[2..] else &.{}, stdout.interface, stderr.interface) catch |err| {
+        ops.run(allocator, if (args.len > 2) args[2..] else &.{}, &stdout.interface, &stderr.interface) catch |err| {
             try stderr.interface.print("error: {s}\n", .{@errorName(err)});
             try stdout.interface.flush();
             try stderr.interface.flush();
