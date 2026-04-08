@@ -680,5 +680,24 @@ pub fn build(b: *std.Build) void {
         }
         const tests_tests = b.addTest(.{ .root_module = tests_mod });
         test_step.dependOn(&b.addRunArtifact(tests_tests).step);
+
+        if (sqlite3) |lib| {
+            const unseal_test_exports_mod = b.createModule(.{
+                .root_source_file = b.path("src/unseal/test_exports.zig"),
+                .target = target,
+                .optimize = optimize,
+            });
+            const unseal_runtime_read_tests_mod = b.createModule(.{
+                .root_source_file = b.path("tests/unseal_runtime_read_integration.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "unseal_test_exports", .module = unseal_test_exports_mod },
+                },
+            });
+            unseal_runtime_read_tests_mod.linkLibrary(lib);
+            const unseal_runtime_read_tests = b.addTest(.{ .root_module = unseal_runtime_read_tests_mod });
+            test_step.dependOn(&b.addRunArtifact(unseal_runtime_read_tests).step);
+        }
     }
 }

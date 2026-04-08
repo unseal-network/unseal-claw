@@ -65,6 +65,35 @@ pub const RoomSummary = struct {
     }
 };
 
+pub const RoomSummaryInput = struct {
+    room_id: []const u8,
+    name: ?[]const u8,
+    encryption_algorithm: ?[]const u8,
+};
+
+pub fn buildRoomSummary(
+    allocator: std.mem.Allocator,
+    input: RoomSummaryInput,
+) !RoomSummary {
+    const room_id = try allocator.dupe(u8, input.room_id);
+    errdefer allocator.free(room_id);
+    const name = if (input.name) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (name) |value| allocator.free(value);
+    const encryption_algorithm = if (input.encryption_algorithm) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (encryption_algorithm) |value| allocator.free(value);
+    return .{
+        .room_id = room_id,
+        .name = name,
+        .encryption_algorithm = encryption_algorithm,
+    };
+}
+
 pub const MemberSummary = struct {
     user_id: []u8,
     membership: []u8,
@@ -76,6 +105,32 @@ pub const MemberSummary = struct {
         if (self.display_name) |value| allocator.free(value);
     }
 };
+
+pub const MemberSummaryInput = struct {
+    user_id: []const u8,
+    membership: []const u8,
+    display_name: ?[]const u8,
+};
+
+pub fn buildMemberSummary(
+    allocator: std.mem.Allocator,
+    input: MemberSummaryInput,
+) !MemberSummary {
+    const user_id = try allocator.dupe(u8, input.user_id);
+    errdefer allocator.free(user_id);
+    const membership = try allocator.dupe(u8, input.membership);
+    errdefer allocator.free(membership);
+    const display_name = if (input.display_name) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (display_name) |value| allocator.free(value);
+    return .{
+        .user_id = user_id,
+        .membership = membership,
+        .display_name = display_name,
+    };
+}
 
 pub const HistoryEvent = struct {
     room_id: []u8,

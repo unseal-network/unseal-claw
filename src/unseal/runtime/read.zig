@@ -3,6 +3,8 @@ const std = @import("std");
 const store_mod = @import("../matrix/store.zig");
 const ops_models_mod = @import("ops_models.zig");
 
+pub const matrix_store = store_mod;
+
 pub const SyncStatus = ops_models_mod.SyncStatus;
 pub const MatrixRuntimeHealthState = ops_models_mod.MatrixRuntimeHealthState;
 pub const MatrixRuntimeReadinessState = ops_models_mod.MatrixRuntimeReadinessState;
@@ -33,16 +35,58 @@ fn classifySyncHealthState(now_ms: i64, snapshot: store_mod.SyncHealthSnapshot) 
 pub inline fn listJoinedRooms(
     store: anytype,
     allocator: std.mem.Allocator,
-) ![]store_mod.RoomRow {
-    return try store.getRooms(allocator);
+) ![]ops_models_mod.RoomSummary {
+    const rooms = try store.getRooms(allocator);
+    defer {
+        for (rooms) |*room| room.deinit(allocator);
+        allocator.free(rooms);
+    }
+
+    var normalized: std.ArrayListUnmanaged(ops_models_mod.RoomSummary) = .empty;
+    errdefer {
+        for (normalized.items) |*room| room.deinit(allocator);
+        normalized.deinit(allocator);
+    }
+
+    for (rooms) |room| {
+        const normalized_room = try ops_models_mod.buildRoomSummary(allocator, .{
+            .room_id = room.room_id,
+            .name = room.name,
+            .encryption_algorithm = room.encryption_algorithm,
+        });
+        try normalized.append(allocator, normalized_room);
+    }
+
+    return try normalized.toOwnedSlice(allocator);
 }
 
 pub inline fn listRoomMembers(
     store: anytype,
     allocator: std.mem.Allocator,
     room_id: []const u8,
-) ![]store_mod.RoomMemberRow {
-    return try store.getRoomMembers(allocator, room_id);
+) ![]ops_models_mod.MemberSummary {
+    const rows = try store.getRoomMembers(allocator, room_id);
+    defer {
+        for (rows) |*row| row.deinit(allocator);
+        allocator.free(rows);
+    }
+
+    var normalized: std.ArrayListUnmanaged(ops_models_mod.MemberSummary) = .empty;
+    errdefer {
+        for (normalized.items) |*row| row.deinit(allocator);
+        normalized.deinit(allocator);
+    }
+
+    for (rows) |row| {
+        const normalized_row = try ops_models_mod.buildMemberSummary(allocator, .{
+            .user_id = row.user_id,
+            .membership = row.membership,
+            .display_name = row.display_name,
+        });
+        try normalized.append(allocator, normalized_row);
+    }
+
+    return try normalized.toOwnedSlice(allocator);
 }
 
 pub inline fn readRecentRoomHistory(
@@ -53,16 +97,6 @@ pub inline fn readRecentRoomHistory(
 ) ![]store_mod.StoredEvent {
     return try store.getRecentRoomEvents(allocator, room_id, limit);
 }
-
-const ParsedRoomMessage = struct {
-    body: ?[]u8 = null,
-    message_type: ?[]u8 = null,
-
-    fn deinit(self: ParsedRoomMessage, allocator: std.mem.Allocator) void {
-        if (self.body) |value| allocator.free(value);
-        if (self.message_type) |value| allocator.free(value);
-    }
-};
 
 fn expectObjectValue(value: std.json.Value) !std.json.ObjectMap {
     return switch (value) {
@@ -78,25 +112,56 @@ fn expectStringValue(value: std.json.Value) ![]const u8 {
     };
 }
 
-fn parseRoomMessage(allocator: std.mem.Allocator, json: []const u8) !ParsedRoomMessage {
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+fn buildHistoryEventFromStoredEvent(
+    allocator: std.mem.Allocator,
+    room_id: []const u8,
+    event: store_mod.StoredEvent,
+) !ops_models_mod.HistoryEvent {
+    const normalized_content_json = event.decrypted_json orelse event.content_json;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, normalized_content_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            return try ops_models_mod.buildHistoryEvent(allocator, .{
+                .room_id = room_id,
+                .event_id = event.event_id,
+                .sender = event.sender,
+                .event_type = event.event_type,
+                .origin_server_ts = event.origin_server_ts,
+                .body = null,
+                .message_type = null,
+                .is_encrypted = event.decrypted_json != null or std.mem.eql(u8, event.event_type, "m.room.encrypted"),
+                .is_decrypted = event.decrypted_json != null,
+                .raw_content_json = event.content_json,
+                .normalized_content_json = normalized_content_json,
+            });
+        },
+    };
     defer parsed.deinit();
 
-    const root = try expectObjectValue(parsed.value);
-    var result = ParsedRoomMessage{};
+    var body_value: ?[]const u8 = null;
+    var message_type_value: ?[]const u8 = null;
+    if (expectObjectValue(parsed.value)) |root| {
+        if (root.get("body")) |body_json| {
+            body_value = expectStringValue(body_json) catch null;
+        }
+        if (root.get("msgtype")) |msgtype_json| {
+            message_type_value = expectStringValue(msgtype_json) catch null;
+        }
+    } else |_| {}
 
-    if (root.get("body")) |body_value| {
-        const body = try allocator.dupe(u8, try expectStringValue(body_value));
-        errdefer allocator.free(body);
-        result.body = body;
-    }
-    if (root.get("msgtype")) |msgtype_value| {
-        const msgtype = try allocator.dupe(u8, try expectStringValue(msgtype_value));
-        errdefer allocator.free(msgtype);
-        result.message_type = msgtype;
-    }
-
-    return result;
+    return try ops_models_mod.buildHistoryEvent(allocator, .{
+        .room_id = room_id,
+        .event_id = event.event_id,
+        .sender = event.sender,
+        .event_type = event.event_type,
+        .origin_server_ts = event.origin_server_ts,
+        .body = body_value,
+        .message_type = message_type_value,
+        .is_encrypted = event.decrypted_json != null or std.mem.eql(u8, event.event_type, "m.room.encrypted"),
+        .is_decrypted = event.decrypted_json != null,
+        .raw_content_json = event.content_json,
+        .normalized_content_json = normalized_content_json,
+    });
 }
 
 fn normalizeRoomHistoryFromEvents(
@@ -111,26 +176,7 @@ fn normalizeRoomHistoryFromEvents(
     }
 
     for (events) |event| {
-        const normalized_content_json_source = event.decrypted_json orelse event.content_json;
-        const parsed_message = parseRoomMessage(allocator, normalized_content_json_source) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => ParsedRoomMessage{},
-        };
-        defer parsed_message.deinit(allocator);
-
-        const normalized_event = try ops_models_mod.buildHistoryEvent(allocator, .{
-            .room_id = room_id,
-            .event_id = event.event_id,
-            .sender = event.sender,
-            .event_type = event.event_type,
-            .origin_server_ts = event.origin_server_ts,
-            .body = parsed_message.body,
-            .message_type = parsed_message.message_type,
-            .is_encrypted = event.decrypted_json != null or std.mem.eql(u8, event.event_type, "m.room.encrypted"),
-            .is_decrypted = event.decrypted_json != null,
-            .raw_content_json = event.content_json,
-            .normalized_content_json = normalized_content_json_source,
-        });
+        const normalized_event = try buildHistoryEventFromStoredEvent(allocator, room_id, event);
         try normalized.append(allocator, normalized_event);
     }
 
@@ -254,12 +300,18 @@ pub inline fn readMatrixRuntimeReadinessAt(
 
 const FakeRuntimeStore = struct {
     allocator: std.mem.Allocator,
+    rooms: []store_mod.RoomRow,
+    members: []store_mod.RoomMemberRow,
     events: []store_mod.StoredEvent,
     sync_token: ?[]u8,
     last_successful_sync_at_ms: ?i64,
     health: store_mod.SyncHealthSnapshot,
 
     fn deinit(self: *FakeRuntimeStore) void {
+        for (self.rooms) |*room| room.deinit(self.allocator);
+        self.allocator.free(self.rooms);
+        for (self.members) |*member| member.deinit(self.allocator);
+        self.allocator.free(self.members);
         for (self.events) |*event| event.deinit(self.allocator);
         self.allocator.free(self.events);
         if (self.sync_token) |value| self.allocator.free(value);
@@ -275,6 +327,55 @@ const FakeRuntimeStore = struct {
             .decrypted_json = if (event.decrypted_json) |value| try self.allocator.dupe(u8, value) else null,
             .origin_server_ts = event.origin_server_ts,
         };
+    }
+
+    fn cloneRoom(self: *FakeRuntimeStore, room: store_mod.RoomRow) !store_mod.RoomRow {
+        return .{
+            .room_id = try self.allocator.dupe(u8, room.room_id),
+            .name = if (room.name) |value| try self.allocator.dupe(u8, value) else null,
+            .encryption_algorithm = if (room.encryption_algorithm) |value| try self.allocator.dupe(u8, value) else null,
+        };
+    }
+
+    fn cloneMember(self: *FakeRuntimeStore, member: store_mod.RoomMemberRow) !store_mod.RoomMemberRow {
+        return .{
+            .user_id = try self.allocator.dupe(u8, member.user_id),
+            .membership = try self.allocator.dupe(u8, member.membership),
+            .display_name = if (member.display_name) |value| try self.allocator.dupe(u8, value) else null,
+        };
+    }
+
+    fn getRooms(self: *FakeRuntimeStore, allocator: std.mem.Allocator) ![]store_mod.RoomRow {
+        var rooms: std.ArrayListUnmanaged(store_mod.RoomRow) = .empty;
+        errdefer {
+            for (rooms.items) |*room| room.deinit(allocator);
+            rooms.deinit(allocator);
+        }
+
+        for (self.rooms) |room| {
+            try rooms.append(allocator, try self.cloneRoom(room));
+        }
+
+        return try rooms.toOwnedSlice(allocator);
+    }
+
+    fn getRoomMembers(
+        self: *FakeRuntimeStore,
+        allocator: std.mem.Allocator,
+        room_id: []const u8,
+    ) ![]store_mod.RoomMemberRow {
+        _ = room_id;
+        var members: std.ArrayListUnmanaged(store_mod.RoomMemberRow) = .empty;
+        errdefer {
+            for (members.items) |*member| member.deinit(allocator);
+            members.deinit(allocator);
+        }
+
+        for (self.members) |member| {
+            try members.append(allocator, try self.cloneMember(member));
+        }
+
+        return try members.toOwnedSlice(allocator);
     }
 
     fn getRecentRoomEvents(
@@ -320,6 +421,8 @@ test "Matrix read runtime helpers prefer decrypted room message bodies" {
     const allocator = std.testing.allocator;
     var fake_store = FakeRuntimeStore{
         .allocator = allocator,
+        .rooms = &[_]store_mod.RoomRow{},
+        .members = &[_]store_mod.RoomMemberRow{},
         .events = try allocator.alloc(store_mod.StoredEvent, 1),
         .sync_token = null,
         .last_successful_sync_at_ms = null,
@@ -356,11 +459,64 @@ test "Matrix read runtime helpers prefer decrypted room message bodies" {
     try std.testing.expectEqualStrings("m.text", history[0].message_type.?);
 }
 
+test "Matrix read runtime helpers normalize room and member summaries" {
+    const allocator = std.testing.allocator;
+    var fake_store = FakeRuntimeStore{
+        .allocator = allocator,
+        .rooms = try allocator.alloc(store_mod.RoomRow, 1),
+        .members = try allocator.alloc(store_mod.RoomMemberRow, 1),
+        .events = &[_]store_mod.StoredEvent{},
+        .sync_token = null,
+        .last_successful_sync_at_ms = null,
+        .health = .{
+            .last_success_at = null,
+            .last_failure_at = null,
+            .failure_error_name = null,
+            .failure_error_message = null,
+            .consecutive_failures = 0,
+        },
+    };
+    defer fake_store.deinit();
+
+    fake_store.rooms[0] = .{
+        .room_id = try allocator.dupe(u8, "!alpha:hs"),
+        .name = try allocator.dupe(u8, "Alpha"),
+        .encryption_algorithm = try allocator.dupe(u8, "m.megolm.v1.aes-sha2"),
+    };
+    fake_store.members[0] = .{
+        .user_id = try allocator.dupe(u8, "@alice:hs"),
+        .membership = try allocator.dupe(u8, "join"),
+        .display_name = try allocator.dupe(u8, "Alice"),
+    };
+
+    const rooms = try listJoinedRooms(&fake_store, allocator);
+    defer {
+        for (rooms) |*room| room.deinit(allocator);
+        allocator.free(rooms);
+    }
+    try std.testing.expectEqual(@as(usize, 1), rooms.len);
+    try std.testing.expectEqualStrings("!alpha:hs", rooms[0].room_id);
+    try std.testing.expectEqualStrings("Alpha", rooms[0].name.?);
+    try std.testing.expectEqualStrings("m.megolm.v1.aes-sha2", rooms[0].encryption_algorithm.?);
+
+    const members = try listRoomMembers(&fake_store, allocator, "!alpha:hs");
+    defer {
+        for (members) |*member| member.deinit(allocator);
+        allocator.free(members);
+    }
+    try std.testing.expectEqual(@as(usize, 1), members.len);
+    try std.testing.expectEqualStrings("@alice:hs", members[0].user_id);
+    try std.testing.expectEqualStrings("join", members[0].membership);
+    try std.testing.expectEqualStrings("Alice", members[0].display_name.?);
+}
+
 test "Matrix read runtime helpers return consolidated runtime status" {
     const allocator = std.testing.allocator;
     var fake_store = FakeRuntimeStore{
         .allocator = allocator,
-        .events = &.{},
+        .rooms = &[_]store_mod.RoomRow{},
+        .members = &[_]store_mod.RoomMemberRow{},
+        .events = &[_]store_mod.StoredEvent{},
         .sync_token = try allocator.dupe(u8, "s1"),
         .last_successful_sync_at_ms = 1_000,
         .health = .{
