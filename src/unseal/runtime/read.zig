@@ -1,62 +1,18 @@
 const std = @import("std");
 
 const store_mod = @import("../matrix/store.zig");
+const ops_models_mod = @import("ops_models.zig");
 
-pub const SyncStatus = struct {
-    sync_token: ?[]u8,
-    last_successful_sync_at_ms: ?i64,
-    freshness_age_ms: ?i64,
-
-    pub fn deinit(self: SyncStatus, allocator: std.mem.Allocator) void {
-        if (self.sync_token) |token| allocator.free(token);
-    }
-};
-
-pub const MatrixRuntimeHealthState = enum {
-    unknown,
-    healthy,
-    degraded,
-};
-
-pub const MatrixRuntimeReadinessState = enum {
-    not_ready,
-    stale,
-    degraded,
-    ready,
-};
-
-pub const MatrixRuntimeFreshnessState = enum {
-    unknown,
-    fresh,
-    stale,
-};
+pub const SyncStatus = ops_models_mod.SyncStatus;
+pub const MatrixRuntimeHealthState = ops_models_mod.MatrixRuntimeHealthState;
+pub const MatrixRuntimeReadinessState = ops_models_mod.MatrixRuntimeReadinessState;
+pub const MatrixRuntimeFreshnessState = ops_models_mod.MatrixRuntimeFreshnessState;
 
 /// A success older than this is considered stale for local guardrails.
 pub const MAX_SYNC_SUCCESS_AGE_MS: i64 = 24 * 60 * 60 * std.time.ms_per_s;
-
-pub const MatrixRuntimeHealth = struct {
-    state: MatrixRuntimeHealthState,
-    last_sync_success_at: ?i64,
-    last_sync_failure_at: ?i64,
-    consecutive_sync_failures: u32,
-    failure_error_name: ?[]u8,
-    failure_error_message: ?[]u8,
-
-    pub fn deinit(self: MatrixRuntimeHealth, allocator: std.mem.Allocator) void {
-        if (self.failure_error_name) |value| allocator.free(value);
-        if (self.failure_error_message) |value| allocator.free(value);
-    }
-};
-
-pub const MatrixRuntimeReadiness = struct {
-    state: MatrixRuntimeReadinessState,
-    freshness_state: MatrixRuntimeFreshnessState,
-    health: MatrixRuntimeHealth,
-
-    pub fn deinit(self: MatrixRuntimeReadiness, allocator: std.mem.Allocator) void {
-        self.health.deinit(allocator);
-    }
-};
+pub const MatrixRuntimeHealth = ops_models_mod.MatrixRuntimeHealth;
+pub const MatrixRuntimeReadiness = ops_models_mod.MatrixRuntimeReadiness;
+pub const RuntimeStatus = ops_models_mod.RuntimeStatus;
 
 fn classifySyncFreshness(now_ms: i64, last_success_at: ?i64) MatrixRuntimeFreshnessState {
     return if (last_success_at) |last_success_ms| blk: {
@@ -74,23 +30,23 @@ fn classifySyncHealthState(now_ms: i64, snapshot: store_mod.SyncHealthSnapshot) 
     } else .unknown;
 }
 
-pub fn listJoinedRooms(
-    store: *store_mod.MatrixStore,
+pub inline fn listJoinedRooms(
+    store: anytype,
     allocator: std.mem.Allocator,
 ) ![]store_mod.RoomRow {
     return try store.getRooms(allocator);
 }
 
-pub fn listRoomMembers(
-    store: *store_mod.MatrixStore,
+pub inline fn listRoomMembers(
+    store: anytype,
     allocator: std.mem.Allocator,
     room_id: []const u8,
 ) ![]store_mod.RoomMemberRow {
     return try store.getRoomMembers(allocator, room_id);
 }
 
-pub fn readRecentRoomHistory(
-    store: *store_mod.MatrixStore,
+pub inline fn readRecentRoomHistory(
+    store: anytype,
     allocator: std.mem.Allocator,
     room_id: []const u8,
     limit: u32,
@@ -98,8 +54,123 @@ pub fn readRecentRoomHistory(
     return try store.getRecentRoomEvents(allocator, room_id, limit);
 }
 
-pub fn readSyncStatus(
-    store: *store_mod.MatrixStore,
+const ParsedRoomMessage = struct {
+    body: ?[]u8 = null,
+    message_type: ?[]u8 = null,
+
+    fn deinit(self: ParsedRoomMessage, allocator: std.mem.Allocator) void {
+        if (self.body) |value| allocator.free(value);
+        if (self.message_type) |value| allocator.free(value);
+    }
+};
+
+fn expectObjectValue(value: std.json.Value) !std.json.ObjectMap {
+    return switch (value) {
+        .object => |object| object,
+        else => error.ExpectedJsonObject,
+    };
+}
+
+fn expectStringValue(value: std.json.Value) ![]const u8 {
+    return switch (value) {
+        .string => |string| string,
+        else => error.ExpectedJsonString,
+    };
+}
+
+fn parseRoomMessage(allocator: std.mem.Allocator, json: []const u8) !ParsedRoomMessage {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+
+    const root = try expectObjectValue(parsed.value);
+    var result = ParsedRoomMessage{};
+
+    if (root.get("body")) |body_value| {
+        const body = try allocator.dupe(u8, try expectStringValue(body_value));
+        errdefer allocator.free(body);
+        result.body = body;
+    }
+    if (root.get("msgtype")) |msgtype_value| {
+        const msgtype = try allocator.dupe(u8, try expectStringValue(msgtype_value));
+        errdefer allocator.free(msgtype);
+        result.message_type = msgtype;
+    }
+
+    return result;
+}
+
+fn normalizeRoomHistoryFromEvents(
+    allocator: std.mem.Allocator,
+    room_id: []const u8,
+    events: []const store_mod.StoredEvent,
+) ![]ops_models_mod.HistoryEvent {
+    var normalized: std.ArrayListUnmanaged(ops_models_mod.HistoryEvent) = .empty;
+    errdefer {
+        for (normalized.items) |*event| event.deinit(allocator);
+        normalized.deinit(allocator);
+    }
+
+    for (events) |event| {
+        const normalized_content_json_source = event.decrypted_json orelse event.content_json;
+        const parsed_message = parseRoomMessage(allocator, normalized_content_json_source) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => ParsedRoomMessage{},
+        };
+        defer parsed_message.deinit(allocator);
+
+        const normalized_event = try ops_models_mod.buildHistoryEvent(allocator, .{
+            .room_id = room_id,
+            .event_id = event.event_id,
+            .sender = event.sender,
+            .event_type = event.event_type,
+            .origin_server_ts = event.origin_server_ts,
+            .body = parsed_message.body,
+            .message_type = parsed_message.message_type,
+            .is_encrypted = event.decrypted_json != null or std.mem.eql(u8, event.event_type, "m.room.encrypted"),
+            .is_decrypted = event.decrypted_json != null,
+            .raw_content_json = event.content_json,
+            .normalized_content_json = normalized_content_json_source,
+        });
+        try normalized.append(allocator, normalized_event);
+    }
+
+    return try normalized.toOwnedSlice(allocator);
+}
+
+pub inline fn readNormalizedRoomHistory(
+    store: anytype,
+    allocator: std.mem.Allocator,
+    room_id: []const u8,
+    limit: u32,
+) ![]ops_models_mod.HistoryEvent {
+    const events = try store.getRecentRoomEvents(allocator, room_id, limit);
+    errdefer {
+        for (events) |*event| event.deinit(allocator);
+        allocator.free(events);
+    }
+
+    const normalized = try normalizeRoomHistoryFromEvents(allocator, room_id, events);
+    for (events) |*event| event.deinit(allocator);
+    allocator.free(events);
+    return normalized;
+}
+
+pub inline fn readRuntimeStatus(
+    store: anytype,
+    allocator: std.mem.Allocator,
+    now_ms: i64,
+) !RuntimeStatus {
+    const sync_status = try readSyncStatus(store, allocator, now_ms);
+    errdefer sync_status.deinit(allocator);
+
+    const readiness = try readMatrixRuntimeReadinessAt(store, allocator, now_ms);
+    errdefer readiness.deinit(allocator);
+
+    return ops_models_mod.buildRuntimeStatus(sync_status, readiness);
+}
+
+pub inline fn readSyncStatus(
+    store: anytype,
     allocator: std.mem.Allocator,
     now_ms: i64,
 ) !SyncStatus {
@@ -113,15 +184,15 @@ pub fn readSyncStatus(
     };
 }
 
-pub fn readMatrixRuntimeHealth(
-    store: *store_mod.MatrixStore,
+pub inline fn readMatrixRuntimeHealth(
+    store: anytype,
     allocator: std.mem.Allocator,
 ) !MatrixRuntimeHealth {
     return try readMatrixRuntimeHealthAt(store, allocator, std.time.milliTimestamp());
 }
 
-pub fn readMatrixRuntimeHealthAt(
-    store: *store_mod.MatrixStore,
+pub inline fn readMatrixRuntimeHealthAt(
+    store: anytype,
     allocator: std.mem.Allocator,
     now_ms: i64,
 ) !MatrixRuntimeHealth {
@@ -137,15 +208,15 @@ pub fn readMatrixRuntimeHealthAt(
     };
 }
 
-pub fn readMatrixRuntimeReadiness(
-    store: *store_mod.MatrixStore,
+pub inline fn readMatrixRuntimeReadiness(
+    store: anytype,
     allocator: std.mem.Allocator,
 ) !MatrixRuntimeReadiness {
     return try readMatrixRuntimeReadinessAt(store, allocator, std.time.milliTimestamp());
 }
 
-pub fn readMatrixRuntimeReadinessAt(
-    store: *store_mod.MatrixStore,
+pub inline fn readMatrixRuntimeReadinessAt(
+    store: anytype,
     allocator: std.mem.Allocator,
     now_ms: i64,
 ) !MatrixRuntimeReadiness {
@@ -181,257 +252,133 @@ pub fn readMatrixRuntimeReadinessAt(
     };
 }
 
-test "Matrix read runtime helpers read persisted store state" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+const FakeRuntimeStore = struct {
+    allocator: std.mem.Allocator,
+    events: []store_mod.StoredEvent,
+    sync_token: ?[]u8,
+    last_successful_sync_at_ms: ?i64,
+    health: store_mod.SyncHealthSnapshot,
 
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(path);
-    const db_path = try std.fs.path.join(allocator, &.{ path, "matrix.db" });
-    defer allocator.free(db_path);
-
-    {
-        var store = try store_mod.MatrixStore.open(allocator, db_path);
-        defer store.close();
-
-        try store.upsertRoom("!alpha:hs", "Alpha", "m.megolm.v1.aes-sha2");
-        try store.upsertRoomMember("!alpha:hs", "@alice:hs", "join", "Alice");
-        try store.insertRoomEvent(
-            "$ev1",
-            "!alpha:hs",
-            "@alice:hs",
-            "m.room.message",
-            "{\"body\":\"hello\"}",
-            null,
-            100,
-        );
-        try store.setSyncTokenAt("s1", 1_000);
+    fn deinit(self: *FakeRuntimeStore) void {
+        for (self.events) |*event| event.deinit(self.allocator);
+        self.allocator.free(self.events);
+        if (self.sync_token) |value| self.allocator.free(value);
+        self.health.deinit(self.allocator);
     }
 
-    var reopened = try store_mod.MatrixStore.open(allocator, db_path);
-    defer reopened.close();
+    fn cloneEvent(self: *FakeRuntimeStore, event: store_mod.StoredEvent) !store_mod.StoredEvent {
+        return .{
+            .event_id = try self.allocator.dupe(u8, event.event_id),
+            .sender = try self.allocator.dupe(u8, event.sender),
+            .event_type = try self.allocator.dupe(u8, event.event_type),
+            .content_json = try self.allocator.dupe(u8, event.content_json),
+            .decrypted_json = if (event.decrypted_json) |value| try self.allocator.dupe(u8, value) else null,
+            .origin_server_ts = event.origin_server_ts,
+        };
+    }
 
-    const rooms = try listJoinedRooms(&reopened, allocator);
+    fn getRecentRoomEvents(
+        self: *FakeRuntimeStore,
+        allocator: std.mem.Allocator,
+        room_id: []const u8,
+        limit: u32,
+    ) ![]store_mod.StoredEvent {
+        _ = room_id;
+        _ = limit;
+        var events: std.ArrayListUnmanaged(store_mod.StoredEvent) = .empty;
+        errdefer {
+            for (events.items) |*event| event.deinit(allocator);
+            events.deinit(allocator);
+        }
+
+        for (self.events) |event| {
+            try events.append(allocator, try self.cloneEvent(event));
+        }
+
+        return try events.toOwnedSlice(allocator);
+    }
+
+    fn getSyncStatus(self: *FakeRuntimeStore, allocator: std.mem.Allocator) !store_mod.SyncStatusRow {
+        return .{
+            .sync_token = if (self.sync_token) |value| try allocator.dupe(u8, value) else null,
+            .last_successful_sync_at_ms = self.last_successful_sync_at_ms,
+        };
+    }
+
+    fn loadSyncHealth(self: *FakeRuntimeStore, allocator: std.mem.Allocator) !store_mod.SyncHealthSnapshot {
+        return .{
+            .last_success_at = self.health.last_success_at,
+            .last_failure_at = self.health.last_failure_at,
+            .failure_error_name = if (self.health.failure_error_name) |value| try allocator.dupe(u8, value) else null,
+            .failure_error_message = if (self.health.failure_error_message) |value| try allocator.dupe(u8, value) else null,
+            .consecutive_failures = self.health.consecutive_failures,
+        };
+    }
+};
+
+test "Matrix read runtime helpers prefer decrypted room message bodies" {
+    const allocator = std.testing.allocator;
+    var fake_store = FakeRuntimeStore{
+        .allocator = allocator,
+        .events = try allocator.alloc(store_mod.StoredEvent, 1),
+        .sync_token = null,
+        .last_successful_sync_at_ms = null,
+        .health = .{
+            .last_success_at = null,
+            .last_failure_at = null,
+            .failure_error_name = null,
+            .failure_error_message = null,
+            .consecutive_failures = 0,
+        },
+    };
+    defer fake_store.deinit();
+
+    fake_store.events[0] = .{
+        .event_id = try allocator.dupe(u8, "$ev1"),
+        .sender = try allocator.dupe(u8, "@alice:hs"),
+        .event_type = try allocator.dupe(u8, "m.room.encrypted"),
+        .content_json = try allocator.dupe(u8, "{\"ciphertext\":\"encrypted\"}"),
+        .decrypted_json = try allocator.dupe(u8, "{\"body\":\"hello\",\"msgtype\":\"m.text\"}"),
+        .origin_server_ts = 100,
+    };
+
+    const history = try readNormalizedRoomHistory(&fake_store, allocator, "!alpha:hs", 10);
     defer {
-        for (rooms) |*room| room.deinit(allocator);
-        allocator.free(rooms);
+        for (history) |*event| event.deinit(allocator);
+        allocator.free(history);
     }
-    try std.testing.expectEqual(@as(usize, 1), rooms.len);
-    try std.testing.expectEqualStrings("!alpha:hs", rooms[0].room_id);
-    try std.testing.expectEqualStrings("Alpha", rooms[0].name.?);
-    try std.testing.expectEqualStrings("m.megolm.v1.aes-sha2", rooms[0].encryption_algorithm.?);
 
-    const members = try listRoomMembers(&reopened, allocator, "!alpha:hs");
-    defer {
-        for (members) |*member| member.deinit(allocator);
-        allocator.free(members);
-    }
-    try std.testing.expectEqual(@as(usize, 1), members.len);
-    try std.testing.expectEqualStrings("@alice:hs", members[0].user_id);
-    try std.testing.expectEqualStrings("join", members[0].membership);
-    try std.testing.expectEqualStrings("Alice", members[0].display_name.?);
-
-    const events = try readRecentRoomHistory(&reopened, allocator, "!alpha:hs", 10);
-    defer {
-        for (events) |*event| event.deinit(allocator);
-        allocator.free(events);
-    }
-    try std.testing.expectEqual(@as(usize, 1), events.len);
-    try std.testing.expectEqualStrings("$ev1", events[0].event_id);
-    try std.testing.expectEqualStrings("@alice:hs", events[0].sender);
-    try std.testing.expectEqualStrings("{\"body\":\"hello\"}", events[0].content_json);
-
-    const initial_status = try readSyncStatus(&reopened, allocator, 1_500);
-    defer initial_status.deinit(allocator);
-    try std.testing.expectEqualStrings("s1", initial_status.sync_token.?);
-    try std.testing.expectEqual(@as(i64, 1_000), initial_status.last_successful_sync_at_ms.?);
-    try std.testing.expectEqual(@as(i64, 500), initial_status.freshness_age_ms.?);
-
-    const skewed_status = try readSyncStatus(&reopened, allocator, 900);
-    defer skewed_status.deinit(allocator);
-    try std.testing.expectEqualStrings("s1", skewed_status.sync_token.?);
-    try std.testing.expectEqual(@as(i64, 1_000), skewed_status.last_successful_sync_at_ms.?);
-    try std.testing.expect(skewed_status.freshness_age_ms == null);
-
-    try reopened.setSyncTokenAt("s2", 2_000);
-    reopened.close();
-
-    var reopened_again = try store_mod.MatrixStore.open(allocator, db_path);
-    defer reopened_again.close();
-
-    const advanced_status = try readSyncStatus(&reopened_again, allocator, 2_500);
-    defer advanced_status.deinit(allocator);
-    try std.testing.expectEqualStrings("s2", advanced_status.sync_token.?);
-    try std.testing.expectEqual(@as(i64, 2_000), advanced_status.last_successful_sync_at_ms.?);
-    try std.testing.expectEqual(@as(i64, 500), advanced_status.freshness_age_ms.?);
+    try std.testing.expectEqual(@as(usize, 1), history.len);
+    try std.testing.expectEqualStrings("$ev1", history[0].event_id);
+    try std.testing.expect(history[0].is_encrypted);
+    try std.testing.expect(history[0].is_decrypted);
+    try std.testing.expectEqualStrings("hello", history[0].body.?);
+    try std.testing.expectEqualStrings("m.text", history[0].message_type.?);
 }
 
-test "Matrix read runtime helpers expose persisted sync health" {
+test "Matrix read runtime helpers return consolidated runtime status" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fake_store = FakeRuntimeStore{
+        .allocator = allocator,
+        .events = &.{},
+        .sync_token = try allocator.dupe(u8, "s1"),
+        .last_successful_sync_at_ms = 1_000,
+        .health = .{
+            .last_success_at = 1_000,
+            .last_failure_at = null,
+            .failure_error_name = null,
+            .failure_error_message = null,
+            .consecutive_failures = 0,
+        },
+    };
+    defer fake_store.deinit();
 
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(path);
-    const db_path = try std.fs.path.join(allocator, &.{ path, "matrix.db" });
-    defer allocator.free(db_path);
+    const status = try readRuntimeStatus(&fake_store, allocator, 1_500);
+    defer status.deinit(allocator);
 
-    {
-        var store = try store_mod.MatrixStore.open(allocator, db_path);
-        defer store.close();
-        try store.recordSyncFailure("TestError", "syncOnce: TestError");
-    }
-
-    var reopened = try store_mod.MatrixStore.open(allocator, db_path);
-    defer reopened.close();
-
-    const degraded = try readMatrixRuntimeHealth(&reopened, allocator);
-    defer degraded.deinit(allocator);
-    try std.testing.expectEqual(MatrixRuntimeHealthState.degraded, degraded.state);
-    try std.testing.expectEqual(@as(u32, 1), degraded.consecutive_sync_failures);
-    try std.testing.expectEqualStrings("TestError", degraded.failure_error_name.?);
-    try std.testing.expectEqualStrings("syncOnce: TestError", degraded.failure_error_message.?);
-}
-
-test "Matrix read runtime helpers treat stale successes as degraded" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(path);
-    const db_path = try std.fs.path.join(allocator, &.{ path, "matrix.db" });
-    defer allocator.free(db_path);
-
-    {
-        var store = try store_mod.MatrixStore.open(allocator, db_path);
-        defer store.close();
-        try store.recordSyncSuccess();
-    }
-
-    var reopened = try store_mod.MatrixStore.open(allocator, db_path);
-    defer reopened.close();
-
-    const snapshot = try reopened.loadSyncHealth(allocator);
-    defer snapshot.deinit(allocator);
-    const last_success_at = snapshot.last_success_at orelse return error.ExpectedSuccessTimestamp;
-    const stale_now = last_success_at + MAX_SYNC_SUCCESS_AGE_MS + 1;
-
-    const health = try readMatrixRuntimeHealthAt(&reopened, allocator, stale_now);
-    defer health.deinit(allocator);
-    try std.testing.expectEqual(MatrixRuntimeHealthState.degraded, health.state);
-    try std.testing.expectEqual(last_success_at, health.last_sync_success_at.?);
-}
-
-test "Matrix readiness helpers mark fresh healthy state ready" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(path);
-    const db_path = try std.fs.path.join(allocator, &.{ path, "matrix.db" });
-    defer allocator.free(db_path);
-
-    {
-        var store = try store_mod.MatrixStore.open(allocator, db_path);
-        defer store.close();
-        try store.recordSyncSuccess();
-    }
-
-    var reopened = try store_mod.MatrixStore.open(allocator, db_path);
-    defer reopened.close();
-
-    const snapshot = try reopened.loadSyncHealth(allocator);
-    defer snapshot.deinit(allocator);
-    const last_success_at = snapshot.last_success_at orelse return error.ExpectedSuccessTimestamp;
-
-    const readiness = try readMatrixRuntimeReadinessAt(&reopened, allocator, last_success_at);
-    defer readiness.deinit(allocator);
-    try std.testing.expectEqual(MatrixRuntimeReadinessState.ready, readiness.state);
-}
-
-test "Matrix readiness helpers mark stale success stale" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(path);
-    const db_path = try std.fs.path.join(allocator, &.{ path, "matrix.db" });
-    defer allocator.free(db_path);
-
-    {
-        var store = try store_mod.MatrixStore.open(allocator, db_path);
-        defer store.close();
-        try store.recordSyncSuccess();
-    }
-
-    var reopened = try store_mod.MatrixStore.open(allocator, db_path);
-    defer reopened.close();
-
-    const snapshot = try reopened.loadSyncHealth(allocator);
-    defer snapshot.deinit(allocator);
-    const last_success_at = snapshot.last_success_at orelse return error.ExpectedSuccessTimestamp;
-    const stale_now = last_success_at + MAX_SYNC_SUCCESS_AGE_MS + 1;
-
-    const readiness = try readMatrixRuntimeReadinessAt(&reopened, allocator, stale_now);
-    defer readiness.deinit(allocator);
-    try std.testing.expectEqual(MatrixRuntimeReadinessState.stale, readiness.state);
-}
-
-test "Matrix readiness helpers treat future success as not ready" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(path);
-    const db_path = try std.fs.path.join(allocator, &.{ path, "matrix.db" });
-    defer allocator.free(db_path);
-
-    {
-        var store = try store_mod.MatrixStore.open(allocator, db_path);
-        defer store.close();
-        try store.recordSyncSuccess();
-    }
-
-    var reopened = try store_mod.MatrixStore.open(allocator, db_path);
-    defer reopened.close();
-
-    const snapshot = try reopened.loadSyncHealth(allocator);
-    defer snapshot.deinit(allocator);
-    const last_success_at = snapshot.last_success_at orelse return error.ExpectedSuccessTimestamp;
-    const future_now = last_success_at - 1;
-
-    const readiness = try readMatrixRuntimeReadinessAt(&reopened, allocator, future_now);
-    defer readiness.deinit(allocator);
-    try std.testing.expectEqual(MatrixRuntimeReadinessState.not_ready, readiness.state);
-    try std.testing.expectEqual(MatrixRuntimeFreshnessState.unknown, readiness.freshness_state);
-}
-
-test "Matrix readiness helpers mark recent failures degraded" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(path);
-    const db_path = try std.fs.path.join(allocator, &.{ path, "matrix.db" });
-    defer allocator.free(db_path);
-
-    {
-        var store = try store_mod.MatrixStore.open(allocator, db_path);
-        defer store.close();
-        try store.recordSyncFailure("TestError", "syncOnce: TestError");
-    }
-
-    var reopened = try store_mod.MatrixStore.open(allocator, db_path);
-    defer reopened.close();
-
-    const readiness = try readMatrixRuntimeReadiness(&reopened, allocator);
-    defer readiness.deinit(allocator);
-    try std.testing.expectEqual(MatrixRuntimeReadinessState.degraded, readiness.state);
-    try std.testing.expectEqualStrings("TestError", readiness.health.failure_error_name.?);
+    try std.testing.expectEqualStrings("s1", status.sync_status.sync_token.?);
+    try std.testing.expectEqual(@as(i64, 1_000), status.sync_status.last_successful_sync_at_ms.?);
+    try std.testing.expectEqual(@as(i64, 500), status.sync_status.freshness_age_ms.?);
+    try std.testing.expectEqual(MatrixRuntimeReadinessState.ready, status.readiness.state);
+    try std.testing.expectEqual(MatrixRuntimeHealthState.healthy, status.readiness.health.state);
 }

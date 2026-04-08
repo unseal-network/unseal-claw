@@ -3,6 +3,7 @@ const entry = @import("entry.zig");
 
 comptime {
     _ = @import("daemon_key_manager_integration_test.zig");
+    _ = @import("runtime/read.zig");
 }
 
 pub fn main() !void {
