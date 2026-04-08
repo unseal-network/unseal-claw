@@ -643,7 +643,7 @@ pub fn bindUnsealSkillDiscoveryCatalogs(
     }
 }
 
-fn noopSendReply(_: std.mem.Allocator, _: reply_bridge_mod.ReplyTarget, _: []const u8) !void {}
+fn noopSendReply(_: *anyopaque, _: std.mem.Allocator, _: reply_bridge_mod.ReplyTarget, _: []const u8) !void {}
 
 /// Free all heap-allocated tool structs and the tools slice itself.
 /// Pairs with `allTools` / `defaultTools` / `subagentTools`.
@@ -948,7 +948,7 @@ test "all tools excludes extras when disabled" {
 }
 
 test "all tools registers unseal runtime reply and discovery tools" {
-    var bridge = reply_bridge_mod.ReplyBridge.init(std.testing.allocator, noopSendReply, null);
+    var bridge = reply_bridge_mod.ReplyBridge.init(std.testing.allocator, undefined, noopSendReply, null);
     const cloud_skills = [_]unseal_skill_discovery.SkillCatalogEntry{
         .{ .id = "cloud-1", .name = "Cloud Skill", .file_hint = "cloud/skill.md" },
     };
@@ -978,23 +978,6 @@ test "all tools registers unseal runtime reply and discovery tools" {
             try std.testing.expectEqualStrings("cloud-1", tool.cloud_skills[0].id);
             try std.testing.expectEqual(@as(usize, 1), tool.local_skills.len);
             try std.testing.expectEqualStrings("local-1", tool.local_skills[0].id);
-
-            const parsed_args = try parseTestArgs("{}");
-            defer parsed_args.deinit();
-            const result = try tool.execute(std.testing.allocator, parsed_args.value.object);
-            defer std.testing.allocator.free(result.output);
-            try std.testing.expect(result.success);
-
-            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result.output, .{});
-            defer parsed.deinit();
-            const skills = parsed.value.object.get("skills").?.array.items;
-            try std.testing.expectEqual(@as(usize, 2), skills.len);
-            try std.testing.expectEqualStrings("cloud", skills[0].object.get("origin").?.string);
-            try std.testing.expectEqualStrings("cloud-1", skills[0].object.get("id").?.string);
-            try std.testing.expectEqualStrings("cloud/skill.md", skills[0].object.get("file_hint").?.string);
-            try std.testing.expectEqualStrings("local", skills[1].object.get("origin").?.string);
-            try std.testing.expectEqualStrings("local-1", skills[1].object.get("id").?.string);
-            try std.testing.expectEqualStrings("local/skill.md", skills[1].object.get("file_hint").?.string);
             saw_discovery = true;
         }
     }

@@ -206,11 +206,13 @@ pub const StorageStsTokenRequest = struct {
 
 pub const SkillClient = struct {
     allocator: std.mem.Allocator,
+    transport_ctx: *anyopaque,
     send_request: SendRequestFn,
 
-    pub fn init(allocator: std.mem.Allocator, send_request: SendRequestFn) SkillClient {
+    pub fn init(allocator: std.mem.Allocator, transport_ctx: *anyopaque, send_request: SendRequestFn) SkillClient {
         return .{
             .allocator = allocator,
+            .transport_ctx = transport_ctx,
             .send_request = send_request,
         };
     }
@@ -477,7 +479,7 @@ pub const SkillClient = struct {
         const path = try buildEncodedPath(self.allocator, &.{ "/chatbot/v1/agents/", agent_id, "/available-skills" });
         defer self.allocator.free(path);
 
-        const response_body = try self.send_request(self.allocator, "GET", path, null);
+        const response_body = try self.send_request(self.transport_ctx, self.allocator, "GET", path, null);
         defer self.allocator.free(response_body);
         return self.parseSkillList(response_body, true);
     }
@@ -486,7 +488,7 @@ pub const SkillClient = struct {
         const path = try buildEncodedPath(self.allocator, &.{ "/chatbot/v1/skills/", skill_id });
         defer self.allocator.free(path);
 
-        const response_body = try self.send_request(self.allocator, "GET", path, null);
+        const response_body = try self.send_request(self.transport_ctx, self.allocator, "GET", path, null);
         defer self.allocator.free(response_body);
         return self.parseSkillDetail(response_body);
     }
@@ -495,7 +497,7 @@ pub const SkillClient = struct {
         const body_json = try self.buildStorageStsTokenBody(request);
         defer self.allocator.free(body_json);
 
-        const response_body = try self.send_request(self.allocator, "POST", "/chatbot/v1/storage/sts_token", body_json);
+        const response_body = try self.send_request(self.transport_ctx, self.allocator, "POST", "/chatbot/v1/storage/sts_token", body_json);
         defer self.allocator.free(response_body);
         return self.parseStorageStsToken(response_body);
     }
@@ -518,7 +520,7 @@ const CaptureState = struct {
 
 var capture_state: ?*CaptureState = null;
 
-fn captureTransport(allocator: std.mem.Allocator, method: []const u8, path: []const u8, body_json: ?[]const u8) ![]u8 {
+fn captureTransport(_: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body_json: ?[]const u8) ![]u8 {
     const state = capture_state orelse return error.MissingCaptureState;
     if (state.method) |value| state.allocator.free(value);
     if (state.url) |value| state.allocator.free(value);
@@ -540,7 +542,7 @@ test "SkillClient lists agent available skills with download refs" {
     capture_state = &state;
     defer capture_state = null;
 
-    var skill_client = SkillClient.init(testing.allocator, captureTransport);
+    var skill_client = SkillClient.init(testing.allocator, undefined, captureTransport);
 
     var response = try skill_client.listAgentAvailableSkills("@agent:hs");
     defer response.deinit(testing.allocator);
@@ -563,7 +565,7 @@ test "SkillClient gets skill detail and download refs" {
     capture_state = &state;
     defer capture_state = null;
 
-    var skill_client = SkillClient.init(testing.allocator, captureTransport);
+    var skill_client = SkillClient.init(testing.allocator, undefined, captureTransport);
 
     var response = try skill_client.getSkill("skill-2");
     defer response.deinit(testing.allocator);
@@ -589,7 +591,7 @@ test "SkillClient parses storage sts token surface" {
     capture_state = &state;
     defer capture_state = null;
 
-    var skill_client = SkillClient.init(testing.allocator, captureTransport);
+    var skill_client = SkillClient.init(testing.allocator, undefined, captureTransport);
 
     const actions = [_][]const u8{ "get-object", "put-object" };
     var response = try skill_client.getStorageStsToken(.{
@@ -615,14 +617,14 @@ test "SkillClient parseSkillRecord rejects malformed s3Keys entries" {
     , .{});
     defer parsed.deinit();
 
-    var skill_client = SkillClient.init(testing.allocator, captureTransport);
+    var skill_client = SkillClient.init(testing.allocator, undefined, captureTransport);
     // Regression: malformed s3Keys must unwind previously duplicated fields.
     try testing.expectError(error.InvalidSkillResponse, skill_client.parseSkillRecord(parsed.value.object, true));
 }
 
 test "SkillClient parseSkillDetail rejects malformed download refs" {
     const testing = std.testing;
-    var skill_client = SkillClient.init(testing.allocator, captureTransport);
+    var skill_client = SkillClient.init(testing.allocator, undefined, captureTransport);
 
     // Regression: malformed presignedUrls must release the already parsed skill.
     try testing.expectError(error.InvalidSkillResponse, skill_client.parseSkillDetail(
@@ -632,7 +634,7 @@ test "SkillClient parseSkillDetail rejects malformed download refs" {
 
 test "SkillClient parseStorageStsToken rejects malformed s3 config" {
     const testing = std.testing;
-    var skill_client = SkillClient.init(testing.allocator, captureTransport);
+    var skill_client = SkillClient.init(testing.allocator, undefined, captureTransport);
 
     // Regression: malformed s3Config fields must free partially parsed STS strings.
     try testing.expectError(error.InvalidStorageStsTokenResponse, skill_client.parseStorageStsToken(

@@ -109,6 +109,21 @@ pub fn parseTaskExecuteContent(allocator: std.mem.Allocator, json: []const u8) !
     };
 }
 
+// ---------------------------------------------------------------------------
+// Outbound: context.request (Device → Cloud Agent)
+// ---------------------------------------------------------------------------
+
+pub fn serializeContextRequest(allocator: std.mem.Allocator, reason: ?[]const u8) ![]u8 {
+    if (reason) |value| {
+        return std.fmt.allocPrint(
+            allocator,
+            "{{\"msgtype\":\"context.request\",\"content\":{{\"reason\":{f}}}}}",
+            .{std.json.fmt(value, .{})},
+        );
+    }
+    return allocator.dupe(u8, "{\"msgtype\":\"context.request\",\"content\":{}}");
+}
+
 pub const StsCredentials = struct {
     access_key_id: []u8,
     secret_access_key: []u8,
@@ -695,4 +710,15 @@ test "serializeTaskProgress rejects percent above protocol range" {
         .percent = 101,
         .message = null,
     }));
+}
+
+test "serializeContextRequest emits nested context.request payload" {
+    const testing = std.testing;
+    const with_reason = try serializeContextRequest(testing.allocator, "initial");
+    defer testing.allocator.free(with_reason);
+    try testing.expect(std.mem.indexOf(u8, with_reason, "\"reason\":\"initial\"") != null);
+
+    const without_reason = try serializeContextRequest(testing.allocator, null);
+    defer testing.allocator.free(without_reason);
+    try testing.expectEqualStrings("{\"msgtype\":\"context.request\",\"content\":{}}", without_reason);
 }

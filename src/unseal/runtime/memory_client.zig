@@ -45,6 +45,7 @@ fn buildEncodedPath(allocator: std.mem.Allocator, parts: []const []const u8) ![]
 }
 
 pub const SendRequestFn = *const fn (
+    ctx: *anyopaque,
     allocator: std.mem.Allocator,
     method: []const u8,
     path: []const u8,
@@ -70,11 +71,13 @@ pub const WorkingMemoryUpdateResult = struct {
 
 pub const MemoryClient = struct {
     allocator: std.mem.Allocator,
+    transport_ctx: *anyopaque,
     send_request: SendRequestFn,
 
-    pub fn init(allocator: std.mem.Allocator, send_request: SendRequestFn) MemoryClient {
+    pub fn init(allocator: std.mem.Allocator, transport_ctx: *anyopaque, send_request: SendRequestFn) MemoryClient {
         return .{
             .allocator = allocator,
+            .transport_ctx = transport_ctx,
             .send_request = send_request,
         };
     }
@@ -122,7 +125,7 @@ pub const MemoryClient = struct {
         const path = try buildEncodedPath(self.allocator, &.{ "/chatbot/v1/agents/", agent_id, "/working-memory" });
         defer self.allocator.free(path);
 
-        const response_body = try self.send_request(self.allocator, "GET", path, null);
+        const response_body = try self.send_request(self.transport_ctx, self.allocator, "GET", path, null);
         defer self.allocator.free(response_body);
         return self.parseWorkingMemoryDocument(response_body);
     }
@@ -138,7 +141,7 @@ pub const MemoryClient = struct {
         const path = try buildEncodedPath(self.allocator, &.{ "/chatbot/v1/agents/", agent_id, "/working-memory" });
         defer self.allocator.free(path);
 
-        const response_body = try self.send_request(self.allocator, "PUT", path, body_json);
+        const response_body = try self.send_request(self.transport_ctx, self.allocator, "PUT", path, body_json);
         defer self.allocator.free(response_body);
         return self.parseWorkingMemoryUpdateResult(response_body);
     }
@@ -147,7 +150,7 @@ pub const MemoryClient = struct {
         const path = try buildEncodedPath(self.allocator, &.{ "/chatbot/v1/rooms/", room_id, "/working-memory" });
         defer self.allocator.free(path);
 
-        const response_body = try self.send_request(self.allocator, "GET", path, null);
+        const response_body = try self.send_request(self.transport_ctx, self.allocator, "GET", path, null);
         defer self.allocator.free(response_body);
         return self.parseWorkingMemoryDocument(response_body);
     }
@@ -163,7 +166,7 @@ pub const MemoryClient = struct {
         const path = try buildEncodedPath(self.allocator, &.{ "/chatbot/v1/rooms/", room_id, "/working-memory" });
         defer self.allocator.free(path);
 
-        const response_body = try self.send_request(self.allocator, "PUT", path, body_json);
+        const response_body = try self.send_request(self.transport_ctx, self.allocator, "PUT", path, body_json);
         defer self.allocator.free(response_body);
         return self.parseWorkingMemoryUpdateResult(response_body);
     }
@@ -186,7 +189,7 @@ const CaptureState = struct {
 
 var capture_state: ?*CaptureState = null;
 
-fn captureTransport(allocator: std.mem.Allocator, method: []const u8, path: []const u8, body_json: ?[]const u8) ![]u8 {
+fn captureTransport(_: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body_json: ?[]const u8) ![]u8 {
     const state = capture_state orelse return error.MissingCaptureState;
     if (state.method) |value| state.allocator.free(value);
     if (state.url) |value| state.allocator.free(value);
@@ -208,7 +211,7 @@ test "MemoryClient routes and parses agent working memory" {
     capture_state = &state;
     defer capture_state = null;
 
-    var memory_client = MemoryClient.init(testing.allocator, captureTransport);
+    var memory_client = MemoryClient.init(testing.allocator, undefined, captureTransport);
 
     var document = try memory_client.getAgentWorkingMemory("@agent:hs");
     defer document.deinit(testing.allocator);
@@ -228,7 +231,7 @@ test "MemoryClient updates agent working memory with typed JSON body" {
     capture_state = &state;
     defer capture_state = null;
 
-    var memory_client = MemoryClient.init(testing.allocator, captureTransport);
+    var memory_client = MemoryClient.init(testing.allocator, undefined, captureTransport);
 
     const result = try memory_client.updateAgentWorkingMemory("@agent:hs", .{ .working_memory = "agent note" });
     try testing.expect(result.success);
@@ -247,7 +250,7 @@ test "MemoryClient routes and parses room working memory" {
     capture_state = &state;
     defer capture_state = null;
 
-    var memory_client = MemoryClient.init(testing.allocator, captureTransport);
+    var memory_client = MemoryClient.init(testing.allocator, undefined, captureTransport);
 
     var document = try memory_client.getRoomWorkingMemory("!room:hs");
     defer document.deinit(testing.allocator);
@@ -267,7 +270,7 @@ test "MemoryClient updates room working memory with typed JSON body" {
     capture_state = &state;
     defer capture_state = null;
 
-    var memory_client = MemoryClient.init(testing.allocator, captureTransport);
+    var memory_client = MemoryClient.init(testing.allocator, undefined, captureTransport);
 
     const result = try memory_client.updateRoomWorkingMemory("!room:hs", .{ .working_memory = "room note" });
     try testing.expect(result.success);
@@ -286,7 +289,7 @@ test "MemoryClient reports explicit errors for malformed responses" {
     capture_state = &state;
     defer capture_state = null;
 
-    var memory_client = MemoryClient.init(testing.allocator, captureTransport);
+    var memory_client = MemoryClient.init(testing.allocator, undefined, captureTransport);
 
     try testing.expectError(error.InvalidWorkingMemoryResponse, memory_client.getRoomWorkingMemory("!room:hs"));
 }

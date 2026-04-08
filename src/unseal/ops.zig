@@ -112,26 +112,29 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
 }
 
 fn writeJoinedRooms(writer: anytype, rooms: []const store_mod.RoomRow) !void {
+    var out = writer;
     for (rooms) |room| {
-        try writer.print("{s}", .{room.room_id});
-        if (room.name) |value| try writer.print("\t{s}", .{value});
-        if (room.encryption_algorithm) |value| try writer.print("\t{s}", .{value});
-        try writer.writeByte('\n');
+        try out.print("{s}", .{room.room_id});
+        if (room.name) |value| try out.print("\t{s}", .{value});
+        if (room.encryption_algorithm) |value| try out.print("\t{s}", .{value});
+        try out.writeByte('\n');
     }
 }
 
 fn writeRoomMembers(writer: anytype, rows: []const store_mod.RoomMemberRow) !void {
+    var out = writer;
     for (rows) |row| {
-        try writer.print("{s}\t{s}", .{ row.user_id, row.membership });
-        if (row.display_name) |value| try writer.print("\t{s}", .{value});
-        try writer.writeByte('\n');
+        try out.print("{s}\t{s}", .{ row.user_id, row.membership });
+        if (row.display_name) |value| try out.print("\t{s}", .{value});
+        try out.writeByte('\n');
     }
 }
 
 fn writeRoomHistory(writer: anytype, events: []const store_mod.StoredEvent) !void {
+    var out = writer;
     for (events) |event| {
         const payload = event.decrypted_json orelse event.content_json;
-        try writer.print("{d}\t{s}\t{s}\t{s}\n", .{
+        try out.print("{d}\t{s}\t{s}\t{s}\n", .{
             event.origin_server_ts,
             event.event_id,
             event.sender,
@@ -141,25 +144,26 @@ fn writeRoomHistory(writer: anytype, events: []const store_mod.StoredEvent) !voi
 }
 
 fn writeRuntimeHealth(writer: anytype, health: runtime_read_mod.MatrixRuntimeHealth) !void {
+    var out = writer;
     const status = switch (health.state) {
         .unknown => "unknown",
         .healthy => "healthy",
         .degraded => "degraded",
     };
-    try writer.print("status: {s}\n", .{status});
+    try out.print("status: {s}\n", .{status});
     if (health.last_sync_success_at) |value| {
-        try writer.print("last_sync_success_at: {d}\n", .{value});
+        try out.print("last_sync_success_at: {d}\n", .{value});
     }
     if (health.last_sync_failure_at) |value| {
-        try writer.print("last_sync_failure_at: {d}\n", .{value});
+        try out.print("last_sync_failure_at: {d}\n", .{value});
     }
     if (health.failure_error_name) |value| {
-        try writer.print("last_sync_failure_error_name: {s}\n", .{value});
+        try out.print("last_sync_failure_error_name: {s}\n", .{value});
     }
     if (health.failure_error_message) |value| {
-        try writer.print("last_sync_failure_error_message: {s}\n", .{value});
+        try out.print("last_sync_failure_error_message: {s}\n", .{value});
     }
-    try writer.print("consecutive_sync_failures: {d}\n", .{health.consecutive_sync_failures});
+    try out.print("consecutive_sync_failures: {d}\n", .{health.consecutive_sync_failures});
 }
 
 fn renderRuntimeHealthForCredentialsPath(

@@ -124,7 +124,7 @@ const CaptureState = struct {
 
 var send_capture_state: ?*CaptureState = null;
 
-fn captureSendReply(allocator: std.mem.Allocator, target: reply_bridge_mod.ReplyTarget, message_json: []const u8) !void {
+fn captureSendReply(_: *anyopaque, allocator: std.mem.Allocator, target: reply_bridge_mod.ReplyTarget, message_json: []const u8) !void {
     const state = send_capture_state orelse return error.MissingCaptureState;
     state.target = target;
     if (state.message_json) |value| state.allocator.free(value);
@@ -158,7 +158,7 @@ test "unseal_a2d_reply sends task.progress through the bridge" {
     send_capture_state = &state;
     defer send_capture_state = null;
 
-    var bridge = reply_bridge_mod.ReplyBridge.init(testing.allocator, captureSendReply, null);
+    var bridge = reply_bridge_mod.ReplyBridge.init(testing.allocator, undefined, captureSendReply, null);
     var tool = UnsealA2DReplyTool{ .reply_bridge = &bridge };
 
     const parsed = try root.parseTestArgs(
@@ -189,7 +189,7 @@ test "unseal_a2d_reply sends task.result with structured payload" {
     send_capture_state = &state;
     defer send_capture_state = null;
 
-    var bridge = reply_bridge_mod.ReplyBridge.init(testing.allocator, captureSendReply, null);
+    var bridge = reply_bridge_mod.ReplyBridge.init(testing.allocator, undefined, captureSendReply, null);
     var tool = UnsealA2DReplyTool{ .reply_bridge = &bridge };
 
     const parsed = try root.parseTestArgs(

@@ -244,6 +244,10 @@ pub const UnsealApiClient = struct {
         return self.requestEncodedPath("PUT", &.{ "/chatbot/v1/rooms/", room_id, "/working-memory" }, body_json);
     }
 
+    pub fn requestPath(self: *UnsealApiClient, method: []const u8, path: []const u8, body_json: ?[]const u8) ![]u8 {
+        return self.request(method, path, body_json, if (body_json != null) JSON_CONTENT_TYPE else null);
+    }
+
     fn requestJson(self: *UnsealApiClient, method: []const u8, path: []const u8, body_json: ?[]const u8) ![]u8 {
         return self.request(method, path, body_json, if (body_json != null) JSON_CONTENT_TYPE else null);
     }
