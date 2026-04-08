@@ -118,21 +118,12 @@ pub fn parseCli(allocator: std.mem.Allocator, args: []const []const u8) !ParsedC
         const limit = if (parsed.args.len == 2) try std.fmt.parseInt(u32, parsed.args[1], 10) else 20;
         return .{ .command = .{ .history = .{ .room_id = parsed.args[0], .limit = limit } }, .output_mode = parsed.output_mode };
     }
-    if (std.mem.eql(u8, cmd, "send-room-raw") or std.mem.eql(u8, cmd, "send-room")) {
+    if (std.mem.eql(u8, cmd, "send-room-raw")) {
         if (args.len != 4) return error.InvalidArguments;
         return .{ .command = .{ .send_room = .{
             .room_id = args[1],
             .event_type = args[2],
             .content_json = args[3],
-        } } };
-    }
-    if (std.mem.eql(u8, cmd, "send-to-device")) {
-        if (args.len != 5) return error.InvalidArguments;
-        return .{ .command = .{ .send_to_device = .{
-            .target_user_id = args[1],
-            .target_device_id = if (std.mem.eql(u8, args[2], "*")) null else args[2],
-            .event_type = args[3],
-            .content_json = args[4],
         } } };
     }
     if (std.mem.eql(u8, cmd, "send-to-device-raw")) {
@@ -726,28 +717,28 @@ test "parseCli parses runtime-health with no arguments" {
     }
 }
 
-test "parseCli parses targeted send-to-device and raw variant" {
-    var targeted = try parseCli(std.testing.allocator, &.{
+test "parseCli rejects legacy send-to-device command name" {
+    // Regression: Task 3 requires explicit raw/debug naming for low-level device sends.
+    try std.testing.expectError(error.UnknownCommand, parseCli(std.testing.allocator, &.{
         "send-to-device",
         "@cloud-bot:hs.example",
         "CLOUDDEV",
         events_mod.EVENT_A2D,
         "{\"msgtype\":\"context.request\",\"content\":{}}",
-    });
-    defer targeted.deinit(std.testing.allocator);
-    switch (targeted.command) {
-        .send_to_device => |send_to_device| {
-            try std.testing.expectEqualStrings("@cloud-bot:hs.example", send_to_device.target_user_id);
-            try std.testing.expectEqualStrings("CLOUDDEV", send_to_device.target_device_id.?);
-            try std.testing.expectEqualStrings(events_mod.EVENT_A2D, send_to_device.event_type);
-            try std.testing.expectEqualStrings(
-                "{\"msgtype\":\"context.request\",\"content\":{}}",
-                send_to_device.content_json,
-            );
-        },
-        else => return error.UnexpectedCommand,
-    }
+    }));
+}
 
+test "parseCli rejects legacy send-room command name" {
+    // Regression: Task 3 removes the legacy room-send alias from the public CLI surface.
+    try std.testing.expectError(error.UnknownCommand, parseCli(std.testing.allocator, &.{
+        "send-room",
+        "!room:hs",
+        "m.room.message",
+        "{\"body\":\"hello\"}",
+    }));
+}
+
+test "parseCli parses explicit raw send-to-device variant" {
     var raw = try parseCli(std.testing.allocator, &.{
         "send-to-device-raw",
         "m.room.encrypted",
