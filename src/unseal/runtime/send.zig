@@ -9,6 +9,8 @@ const ops_models_mod = @import("ops_models.zig");
 const store_mod = @import("../matrix/store.zig");
 const a2d_mod = @import("../protocol/a2d.zig");
 
+const log = std.log.scoped(.unseal_send);
+
 var next_txn_nonce: u64 = 0;
 
 const TempStoreFixture = struct {
@@ -283,6 +285,27 @@ pub fn sendDirectMessage(
         content_json,
         txn_id,
     );
+    errdefer allocator.free(event_id);
+
+    // Persist the locally-sent event immediately so callers that poll the
+    // profile-scoped store can anchor subsequent replies against a concrete
+    // event instead of only using timestamps.
+    // NOTE: No unit test for this warning path. Simulating a local DB write
+    // failure after a successful remote Matrix send would require a faulting
+    // MatrixStore seam that the current runtime does not expose. This branch is
+    // covered by manual reasoning and keeps remote-send success from turning
+    // into a user-visible failure when only the local anchor persistence fails.
+    store.insertRoomEvent(
+        event_id,
+        route.room_id,
+        sender_user_id,
+        "m.room.message",
+        content_json,
+        content_json,
+        std.time.milliTimestamp(),
+    ) catch |err| {
+        log.warn("failed to persist local direct-message anchor after send: {}", .{err});
+    };
 
     return buildSendResult(
         allocator,

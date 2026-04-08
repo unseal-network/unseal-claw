@@ -741,6 +741,14 @@ pub const MatrixDaemon = struct {
     }
 
     pub fn syncOnce(self: *MatrixDaemon, allocator: std.mem.Allocator) !void {
+        return self.syncOnceWithTimeout(allocator, 30_000);
+    }
+
+    pub fn syncOnceWithTimeout(
+        self: *MatrixDaemon,
+        allocator: std.mem.Allocator,
+        timeout_ms: u32,
+    ) !void {
         var pending_dispatches: std.ArrayListUnmanaged(PendingDispatch) = .empty;
         defer {
             for (pending_dispatches.items) |pending| pending.deinit(allocator);
@@ -750,7 +758,7 @@ pub const MatrixDaemon = struct {
         const since = try self.store.getSyncToken(allocator);
         defer if (since) |token| allocator.free(token);
 
-        var sync_result = try self.client.sync(since, 30_000);
+        var sync_result = try self.client.sync(since, timeout_ms);
         defer sync_result.deinit(self.client.allocator);
 
         try self.collectToDeviceDispatches(

@@ -415,6 +415,10 @@ pub const MatrixRuntimeSession = struct {
         return &self.runtime.client;
     }
 
+    pub fn store(self: *MatrixRuntimeSession) *store_mod.MatrixStore {
+        return &self.runtime.store;
+    }
+
     pub fn deinit(self: *MatrixRuntimeSession) void {
         if (self.daemon_thread) |thread| {
             self.runtime.daemon.stop();

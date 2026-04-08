@@ -133,6 +133,7 @@ pub fn buildMemberSummary(
 }
 
 pub const HistoryEvent = struct {
+    event_order: i64 = 0,
     room_id: []u8,
     event_id: []u8,
     sender: []u8,
@@ -158,6 +159,7 @@ pub const HistoryEvent = struct {
 };
 
 pub const HistoryEventInput = struct {
+    event_order: i64 = 0,
     room_id: []const u8,
     event_id: []const u8,
     sender: []const u8,
@@ -199,6 +201,7 @@ pub fn buildHistoryEvent(
     errdefer allocator.free(normalized_content_json);
 
     return .{
+        .event_order = input.event_order,
         .room_id = room_id,
         .event_id = event_id,
         .sender = sender,

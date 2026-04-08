@@ -41,8 +41,8 @@ The new command must also respect the existing unseal boundary:
     verified A2D before executing.
 
 - Decision: online mode uses Matrix DM explicitly.
-  - The command resolves a DM room, sends the message, and returns a structured
-    result with the room identity.
+  - The command resolves a DM room, sends the message, and returns the
+    assistant response together with the room identity.
   - This keeps Matrix transport visible and intentional when users ask for it.
 
 - Decision: single-turn output is mode-specific but format-stable.
@@ -61,6 +61,18 @@ The new command must also respect the existing unseal boundary:
     define durable transcript storage.
   - That keeps local mode aligned with the runtime-lease model and avoids
     broadening persistence scope.
+
+- Decision: `--message` is a single-turn command path.
+  - It sends one user message, waits for one assistant response, prints that
+    response, and exits.
+  - Without `--message`, the command stays in an interactive REPL until the
+    user exits in local mode.
+
+- Decision: successful turns always surface assistant-visible output.
+  - Both local and online modes print the assistant response for each
+    successful turn.
+  - Online mode adds structured room metadata to the same success result so
+    callers can identify the Matrix DM context that was used.
 
 ## Risks / Trade-offs
 
