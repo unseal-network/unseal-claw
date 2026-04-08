@@ -107,6 +107,12 @@ test "DeviceRuntimeHost emits lease mismatch and duplicate replay host coverage 
 
     try expectBridgedTestPasses("DeviceRuntimeHost emits task.accepted then task.result for task.execute");
     try expectBridgedTestPasses("DeviceRuntimeHost emits tool.accepted then tool.result for tool.execute");
+    try expectBridgedTestPasses("DeviceRuntimeHost replies to capability.list with direct-callable tools");
+    try expectBridgedTestPasses("DeviceRuntimeHost replies to capability.describe for a known tool");
+    try expectBridgedTestPasses("DeviceRuntimeHost replies to capability.list with visible skills when requested");
+    try expectBridgedTestPasses("DeviceRuntimeHost replies to capability.describe for a visible skill");
+    try expectBridgedTestPasses("DeviceRuntimeHost invalidates active lease on context.invalidate");
+    try expectBridgedTestPasses("tool.execute unseal_a2d_reply can emit task.progress before returning tool.result");
     try expectBridgedTestPasses("DeviceRuntimeHost rejects execution lease mismatch with protocol error");
     try expectBridgedTestPasses("DeviceRuntimeHost replays terminal reply for duplicate task.execute request");
 }

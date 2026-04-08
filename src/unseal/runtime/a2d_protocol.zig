@@ -28,6 +28,14 @@ fn dupeOptionalString(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
     return null;
 }
 
+fn parseOptionalBoolField(obj: std.json.ObjectMap, key: []const u8) !?bool {
+    const value = obj.get(key) orelse return null;
+    return switch (value) {
+        .bool => |b| b,
+        else => return error.InvalidBoolField,
+    };
+}
+
 fn hashJsonId(allocator: std.mem.Allocator, json: []const u8) ![]u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(json, &digest, .{});
@@ -148,15 +156,44 @@ pub fn parseTaskExecuteContent(allocator: std.mem.Allocator, json: []const u8) !
 // Outbound: context.request (Device → Cloud Agent)
 // ---------------------------------------------------------------------------
 
-pub fn serializeContextRequest(allocator: std.mem.Allocator, reason: ?[]const u8) ![]u8 {
-    if (reason) |value| {
-        return std.fmt.allocPrint(
-            allocator,
-            "{{\"msgtype\":\"context.request\",\"content\":{{\"reason\":{f}}}}}",
-            .{std.json.fmt(value, .{})},
-        );
+pub const ContextRequestContent = struct {
+    meta: MessageMetaView,
+    reason: ?[]const u8 = null,
+    known_lease_id: ?[]const u8 = null,
+    want_memory_sync: ?bool = null,
+    want_skill_index: ?bool = null,
+};
+
+pub fn serializeContextRequest(allocator: std.mem.Allocator, content: ContextRequestContent) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    const writer = buf.writer(allocator);
+
+    try writeEnvelopePrefix(writer, "context.request", content.meta);
+    try writer.writeAll(",\"content\":{");
+
+    var wrote_field = false;
+    if (content.reason) |value| {
+        try writer.print("\"reason\":{f}", .{std.json.fmt(value, .{})});
+        wrote_field = true;
     }
-    return allocator.dupe(u8, "{\"msgtype\":\"context.request\",\"content\":{}}");
+    if (content.known_lease_id) |value| {
+        if (wrote_field) try writer.writeAll(",");
+        try writer.print("\"known_lease_id\":{f}", .{std.json.fmt(value, .{})});
+        wrote_field = true;
+    }
+    if (content.want_memory_sync) |value| {
+        if (wrote_field) try writer.writeAll(",");
+        try writer.print("\"want_memory_sync\":{}", .{value});
+        wrote_field = true;
+    }
+    if (content.want_skill_index) |value| {
+        if (wrote_field) try writer.writeAll(",");
+        try writer.print("\"want_skill_index\":{}", .{value});
+    }
+
+    try writer.writeAll("}}");
+    return buf.toOwnedSlice(allocator);
 }
 
 pub const StsCredentials = struct {
@@ -560,6 +597,82 @@ pub const ToolResultContent = struct {
     error_message: ?[]const u8 = null,
 };
 
+pub const CapabilityKind = enum {
+    tool,
+    skill,
+    device,
+};
+
+pub const CapabilityDescriptor = struct {
+    name: []const u8,
+    kind: CapabilityKind,
+    summary: []const u8,
+    direct_callable: bool,
+    requires_agent: bool,
+    parameters_json: ?[]const u8 = null,
+};
+
+pub const CapabilityListResultContent = struct {
+    meta: MessageMetaView,
+    capabilities: []const CapabilityDescriptor,
+};
+
+pub const CapabilityDescribeResultContent = struct {
+    meta: MessageMetaView,
+    capability: CapabilityDescriptor,
+};
+
+pub const CapabilityDescribeRequestContent = struct {
+    name: []u8,
+
+    pub fn deinit(self: *CapabilityDescribeRequestContent, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        self.* = undefined;
+    }
+};
+
+pub const CapabilityListRequestContent = struct {
+    include_tools: bool = true,
+    include_skills: bool = false,
+    include_device_caps: bool = false,
+};
+
+pub const ContextInvalidateContent = struct {
+    lease_id: ?[]u8,
+    reason: ?[]u8,
+
+    pub fn deinit(self: *ContextInvalidateContent, allocator: std.mem.Allocator) void {
+        if (self.lease_id) |value| allocator.free(value);
+        if (self.reason) |value| allocator.free(value);
+        self.* = undefined;
+    }
+};
+
+fn capabilityKindString(kind: CapabilityKind) []const u8 {
+    return switch (kind) {
+        .tool => "tool",
+        .skill => "skill",
+        .device => "device",
+    };
+}
+
+fn writeCapabilityDescriptor(writer: anytype, descriptor: CapabilityDescriptor) !void {
+    try writer.print(
+        "{{\"name\":{f},\"kind\":{f},\"summary\":{f},\"direct_callable\":{},\"requires_agent\":{}",
+        .{
+            std.json.fmt(descriptor.name, .{}),
+            std.json.fmt(capabilityKindString(descriptor.kind), .{}),
+            std.json.fmt(descriptor.summary, .{}),
+            descriptor.direct_callable,
+            descriptor.requires_agent,
+        },
+    );
+    if (descriptor.parameters_json) |parameters_json| {
+        try writer.print(",\"parameters_json\":{f}", .{std.json.fmt(parameters_json, .{})});
+    }
+    try writer.writeAll("}");
+}
+
 pub fn serializeToolResult(allocator: std.mem.Allocator, content: ToolResultContent) ![]u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
@@ -589,6 +702,33 @@ pub fn serializeToolResult(allocator: std.mem.Allocator, content: ToolResultCont
     }
     try writer.writeAll("}}");
 
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn serializeCapabilityListResult(allocator: std.mem.Allocator, content: CapabilityListResultContent) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    const writer = buf.writer(allocator);
+
+    try writeEnvelopePrefix(writer, "capability.list.result", content.meta);
+    try writer.writeAll(",\"content\":{\"capabilities\":[");
+    for (content.capabilities, 0..) |descriptor, index| {
+        if (index != 0) try writer.writeAll(",");
+        try writeCapabilityDescriptor(writer, descriptor);
+    }
+    try writer.writeAll("]}}");
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn serializeCapabilityDescribeResult(allocator: std.mem.Allocator, content: CapabilityDescribeResultContent) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    const writer = buf.writer(allocator);
+
+    try writeEnvelopePrefix(writer, "capability.describe.result", content.meta);
+    try writer.writeAll(",\"content\":{\"capability\":");
+    try writeCapabilityDescriptor(writer, content.capability);
+    try writer.writeAll("}}");
     return buf.toOwnedSlice(allocator);
 }
 
@@ -647,6 +787,47 @@ pub fn serializeError(allocator: std.mem.Allocator, content: ErrorContent) ![]u8
     try writer.writeAll("}}");
 
     return buf.toOwnedSlice(allocator);
+}
+
+pub fn parseCapabilityDescribeContent(allocator: std.mem.Allocator, json: []const u8) !CapabilityDescribeRequestContent {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.InvalidCapabilityDescribeContent,
+    };
+    const name_raw = getStringField(obj, "name") orelse return error.MissingCapabilityName;
+    return .{ .name = try allocator.dupe(u8, name_raw) };
+}
+
+pub fn parseCapabilityListContent(allocator: std.mem.Allocator, json: []const u8) !CapabilityListRequestContent {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.InvalidCapabilityListContent,
+    };
+    return .{
+        .include_tools = (try parseOptionalBoolField(obj, "include_tools")) orelse true,
+        .include_skills = (try parseOptionalBoolField(obj, "include_skills")) orelse false,
+        .include_device_caps = (try parseOptionalBoolField(obj, "include_device_caps")) orelse false,
+    };
+}
+
+pub fn parseContextInvalidateContent(allocator: std.mem.Allocator, json: []const u8) !ContextInvalidateContent {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.InvalidContextInvalidateContent,
+    };
+    return .{
+        .lease_id = try dupeOptionalString(allocator, getStringField(obj, "lease_id") orelse getStringField(obj, "leaseId")),
+        .reason = try dupeOptionalString(allocator, getStringField(obj, "reason")),
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,6 +1185,64 @@ test "runtime a2d_protocol serializes tool.result v1 envelope" {
     try testing.expectEqualStrings("req-1", root.get("causation_id").?.string);
 }
 
+test "runtime a2d_protocol serializes capability.list.result v1 envelope" {
+    const testing = std.testing;
+    const json = try serializeCapabilityListResult(testing.allocator, .{
+        .meta = .{
+            .id = "reply-cap-list",
+            .agent_id = "@agent:hs",
+            .lease_id = null,
+            .ts = 1,
+            .attempt = 1,
+            .deadline_ms = null,
+            .reply_to = "req-cap-list",
+            .causation_id = "req-cap-list",
+        },
+        .capabilities = &.{
+            .{
+                .name = "shell",
+                .kind = .tool,
+                .summary = "Run shell commands",
+                .direct_callable = true,
+                .requires_agent = false,
+                .parameters_json = "{\"type\":\"object\"}",
+            },
+        },
+    });
+    defer testing.allocator.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try testing.expectEqualStrings("capability.list.result", root.get("msgtype").?.string);
+    const content = root.get("content").?.object;
+    const capabilities = content.get("capabilities").?.array.items;
+    try testing.expectEqual(@as(usize, 1), capabilities.len);
+    try testing.expectEqualStrings("shell", capabilities[0].object.get("name").?.string);
+}
+
+test "runtime a2d_protocol parses context.invalidate content" {
+    const testing = std.testing;
+    var content = try parseContextInvalidateContent(testing.allocator,
+        \\{"lease_id":"lease-1","reason":"rotated"}
+    );
+    defer content.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("lease-1", content.lease_id.?);
+    try testing.expectEqualStrings("rotated", content.reason.?);
+}
+
+test "runtime a2d_protocol parses capability.list content with skill visibility flags" {
+    const testing = std.testing;
+    const content = try parseCapabilityListContent(testing.allocator,
+        \\{"include_tools":true,"include_skills":true,"include_device_caps":false}
+    );
+
+    try testing.expect(content.include_tools);
+    try testing.expect(content.include_skills);
+    try testing.expect(!content.include_device_caps);
+}
+
 test "runtime a2d_protocol rejects fractional envelope metadata and missing v1 fields" {
     const testing = std.testing;
 
@@ -1200,13 +1439,44 @@ test "serializeTaskProgress rejects percent above protocol range" {
     }));
 }
 
-test "serializeContextRequest emits nested context.request payload" {
+test "serializeContextRequest emits v1 context.request envelope" {
     const testing = std.testing;
-    const with_reason = try serializeContextRequest(testing.allocator, "initial");
+    const with_reason = try serializeContextRequest(testing.allocator, .{
+        .meta = .{
+            .id = "ctx-1",
+            .agent_id = "@agent:hs",
+            .lease_id = null,
+            .reply_to = null,
+            .causation_id = null,
+            .ts = 1,
+            .attempt = 1,
+            .deadline_ms = null,
+        },
+        .reason = "initial",
+        .known_lease_id = "lease-1",
+    });
     defer testing.allocator.free(with_reason);
     try testing.expect(std.mem.indexOf(u8, with_reason, "\"reason\":\"initial\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_reason, "\"v\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, with_reason, "\"msgtype\":\"context.request\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_reason, "\"agent_id\":\"@agent:hs\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_reason, "\"known_lease_id\":\"lease-1\"") != null);
 
-    const without_reason = try serializeContextRequest(testing.allocator, null);
+    const without_reason = try serializeContextRequest(testing.allocator, .{
+        .meta = .{
+            .id = "ctx-2",
+            .agent_id = "@agent:hs",
+            .lease_id = null,
+            .reply_to = null,
+            .causation_id = null,
+            .ts = 2,
+            .attempt = 1,
+            .deadline_ms = null,
+        },
+    });
     defer testing.allocator.free(without_reason);
-    try testing.expectEqualStrings("{\"msgtype\":\"context.request\",\"content\":{}}", without_reason);
+    try testing.expectEqualStrings(
+        "{\"v\":1,\"msgtype\":\"context.request\",\"id\":\"ctx-2\",\"agent_id\":\"@agent:hs\",\"ts\":2,\"attempt\":1,\"content\":{}}",
+        without_reason,
+    );
 }

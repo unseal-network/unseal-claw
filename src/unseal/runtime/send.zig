@@ -7,7 +7,7 @@ const key_manager_mod = @import("../crypto/key_manager.zig");
 const olm_mod = @import("../crypto/olm.zig");
 const ops_models_mod = @import("ops_models.zig");
 const store_mod = @import("../matrix/store.zig");
-const a2d_mod = @import("../protocol/a2d.zig");
+const a2d_mod = @import("a2d_protocol.zig");
 
 var next_txn_nonce: u64 = 0;
 
@@ -326,11 +326,23 @@ pub fn sendContextRequest(
     target_user_id: []const u8,
     reason: ?[]const u8,
 ) !void {
-    const content_json = try a2d_mod.serializeContextRequest(allocator, reason);
-    defer allocator.free(content_json);
-
     const txn_id = try nextTxnId(allocator, "ctx-req");
     defer allocator.free(txn_id);
+    const content_json = try a2d_mod.serializeContextRequest(allocator, .{
+        .meta = .{
+            .id = txn_id,
+            .agent_id = target_user_id,
+            .lease_id = null,
+            .reply_to = null,
+            .causation_id = null,
+            .ts = std.time.milliTimestamp(),
+            .attempt = 1,
+            .deadline_ms = null,
+        },
+        .reason = reason,
+        .known_lease_id = null,
+    });
+    defer allocator.free(content_json);
 
     try key_manager.sendEncryptedToUserDevices(
         allocator,
