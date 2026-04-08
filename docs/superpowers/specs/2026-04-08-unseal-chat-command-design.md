@@ -12,6 +12,9 @@ This design covers:
 - top-level `unseal chat` routing
 - default local mode
 - explicit `--mode online`
+- explicit text vs `--json` output contracts for successful single-turn
+  invocations
+- local-only REPL behavior
 - verified A2D refresh of agent configuration when the local lease is missing
   or stale
 - temporary in-process transcript state for local conversations
@@ -44,6 +47,7 @@ The command surface is:
 
 - `unseal chat --agent <agent> --message <text>`
 - `unseal chat --mode online --agent <agent> --message <text>`
+- `unseal chat --agent <agent> --repl`
 
 Default mode:
 - `local`
@@ -58,6 +62,14 @@ Online mode behavior:
 - resolve a Matrix DM room for the target agent
 - send the message through Matrix DM
 - return a structured result that includes the room identity used
+- remain single-turn only in this version
+
+Output contract:
+- default text output for successful single-turn invocations contains only the
+  assistant response
+- `--json` returns a structured object for successful single-turn invocations
+- the structured object includes `assistant_output`
+- online `--json` also includes the resolved DM room metadata
 
 ## Boundary Rules
 

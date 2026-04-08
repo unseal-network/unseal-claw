@@ -19,6 +19,8 @@ The new command must also respect the existing unseal boundary:
 - Make `online` an explicit transport choice rather than the default.
 - Keep local transcript state temporary and process-local only.
 - Surface the resolved DM room in online results.
+- Make the CLI output contract explicit for both text and `--json` modes.
+- Keep REPL support limited to local mode; online mode stays single-turn only.
 
 ## Non-Goals
 
@@ -43,6 +45,17 @@ The new command must also respect the existing unseal boundary:
     result with the room identity.
   - This keeps Matrix transport visible and intentional when users ask for it.
 
+- Decision: single-turn output is mode-specific but format-stable.
+  - In default text mode, successful single-turn invocations print only the
+    assistant response.
+  - In `--json`, successful single-turn invocations return a structured result
+    object with `assistant_output`; online mode also includes DM room metadata.
+
+- Decision: REPL support is local-only.
+  - The command may offer a REPL for local conversations.
+  - `--mode online` is single-turn only for this version, so omitting
+    `--message` with `--mode online` is unsupported.
+
 - Decision: local transcript state stays in process memory.
   - The command may keep enough transient state for a session, but it does not
     define durable transcript storage.
@@ -57,6 +70,10 @@ The new command must also respect the existing unseal boundary:
 - Risk: local mode could be mistaken for offline-only behavior.
   - Mitigation: make the lease refresh path explicit in the contract so users
     know local mode can still refresh agent configuration through A2D.
+
+- Risk: output shape ambiguity could leak implementation details into callers.
+  - Mitigation: define text and `--json` outputs separately and keep the text
+    contract to assistant output only for successful single-turn invocations.
 
 ## Validation Strategy
 

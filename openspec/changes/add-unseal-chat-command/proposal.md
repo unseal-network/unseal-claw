@@ -23,6 +23,11 @@ directly.
 - Keep local chat transcript state only in temporary in-process memory.
 - Add explicit `--mode online` behavior that resolves a Matrix DM room, sends
   through Matrix DM, and returns a structured result identifying the room used.
+- Define the CLI output contract so successful single-turn text output returns
+  only the assistant response, while `--json` returns a structured result with
+  `assistant_output` and online DM room metadata.
+- Make REPL support explicit for local mode only; `--mode online` remains
+  single-turn only in this version.
 - Keep `unseal ops chat` as an operations-oriented Matrix surface rather than
   extending it into the product-facing chat command.
 
