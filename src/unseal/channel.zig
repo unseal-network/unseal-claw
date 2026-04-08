@@ -589,6 +589,10 @@ fn handleA2DEvent(
         },
         .context_assign, .tool_execute => {},
         .context_request => return,
+        .task_result, .task_forward, .task_progress => {
+            log.info("unseal: ignoring inbound a2d {s} from {s}/{s}", .{ @tagName(a2d_mod.parseMsgtype(content_json)), sender, sender_device });
+            return;
+        },
         .unknown => {
             log.warn("unseal: ignoring unknown a2d msgtype from {s}/{s}", .{ sender, sender_device });
             return;

@@ -4,7 +4,47 @@ const api_unseal_mod = @import("../matrix/api_unseal.zig");
 const client_mod = @import("../matrix/client.zig");
 const events_mod = @import("../matrix/events.zig");
 const key_manager_mod = @import("../crypto/key_manager.zig");
+const olm_mod = @import("../crypto/olm.zig");
+const store_mod = @import("../matrix/store.zig");
 const a2d_mod = @import("../protocol/a2d.zig");
+
+var next_txn_nonce: u64 = 0;
+
+const TempStoreFixture = struct {
+    allocator: std.mem.Allocator,
+    tmp: std.testing.TmpDir,
+    root: []u8,
+    db_path: []u8,
+
+    fn init(allocator: std.mem.Allocator) !TempStoreFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+
+        const root = try tmp.dir.realpathAlloc(allocator, ".");
+        errdefer allocator.free(root);
+
+        const db_path = try std.fs.path.join(allocator, &.{ root, "matrix.db" });
+        errdefer allocator.free(db_path);
+
+        return .{
+            .allocator = allocator,
+            .tmp = tmp,
+            .root = root,
+            .db_path = db_path,
+        };
+    }
+
+    fn deinit(self: *TempStoreFixture) void {
+        self.allocator.free(self.db_path);
+        self.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+};
+
+fn nextTxnId(allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
+    const nonce = @atomicRmw(u64, &next_txn_nonce, .Add, 1, .monotonic);
+    return std.fmt.allocPrint(allocator, "{s}-{d}-{d}", .{ prefix, std.time.nanoTimestamp(), nonce });
+}
 
 pub fn sendRoomEvent(
     allocator: std.mem.Allocator,
@@ -14,7 +54,7 @@ pub fn sendRoomEvent(
     event_type: []const u8,
     content_json: []const u8,
 ) ![]u8 {
-    const txn_id = try std.fmt.allocPrint(allocator, "ops-room-{d}", .{std.time.timestamp()});
+    const txn_id = try nextTxnId(allocator, "ops-room");
     defer allocator.free(txn_id);
 
     return key_manager.sendRoomEvent(
@@ -36,7 +76,7 @@ pub fn sendEncryptedToDevice(
     event_type: []const u8,
     content_json: []const u8,
 ) !void {
-    const txn_id = try std.fmt.allocPrint(allocator, "ops-td-{d}", .{std.time.timestamp()});
+    const txn_id = try nextTxnId(allocator, "ops-td");
     defer allocator.free(txn_id);
 
     try key_manager.sendEncryptedToUserDevices(
@@ -60,7 +100,7 @@ pub fn sendContextRequest(
     const content_json = try a2d_mod.serializeContextRequest(allocator, reason);
     defer allocator.free(content_json);
 
-    const txn_id = try std.fmt.allocPrint(allocator, "ctx-req-{d}", .{std.time.timestamp()});
+    const txn_id = try nextTxnId(allocator, "ctx-req");
     defer allocator.free(txn_id);
 
     try key_manager.sendEncryptedToUserDevices(
@@ -83,7 +123,8 @@ pub fn requestConfigForSelectedAgent(
     sender_user_id: []const u8,
 ) !void {
     const agents_json = try client.listAgents();
-    defer allocator.free(agents_json);
+    const client_allocator = client.allocator;
+    defer client_allocator.free(agents_json);
 
     const target_user_id = try api_unseal_mod.selectAgentUserId(allocator, agents_json, selector);
     defer allocator.free(target_user_id);
@@ -107,6 +148,9 @@ test "sendRoomEvent does not require the sync loop" {
     capture_state = &state;
     defer capture_state = null;
 
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
     var matrix = client_mod.MatrixClient.init(
         allocator,
         "https://hs.example",
@@ -116,7 +160,7 @@ test "sendRoomEvent does not require the sync loop" {
     );
     defer matrix.deinit();
 
-    var store = try @import("../matrix/store.zig").MatrixStore.open(allocator, ":memory:");
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
     defer store.close();
 
     var key_manager = try key_manager_mod.KeyManager.init(
@@ -152,6 +196,9 @@ test "sendEncryptedToDevice does not require the sync loop" {
     capture_state = &state;
     defer capture_state = null;
 
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
     var matrix = client_mod.MatrixClient.init(
         allocator,
         "https://hs.example",
@@ -161,15 +208,15 @@ test "sendEncryptedToDevice does not require the sync loop" {
     );
     defer matrix.deinit();
 
-    var remote_account = try @import("../crypto/olm.zig").OlmAccount.init(allocator);
+    var remote_account = try olm_mod.OlmAccount.init(allocator);
     defer remote_account.deinit(allocator);
     try remote_account.generateOneTimeKeys(allocator, 1);
     const remote_identity_keys = try remote_account.identityKeys(allocator);
     defer allocator.free(remote_identity_keys);
     const remote_otk_keys = try remote_account.oneTimeKeys(allocator);
     defer allocator.free(remote_otk_keys);
-    const remote_curve25519 = @import("../crypto/olm.zig").extractCurve25519Key(remote_identity_keys);
-    const remote_one_time_key = @import("../crypto/olm.zig").extractOneTimeKey(remote_otk_keys);
+    const remote_curve25519 = olm_mod.extractCurve25519Key(remote_identity_keys);
+    const remote_one_time_key = olm_mod.extractOneTimeKey(remote_otk_keys);
 
     var query_response: std.ArrayListUnmanaged(u8) = .empty;
     errdefer query_response.deinit(allocator);
@@ -191,7 +238,7 @@ test "sendEncryptedToDevice does not require the sync loop" {
     }
     state.claim_response_body = try claim_response.toOwnedSlice(allocator);
 
-    var store = try @import("../matrix/store.zig").MatrixStore.open(allocator, ":memory:");
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
     defer store.close();
 
     var key_manager = try key_manager_mod.KeyManager.init(
@@ -229,6 +276,9 @@ test "requestConfigForSelectedAgent sends context request without sync" {
     capture_state = &state;
     defer capture_state = null;
 
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
     var matrix = client_mod.MatrixClient.init(
         allocator,
         "https://hs.example",
@@ -238,15 +288,15 @@ test "requestConfigForSelectedAgent sends context request without sync" {
     );
     defer matrix.deinit();
 
-    var remote_account = try @import("../crypto/olm.zig").OlmAccount.init(allocator);
+    var remote_account = try olm_mod.OlmAccount.init(allocator);
     defer remote_account.deinit(allocator);
     try remote_account.generateOneTimeKeys(allocator, 1);
     const remote_identity_keys = try remote_account.identityKeys(allocator);
     defer allocator.free(remote_identity_keys);
     const remote_otk_keys = try remote_account.oneTimeKeys(allocator);
     defer allocator.free(remote_otk_keys);
-    const remote_curve25519 = @import("../crypto/olm.zig").extractCurve25519Key(remote_identity_keys);
-    const remote_one_time_key = @import("../crypto/olm.zig").extractOneTimeKey(remote_otk_keys);
+    const remote_curve25519 = olm_mod.extractCurve25519Key(remote_identity_keys);
+    const remote_one_time_key = olm_mod.extractOneTimeKey(remote_otk_keys);
 
     var query_response: std.ArrayListUnmanaged(u8) = .empty;
     errdefer query_response.deinit(allocator);
@@ -268,7 +318,15 @@ test "requestConfigForSelectedAgent sends context request without sync" {
     }
     state.claim_response_body = try claim_response.toOwnedSlice(allocator);
 
-    var store = try @import("../matrix/store.zig").MatrixStore.open(allocator, ":memory:");
+    var agents_json: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer agents_json.deinit(allocator);
+    {
+        const writer = agents_json.writer(allocator);
+        try writer.writeAll("{\"agents\":[{\"display_name\":\"Cloud Agent\",\"localpart\":\"cloud-bot\",\"server_name\":\"hs.example\"},{\"display_name\":\"Other Agent\",\"localpart\":\"other-bot\",\"server_name\":\"hs.example\"}]}");
+    }
+    state.agents_response_body = try agents_json.toOwnedSlice(allocator);
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
     defer store.close();
 
     var key_manager = try key_manager_mod.KeyManager.init(
@@ -302,10 +360,25 @@ test "requestConfigForSelectedAgent sends context request without sync" {
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"context.request\"") == null);
 }
 
+test "txn ids are unique across rapid consecutive sends" {
+    const allocator = std.testing.allocator;
+
+    // Regression: timestamp-only txn ids could collide for rapid consecutive sends.
+    const first = try nextTxnId(allocator, "ops-room");
+    defer allocator.free(first);
+    const second = try nextTxnId(allocator, "ops-room");
+    defer allocator.free(second);
+
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    try std.testing.expect(std.mem.startsWith(u8, first, "ops-room-"));
+    try std.testing.expect(std.mem.startsWith(u8, second, "ops-room-"));
+}
+
 const CaptureState = struct {
     allocator: std.mem.Allocator,
     query_body: ?[]u8 = null,
     claim_body: ?[]u8 = null,
+    agents_response_body: ?[]u8 = null,
     query_response_body: ?[]u8 = null,
     claim_response_body: ?[]u8 = null,
     last_url: ?[]u8 = null,
@@ -315,6 +388,7 @@ const CaptureState = struct {
     fn deinit(self: *CaptureState) void {
         if (self.query_body) |value| self.allocator.free(value);
         if (self.claim_body) |value| self.allocator.free(value);
+        if (self.agents_response_body) |value| self.allocator.free(value);
         if (self.query_response_body) |value| self.allocator.free(value);
         if (self.claim_response_body) |value| self.allocator.free(value);
         if (self.last_url) |value| self.allocator.free(value);
@@ -333,11 +407,10 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
     }
 
     if (std.mem.indexOf(u8, req.url, "/chatbot/v1/agents") != null) {
+        const response_body = state.agents_response_body orelse return error.MissingAgentsResponseBody;
         return .{
             .status = 200,
-            .body = try allocator.dupe(u8,
-                \\{"agents":[{"display_name":"Cloud Agent","localpart":"cloud-bot","server_name":"hs.example"},{"display_name":"Other Agent","localpart":"other-bot","server_name":"hs.example"}]}
-            ),
+            .body = try allocator.dupe(u8, response_body),
         };
     }
 
@@ -366,16 +439,14 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
     if (state.send_body) |value| allocator.free(value);
     state.send_body = if (req.body) |value| try allocator.dupe(u8, value) else null;
 
-    if (std.mem.indexOf(u8, req.url, "/sendToDevice/m.room.encrypted/") != null or
-        std.mem.indexOf(u8, req.url, "/rooms/") != null)
-    {
-        if (std.mem.indexOf(u8, req.url, "/rooms/") != null) {
-            return .{
-                .status = 200,
-                .body = try allocator.dupe(u8, "{\"event_id\":\"$event\"}"),
-            };
-        }
+    if (std.mem.indexOf(u8, req.url, "/rooms/") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{\"event_id\":\"$event\"}"),
+        };
+    }
 
+    if (std.mem.indexOf(u8, req.url, "/sendToDevice/m.room.encrypted/") != null) {
         return .{
             .status = 200,
             .body = try allocator.dupe(u8, "{}"),

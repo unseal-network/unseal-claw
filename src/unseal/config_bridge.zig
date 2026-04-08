@@ -1,12 +1,12 @@
 const std = @import("std");
-const yc = @import("nullclaw");
+const config_mod = @import("../config.zig");
 
 fn buildUnsealConfigFromHome(
     backing_allocator: std.mem.Allocator,
     home: []const u8,
     homeserver: []const u8,
     creds_path: []const u8,
-) !yc.config.Config {
+) !config_mod.Config {
     const arena_ptr = try backing_allocator.create(std.heap.ArenaAllocator);
     arena_ptr.* = std.heap.ArenaAllocator.init(backing_allocator);
     errdefer {
@@ -19,13 +19,13 @@ fn buildUnsealConfigFromHome(
     const config_path = try std.fs.path.join(arena, &.{ config_dir, "config.json" });
     const workspace_dir = try std.fs.path.join(arena, &.{ config_dir, "workspace" });
 
-    const unseal_entry = yc.config.UnsealConfig{
+    const unseal_entry = config_mod.UnsealConfig{
         .homeserver = try arena.dupe(u8, homeserver),
         .credentials_path = try arena.dupe(u8, creds_path),
     };
-    const unseal_slice = try arena.dupe(yc.config.UnsealConfig, &.{unseal_entry});
+    const unseal_slice = try arena.dupe(config_mod.UnsealConfig, &.{unseal_entry});
 
-    var cfg = yc.config.Config{
+    var cfg = config_mod.Config{
         .workspace_dir = workspace_dir,
         .config_path = config_path,
         .allocator = arena,
@@ -46,7 +46,7 @@ pub fn buildUnsealConfig(
     backing_allocator: std.mem.Allocator,
     homeserver: []const u8,
     creds_path: []const u8,
-) !yc.config.Config {
+) !config_mod.Config {
     const home = std.process.getEnvVarOwned(backing_allocator, "HOME") catch |err| switch (err) {
         error.EnvironmentVariableNotFound => {
             std.debug.print("error: HOME environment variable not set\n", .{});

@@ -1,9 +1,9 @@
 const std = @import("std");
 const yc = @import("nullclaw");
 
-const config_bridge = @import("config_bridge.zig");
-const ops = @import("ops.zig");
-const unseal_setup = @import("setup.zig");
+const ops = yc.unseal_ops;
+const unseal_runtime = yc.unseal_runtime_ingress;
+const unseal_setup = yc.unseal_setup;
 const daemon = yc.daemon;
 
 const log = std.log.scoped(.main);
@@ -50,6 +50,15 @@ pub const CliOptions = struct {
     subcmd: ?[]const u8 = null,
 };
 
+const LoginResult = struct {
+    creds: unseal_setup.Credentials,
+    fresh_login: bool,
+
+    fn deinit(self: *LoginResult, allocator: std.mem.Allocator) void {
+        self.creds.deinit(allocator);
+    }
+};
+
 pub fn parseCliOptions(args: []const []const u8) CliOptions {
     var options: CliOptions = .{};
 
@@ -85,10 +94,9 @@ fn ensureLoggedIn(
     homeserver: []const u8,
     creds_path: []const u8,
     debug_verify: bool,
-) !void {
+) !LoginResult {
     if (try unseal_setup.loadCredentials(allocator, creds_path)) |existing| {
         var creds = existing;
-        defer creds.deinit(allocator);
 
         if (creds.device_session_token) |dst| {
             const mas = unseal_setup.discoverMas(allocator, unseal_setup.stdTransport, creds.homeserver) catch null;
@@ -111,10 +119,7 @@ fn ensureLoggedIn(
         var bw = std.fs.File.stdout().writer(&buf);
         bw.interface.print("Logged in as {s} on {s}\n", .{ creds.user_id, creds.homeserver }) catch {};
         bw.interface.flush() catch {};
-        unseal_setup.runVerificationIfNeeded(allocator, unseal_setup.stdTransport, creds, creds_path, debug_verify) catch |err| {
-            log.warn("device verification failed: {s}", .{@errorName(err)});
-        };
-        return;
+        return .{ .creds = creds, .fresh_login = false };
     }
 
     var bw_buf: [256]u8 = undefined;
@@ -122,7 +127,7 @@ fn ensureLoggedIn(
     try bw.interface.print("No credentials found. Starting login to {s}...\n", .{homeserver});
     try bw.interface.flush();
 
-    var new_creds = unseal_setup.runMasSetup(allocator, .{
+    const new_creds = unseal_setup.runMasSetup(allocator, .{
         .homeserver = homeserver,
         .credentials_path = creds_path,
         .transport = unseal_setup.stdTransport,
@@ -132,11 +137,11 @@ fn ensureLoggedIn(
         std.debug.print("error: login failed: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
-    defer new_creds.deinit(allocator);
 
     try bw.interface.print("Login successful! Logged in as {s}\n", .{new_creds.user_id});
     try bw.interface.print("Credentials saved to {s}\n", .{creds_path});
     try bw.interface.flush();
+    return .{ .creds = new_creds, .fresh_login = true };
 }
 
 fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
@@ -154,17 +159,60 @@ fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
         }
     };
 
-    try ensureLoggedIn(allocator, homeserver, creds_path, debug_verify);
+    var login = try ensureLoggedIn(allocator, homeserver, creds_path, debug_verify);
+    defer login.deinit(allocator);
 
-    var cfg = try config_bridge.buildUnsealConfig(allocator, homeserver, creds_path);
-    defer cfg.deinit();
+    var runtime = try unseal_runtime.IngressRuntime.initFromLogin(
+        allocator,
+        login.creds.homeserver,
+        creds_path,
+        unseal_setup.stdTransport,
+        login.creds.access_token,
+        login.creds.device_id,
+        login.creds.user_id,
+    );
+    defer runtime.deinit();
+
+    // NOTE: No unit test for this full entry wiring. Exercising it would require
+    // process-level HOME env setup, interactive verification UI, and the long-lived
+    // application daemon. The shared runtime-session lifecycle is covered in
+    // setup.zig regression tests and build-level validation.
+    if (login.fresh_login) {
+        try unseal_setup.runVerificationIfNeeded(
+            allocator,
+            unseal_setup.stdTransport,
+            runtime.sessionPtr(),
+            login.creds,
+            debug_verify,
+        );
+        unseal_setup.verifyCrossSigning(
+            allocator,
+            unseal_setup.stdTransport,
+            login.creds.homeserver,
+            login.creds.access_token,
+        ) catch |err| {
+            log.warn("cross-signing skipped: {}", .{err});
+        };
+        log.info("unseal setup: cross-signing keys uploaded", .{});
+    } else {
+        unseal_setup.runVerificationIfNeeded(
+            allocator,
+            unseal_setup.stdTransport,
+            runtime.sessionPtr(),
+            login.creds,
+            debug_verify,
+        ) catch |err| {
+            log.warn("device verification failed: {s}", .{@errorName(err)});
+        };
+    }
 
     var bw_buf: [256]u8 = undefined;
     var bw = std.fs.File.stdout().writer(&bw_buf);
-    try bw.interface.print("unseal runtime starting (homeserver={s})\n", .{homeserver});
+    try bw.interface.print("unseal runtime starting (homeserver={s})\n", .{login.creds.homeserver});
     try bw.interface.flush();
 
-    try daemon.run(allocator, &cfg, cfg.gateway.host, cfg.gateway.port);
+    const runtime_config = runtime.configPtr();
+    try daemon.run(allocator, runtime_config, runtime_config.gateway.host, runtime_config.gateway.port);
 }
 
 pub fn run(allocator: std.mem.Allocator) !void {
@@ -189,7 +237,7 @@ pub fn run(allocator: std.mem.Allocator) !void {
         var err_buf: [1024]u8 = undefined;
         var stdout = std.fs.File.stdout().writer(&out_buf);
         var stderr = std.fs.File.stderr().writer(&err_buf);
-        ops.run(allocator, if (args.len > 2) args[2..] else &.{}, stdout.interface, stderr.interface) catch |err| {
+        ops.run(allocator, if (args.len > 2) args[2..] else &.{}, &stdout.interface, &stderr.interface) catch |err| {
             try stderr.interface.print("error: {s}\n", .{@errorName(err)});
             try stdout.interface.flush();
             try stderr.interface.flush();

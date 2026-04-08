@@ -380,7 +380,7 @@ pub const DeviceRuntimeHost = struct {
     }
 
     fn buildLocalSkillEntries(self: *DeviceRuntimeHost) ![]tools_mod.unseal_skill_discovery.SkillCatalogEntry {
-        var community_base: ?[]u8 = config_paths_mod.defaultConfigDir(self.allocator) catch null;
+        const community_base: ?[]u8 = config_paths_mod.defaultConfigDir(self.allocator) catch null;
         defer if (community_base) |value| self.allocator.free(value);
 
         const visible_skills = if (community_base) |base|
