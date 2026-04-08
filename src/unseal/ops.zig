@@ -1434,6 +1434,7 @@ const CaptureState = struct {
     claim_body: ?[]u8 = null,
     query_response_body: ?[]u8 = null,
     claim_response_body: ?[]u8 = null,
+    create_room_request_count: usize = 0,
     send_url: ?[]u8 = null,
     send_body: ?[]u8 = null,
     sync_request_count: usize = 0,
@@ -1488,6 +1489,7 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
     }
 
     if (std.mem.indexOf(u8, req.url, "/createRoom") != null) {
+        state.create_room_request_count += 1;
         if (state.send_url) |value| allocator.free(value);
         if (state.send_body) |value| allocator.free(value);
         state.send_url = try allocator.dupe(u8, req.url);
@@ -1669,6 +1671,269 @@ test "ops chat command returns resolved room information as json" {
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"destination\":\"!dm-room:hs.example\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"event_type\":\"m.room.message\"") != null);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "ops send command renders event id in text mode" {
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+    ops_test_transport = captureTransport;
+    defer ops_test_transport = null;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
+        .access_token = try std.testing.allocator.dupe(u8, "token"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVICE"),
+        .user_id = try std.testing.allocator.dupe(u8, "@local:hs.example"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(
+        std.testing.allocator,
+        &.{ "send", "--room", "!ops-room:hs.example", "--message", "hello" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    try std.testing.expectEqualStrings("$event\n", stdout_buf.items);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.sync_request_count);
+    try std.testing.expect(state.send_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_url.?, "/rooms/%21ops-room%3Ahs.example/send/m.room.message/") != null);
+}
+
+test "ops send command renders structured result in json mode" {
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+    ops_test_transport = captureTransport;
+    defer ops_test_transport = null;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
+        .access_token = try std.testing.allocator.dupe(u8, "token"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVICE"),
+        .user_id = try std.testing.allocator.dupe(u8, "@local:hs.example"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(
+        std.testing.allocator,
+        &.{ "send", "--room", "!ops-room:hs.example", "--message", "hello", "--mention", "@alice:hs.example", "--reply-to", "$reply", "--json" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"destination\":\"!ops-room:hs.example\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"event_type\":\"m.room.message\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"event_id\":\"$event\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"transaction_id\":") != null);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"m.mentions\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"m.relates_to\"") != null);
+}
+
+test "ops chat command creates dm and renders event id in text mode" {
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+    ops_test_transport = captureTransport;
+    defer ops_test_transport = null;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
+        .access_token = try std.testing.allocator.dupe(u8, "token"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVICE"),
+        .user_id = try std.testing.allocator.dupe(u8, "@local:hs.example"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+    try store.upsertRoomMember("!group-room:hs.example", "@local:hs.example", "join", null);
+    try store.upsertRoomMember("!group-room:hs.example", "@someone-else:hs.example", "join", null);
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    // Regression: chat must create a DM when no existing direct room can be resolved.
+    try run(
+        std.testing.allocator,
+        &.{ "chat", "--user", "@target:hs.example", "--message", "hello" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    try std.testing.expectEqualStrings("$event\n", stdout_buf.items);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    try std.testing.expectEqual(@as(usize, 1), state.create_room_request_count);
+    try std.testing.expect(state.send_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_url.?, "/rooms/%21created-dm%3Ahs.example/send/m.room.message/") != null);
 }
 
 test "requestConfigForSelectedAgent targets selected Matrix user id" {
