@@ -25,10 +25,15 @@ directly.
 - Make `--message` a single-turn invocation that exits after one assistant
   response.
 - Make the no-`--message` path an interactive REPL that continues across turns
-  until the user exits.
+  until the user exits in local mode.
 - Add explicit `--mode online` behavior that resolves a Matrix DM room, sends
   through Matrix DM, and returns assistant output plus structured room
   metadata.
+- Define the CLI output contract so successful single-turn text output returns
+  only the assistant response, while `--json` returns a structured result with
+  `assistant_output` and online DM room metadata.
+- Make REPL support explicit for local mode only; `--mode online` remains
+  single-turn only in this version.
 - Keep `unseal ops chat` as an operations-oriented Matrix surface rather than
   extending it into the product-facing chat command.
 
