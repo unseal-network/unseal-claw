@@ -195,20 +195,6 @@ pub fn renderRoomsForCredentialsPath(
     try ops_render_mod.renderRoomSummaries(writer, rooms, mode);
 }
 
-pub fn renderSyncStatusForCredentialsPath(
-    allocator: std.mem.Allocator,
-    creds_path: []const u8,
-    writer: anytype,
-    mode: OutputMode,
-) !void {
-    var store = try openStoreForCredentials(allocator, creds_path);
-    defer store.close();
-
-    const status = try runtime_read_mod.readSyncStatus(&store, allocator, std.time.milliTimestamp());
-    defer status.deinit(allocator);
-    try ops_render_mod.renderSyncStatus(writer, status, mode);
-}
-
 pub fn renderMembersForCredentialsPath(
     allocator: std.mem.Allocator,
     creds_path: []const u8,

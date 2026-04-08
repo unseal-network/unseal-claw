@@ -19,7 +19,6 @@ const unseal_setup = @import("setup.zig");
 
 pub const Command = union(enum) {
     rooms,
-    sync_status,
     runtime_status,
     members: struct {
         room_id: []const u8,
@@ -45,22 +44,10 @@ pub const Command = union(enum) {
         event_type: []const u8,
         content_json: []const u8,
     },
-    send_to_device: struct {
-        target_user_id: []const u8,
-        target_device_id: ?[]const u8,
-        event_type: []const u8,
-        content_json: []const u8,
-    },
     send_to_device_raw: struct {
         event_type: []const u8,
         txn_id: []const u8,
         messages_json: []const u8,
-    },
-    runtime_health,
-    runtime_readiness,
-    request_config: struct {
-        selector: []const u8,
-        reason: ?[]const u8,
     },
 };
 
@@ -240,34 +227,6 @@ fn parseChatCli(allocator: std.mem.Allocator, args: []const []const u8) !ParsedC
     };
 }
 
-fn renderRuntimeHealthForCredentialsPath(
-    allocator: std.mem.Allocator,
-    creds_path: []const u8,
-    writer: anytype,
-    mode: ops_render_mod.OutputMode,
-) !void {
-    var store = try openStoreForCredentials(allocator, creds_path);
-    defer store.close();
-
-    const health = try runtime_read_mod.readMatrixRuntimeHealth(&store, allocator);
-    defer health.deinit(allocator);
-    try ops_render_mod.renderRuntimeHealth(writer, health, mode);
-}
-
-fn renderRuntimeReadinessForCredentialsPath(
-    allocator: std.mem.Allocator,
-    creds_path: []const u8,
-    writer: anytype,
-    mode: ops_render_mod.OutputMode,
-) !void {
-    var store = try openStoreForCredentials(allocator, creds_path);
-    defer store.close();
-
-    const readiness = try runtime_read_mod.readMatrixRuntimeReadiness(&store, allocator);
-    defer readiness.deinit(allocator);
-    try ops_render_mod.renderRuntimeReadiness(writer, readiness, mode);
-}
-
 fn renderRuntimeStatusForCredentialsPath(
     allocator: std.mem.Allocator,
     creds_path: []const u8,
@@ -385,14 +344,6 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             }
             try ops_render_mod.renderRoomSummaries(out, rooms, parsed.output_mode);
         },
-        .sync_status => {
-            var store = try openStoreForCredentials(allocator, creds_path);
-            defer store.close();
-
-            const status = try runtime_read_mod.readSyncStatus(&store, allocator, std.time.milliTimestamp());
-            defer status.deinit(allocator);
-            try ops_render_mod.renderSyncStatus(out, status, parsed.output_mode);
-        },
         .runtime_status => {
             try renderRuntimeStatusForCredentialsPath(allocator, creds_path, out, parsed.output_mode);
         },
@@ -417,12 +368,6 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
                 allocator.free(events);
             }
             try ops_render_mod.renderHistoryEvents(out, events, parsed.output_mode);
-        },
-        .runtime_health => {
-            try renderRuntimeHealthForCredentialsPath(allocator, creds_path, out, parsed.output_mode);
-        },
-        .runtime_readiness => {
-            try renderRuntimeReadinessForCredentialsPath(allocator, creds_path, out, parsed.output_mode);
         },
         .send => {
             return error.NotImplemented;
@@ -457,32 +402,6 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
 
             try out.print("{s}\n", .{event_id});
         },
-        .send_to_device => |send_to_device| {
-            var ops_client = try loadOpsClient(allocator, creds_path);
-            defer ops_client.deinit(allocator);
-            var store = try openStoreForCredentials(allocator, creds_path);
-            defer store.close();
-            var key_manager = try key_manager_mod.KeyManager.init(
-                allocator,
-                &store,
-                &ops_client.matrix,
-                ops_client.creds.device_id,
-                extractServerName(ops_client.creds.user_id),
-            );
-            defer key_manager.deinit();
-            try key_manager.loadFromStore();
-
-            try runtime_send_mod.sendEncryptedToDevice(
-                allocator,
-                &key_manager,
-                ops_client.creds.user_id,
-                send_to_device.target_user_id,
-                send_to_device.target_device_id,
-                send_to_device.event_type,
-                send_to_device.content_json,
-            );
-            try out.writeAll("ok\n");
-        },
         .send_to_device_raw => |send_to_device_raw| {
             var ops_client = try loadOpsClient(allocator, creds_path);
             defer ops_client.deinit(allocator);
@@ -492,33 +411,6 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
                 send_to_device_raw.event_type,
                 send_to_device_raw.txn_id,
                 send_to_device_raw.messages_json,
-            );
-            try out.writeAll("ok\n");
-        },
-        .request_config => |request_config| {
-            var ops_client = try loadOpsClient(allocator, creds_path);
-            defer ops_client.deinit(allocator);
-            var store = try openStoreForCredentials(allocator, creds_path);
-            defer store.close();
-            var key_manager = try key_manager_mod.KeyManager.init(
-                allocator,
-                &store,
-                &ops_client.matrix,
-                ops_client.creds.device_id,
-                extractServerName(ops_client.creds.user_id),
-            );
-            defer key_manager.deinit();
-            try key_manager.loadFromStore();
-
-            var api = api_unseal_mod.UnsealApiClient.init(allocator, &ops_client.matrix);
-
-            try requestConfigForSelectedAgent(
-                allocator,
-                .{ .matrix = &ops_client.matrix, .unseal_api = &api },
-                request_config.selector,
-                request_config.reason,
-                ops_client.creds.user_id,
-                &key_manager,
             );
             try out.writeAll("ok\n");
         },
@@ -1153,86 +1045,6 @@ test "ops runtime status json renders consolidated runtime state" {
     );
 }
 
-test "renderSyncStatusForCredentialsPath renders persisted sync freshness without matrix transport" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
-    defer std.testing.allocator.free(path);
-
-    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
-    defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
-
-    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
-    defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
-
-    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
-    defer std.testing.allocator.free(creds_path);
-
-    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => null,
-        else => return err,
-    };
-    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
-
-    const creds = unseal_setup.Credentials{
-        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
-        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
-        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
-        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
-    };
-    defer {
-        var creds_copy = creds;
-        creds_copy.deinit(std.testing.allocator);
-    }
-    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
-
-    const db_path = try unseal_setup.matrixDbPath(
-        std.testing.allocator,
-        creds.homeserver,
-        creds.user_id,
-        creds.device_id,
-        creds_path,
-    );
-    defer std.testing.allocator.free(db_path);
-    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
-
-    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
-    defer store.close();
-    try store.setSyncTokenAt("s-sync-status", 1_000);
-
-    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
-    defer std.testing.allocator.free(home_z);
-    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
-    defer {
-        if (previous_home_z) |value_z| {
-            _ = c.setenv("HOME", value_z.ptr, 1);
-            std.testing.allocator.free(value_z);
-        } else {
-            _ = c.unsetenv("HOME");
-        }
-        if (previous_home) |value| std.testing.allocator.free(value);
-    }
-
-    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stdout_buf.deinit(std.testing.allocator);
-    try ops_surface_mod.renderSyncStatusForCredentialsPath(
-        std.testing.allocator,
-        creds_path,
-        stdout_buf.writer(std.testing.allocator),
-        .text,
-    );
-
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        stdout_buf.items,
-        "sync_token\ts-sync-status\nlast_successful_sync_at_ms\t1000\nsync_age_ms\t",
-    ));
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "sync_age_ms\t") != null);
-}
-
 test "ops runtime-status command renders consolidated runtime state as json" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1311,6 +1123,25 @@ test "ops runtime-status command renders consolidated runtime state as json" {
     ));
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"readiness\":{\"state\":\"ready\",\"freshness_state\":\"fresh\"") != null);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "ops removed command prints usage and returns unknown command" {
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try std.testing.expectError(
+        error.UnknownCommand,
+        run(
+            std.testing.allocator,
+            &.{"runtime-readiness"},
+            stdout_buf.writer(std.testing.allocator),
+            stderr_buf.writer(std.testing.allocator),
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 0), stdout_buf.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, stderr_buf.items, "Usage:\n"));
 }
 
 test "ops runtime-status command accepts writer interface pointers from entry wiring" {
@@ -1452,412 +1283,6 @@ test "openStoreForCredentials creates the profile-scoped Matrix store on first a
     }
     try std.testing.expectEqual(@as(usize, 1), profile_rooms.len);
     try std.testing.expectEqualStrings("!profile:hs", profile_rooms[0].room_id);
-}
-
-test "renderRuntimeHealthForCredentialsPath migrates a legacy matrix db without Matrix client access" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
-    defer std.testing.allocator.free(path);
-
-    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
-    defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
-
-    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
-    defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
-
-    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
-    defer std.testing.allocator.free(creds_path);
-
-    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => null,
-        else => return err,
-    };
-    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
-
-    const creds = unseal_setup.Credentials{
-        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
-        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
-        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
-        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
-    };
-    defer {
-        var creds_copy = creds;
-        creds_copy.deinit(std.testing.allocator);
-    }
-    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
-
-    const flat_db_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "matrix.db" });
-    defer std.testing.allocator.free(flat_db_path);
-    {
-        var store = try store_mod.MatrixStore.open(std.testing.allocator, flat_db_path);
-        defer store.close();
-        try store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
-        try store.recordSyncSuccess();
-    }
-
-    const profile_db_path = try unseal_setup.matrixDbPath(
-        std.testing.allocator,
-        creds.homeserver,
-        creds.user_id,
-        creds.device_id,
-        creds_path,
-    );
-    defer std.testing.allocator.free(profile_db_path);
-    try std.testing.expect(!absolutePathExists(profile_db_path));
-
-    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
-    defer std.testing.allocator.free(home_z);
-    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
-    defer {
-        if (previous_home_z) |value_z| {
-            _ = c.setenv("HOME", value_z.ptr, 1);
-            std.testing.allocator.free(value_z);
-        } else {
-            _ = c.unsetenv("HOME");
-        }
-        if (previous_home) |value| std.testing.allocator.free(value);
-    }
-
-    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stdout_buf.deinit(std.testing.allocator);
-    try renderRuntimeHealthForCredentialsPath(
-        std.testing.allocator,
-        creds_path,
-        stdout_buf.writer(std.testing.allocator),
-        .text,
-    );
-
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "status: healthy"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "last_sync_success_at:"));
-    try std.testing.expect(absolutePathExists(profile_db_path));
-}
-
-test "renderRuntimeReadinessForCredentialsPath reports ready for fresh healthy sync state" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
-    defer std.testing.allocator.free(path);
-
-    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
-    defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
-
-    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
-    defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
-
-    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
-    defer std.testing.allocator.free(creds_path);
-
-    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => null,
-        else => return err,
-    };
-    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
-
-    const creds = unseal_setup.Credentials{
-        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
-        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
-        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
-        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
-    };
-    defer {
-        var creds_copy = creds;
-        creds_copy.deinit(std.testing.allocator);
-    }
-    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
-
-    var store = try openStoreForCredentials(std.testing.allocator, creds_path);
-    defer store.close();
-    try store.recordSyncSuccess();
-
-    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
-    defer std.testing.allocator.free(home_z);
-    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
-    defer {
-        if (previous_home_z) |value_z| {
-            _ = c.setenv("HOME", value_z.ptr, 1);
-            std.testing.allocator.free(value_z);
-        } else {
-            _ = c.unsetenv("HOME");
-        }
-        if (previous_home) |value| std.testing.allocator.free(value);
-    }
-
-    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stdout_buf.deinit(std.testing.allocator);
-    try renderRuntimeReadinessForCredentialsPath(
-        std.testing.allocator,
-        creds_path,
-        stdout_buf.writer(std.testing.allocator),
-        .text,
-    );
-
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: ready"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "rollout_gate: pass"));
-}
-
-// Regression: runtime-readiness must stay local-store-only even if the homeserver
-// value would make any accidental Matrix network access fail fast.
-test "renderRuntimeReadinessForCredentialsPath stays local on unreachable homeserver" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
-    defer std.testing.allocator.free(path);
-
-    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
-    defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
-
-    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
-    defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
-
-    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
-    defer std.testing.allocator.free(creds_path);
-
-    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => null,
-        else => return err,
-    };
-    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
-
-    const creds = unseal_setup.Credentials{
-        .homeserver = try std.testing.allocator.dupe(u8, "https://127.0.0.1:9"),
-        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
-        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
-        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
-    };
-    defer {
-        var creds_copy = creds;
-        creds_copy.deinit(std.testing.allocator);
-    }
-    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
-
-    var store = try openStoreForCredentials(std.testing.allocator, creds_path);
-    defer store.close();
-    try store.recordSyncSuccess();
-
-    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
-    defer std.testing.allocator.free(home_z);
-    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
-    defer {
-        if (previous_home_z) |value_z| {
-            _ = c.setenv("HOME", value_z.ptr, 1);
-            std.testing.allocator.free(value_z);
-        } else {
-            _ = c.unsetenv("HOME");
-        }
-        if (previous_home) |value| std.testing.allocator.free(value);
-    }
-
-    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stdout_buf.deinit(std.testing.allocator);
-    try renderRuntimeReadinessForCredentialsPath(
-        std.testing.allocator,
-        creds_path,
-        stdout_buf.writer(std.testing.allocator),
-        .text,
-    );
-
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: ready"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "rollout_gate: pass"));
-}
-
-test "renderRuntimeReadinessForCredentialsPath reports not-ready when sync has never succeeded" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
-    defer std.testing.allocator.free(path);
-
-    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
-    defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
-
-    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
-    defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
-
-    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
-    defer std.testing.allocator.free(creds_path);
-
-    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => null,
-        else => return err,
-    };
-    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
-
-    const creds = unseal_setup.Credentials{
-        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
-        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
-        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
-        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
-    };
-    defer {
-        var creds_copy = creds;
-        creds_copy.deinit(std.testing.allocator);
-    }
-    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
-
-    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
-    defer std.testing.allocator.free(home_z);
-    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
-    defer {
-        if (previous_home_z) |value_z| {
-            _ = c.setenv("HOME", value_z.ptr, 1);
-            std.testing.allocator.free(value_z);
-        } else {
-            _ = c.unsetenv("HOME");
-        }
-        if (previous_home) |value| std.testing.allocator.free(value);
-    }
-
-    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stdout_buf.deinit(std.testing.allocator);
-    try renderRuntimeReadinessForCredentialsPath(
-        std.testing.allocator,
-        creds_path,
-        stdout_buf.writer(std.testing.allocator),
-        .text,
-    );
-
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: not-ready"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "rollout_gate: block"));
-}
-
-test "renderRuntimeReadinessForCredentialsPath reports degraded on recent sync failure" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
-    defer std.testing.allocator.free(path);
-
-    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
-    defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
-
-    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
-    defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
-
-    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
-    defer std.testing.allocator.free(creds_path);
-
-    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => null,
-        else => return err,
-    };
-    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
-
-    const creds = unseal_setup.Credentials{
-        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
-        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
-        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
-        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
-    };
-    defer {
-        var creds_copy = creds;
-        creds_copy.deinit(std.testing.allocator);
-    }
-    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
-
-    var store = try openStoreForCredentials(std.testing.allocator, creds_path);
-    defer store.close();
-    try store.recordSyncFailure("TestSyncFailure", "syncOnce: TestSyncFailure");
-
-    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
-    defer std.testing.allocator.free(home_z);
-    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
-    defer {
-        if (previous_home_z) |value_z| {
-            _ = c.setenv("HOME", value_z.ptr, 1);
-            std.testing.allocator.free(value_z);
-        } else {
-            _ = c.unsetenv("HOME");
-        }
-        if (previous_home) |value| std.testing.allocator.free(value);
-    }
-
-    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stdout_buf.deinit(std.testing.allocator);
-    try renderRuntimeReadinessForCredentialsPath(
-        std.testing.allocator,
-        creds_path,
-        stdout_buf.writer(std.testing.allocator),
-        .text,
-    );
-
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: degraded"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "rollout_gate: block"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "last_sync_failure_error_name: TestSyncFailure"));
-}
-
-// Regression: readiness must remain a local-store-only read path even when the
-// profile points at a homeserver that would fail if Matrix transport were used.
-test "renderRuntimeReadinessForCredentialsPath stays local with unreachable homeserver" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
-    defer std.testing.allocator.free(path);
-
-    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
-    defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
-
-    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
-    defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
-
-    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
-    defer std.testing.allocator.free(creds_path);
-
-    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => null,
-        else => return err,
-    };
-    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
-
-    const creds = unseal_setup.Credentials{
-        .homeserver = try std.testing.allocator.dupe(u8, "https://127.0.0.1:9"),
-        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
-        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
-        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
-    };
-    defer {
-        var creds_copy = creds;
-        creds_copy.deinit(std.testing.allocator);
-    }
-    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
-
-    var store = try openStoreForCredentials(std.testing.allocator, creds_path);
-    defer store.close();
-    try store.recordSyncSuccess();
-
-    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
-    defer std.testing.allocator.free(home_z);
-    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
-    defer {
-        if (previous_home_z) |value_z| {
-            _ = c.setenv("HOME", value_z.ptr, 1);
-            std.testing.allocator.free(value_z);
-        } else {
-            _ = c.unsetenv("HOME");
-        }
-        if (previous_home) |value| std.testing.allocator.free(value);
-    }
-
-    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stdout_buf.deinit(std.testing.allocator);
-    try renderRuntimeReadinessForCredentialsPath(
-        std.testing.allocator,
-        creds_path,
-        stdout_buf.writer(std.testing.allocator),
-        .text,
-    );
-
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: ready"));
 }
 
 const CaptureState = struct {
