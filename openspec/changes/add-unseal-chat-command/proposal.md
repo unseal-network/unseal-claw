@@ -11,8 +11,9 @@ directly.
 
 - `local`, which defaults to a verified-A2D-backed local runtime conversation
   and keeps transcript state temporary and process-local
-- `online`, which uses Matrix DM as the transport and returns the resolved DM
-  room in a structured result
+- `online`, which uses Matrix DM as the transport, persists the conversation
+  in the DM room, and returns the assistant response together with structured
+  room metadata
 
 ## What Changes
 
@@ -21,8 +22,13 @@ directly.
 - Use verified A2D to refresh agent configuration when the local lease is
   missing or stale, then execute locally through the runtime lease.
 - Keep local chat transcript state only in temporary in-process memory.
+- Make `--message` a single-turn invocation that exits after one assistant
+  response.
+- Make the no-`--message` path an interactive REPL that continues across turns
+  until the user exits.
 - Add explicit `--mode online` behavior that resolves a Matrix DM room, sends
-  through Matrix DM, and returns a structured result identifying the room used.
+  through Matrix DM, and returns assistant output plus structured room
+  metadata.
 - Keep `unseal ops chat` as an operations-oriented Matrix surface rather than
   extending it into the product-facing chat command.
 

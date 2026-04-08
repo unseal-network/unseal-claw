@@ -16,48 +16,24 @@ This design covers:
   or stale
 - temporary in-process transcript state for local conversations
 - Matrix DM resolution and structured results for online conversations
+- one-turn `--message` execution and the interactive no-`--message` REPL path
 
 This design does not cover:
 - changing the `unseal ops` command surface
 - adding durable transcript persistence for local chat
 - introducing a new sync model or a second Matrix lifecycle
 
-## Why `unseal ops chat` Is Not Enough
-
-`unseal ops chat` is the right place for operator-oriented Matrix workflows,
-but it is the wrong default surface for a user who simply wants to chat with a
-cloud agent.
-
-The product command needs different defaults:
-- it should start in local mode, not Matrix mode
-- it should refresh or reconstruct agent configuration through verified A2D
-  when needed
-- it should execute through the local runtime lease rather than requiring the
-  user to think in terms of Matrix rooms
-
-Keeping this as a top-level command also avoids overloading `ops` with product
-behavior that is not fundamentally operational.
-
 ## Command Contract
 
-The command surface is:
+Implement the command so the observable behavior matches the OpenSpec change:
 
-- `unseal chat --agent <agent> --message <text>`
-- `unseal chat --mode online --agent <agent> --message <text>`
-
-Default mode:
-- `local`
-
-Local mode behavior:
-- resolve the selected cloud agent
-- refresh agent configuration through verified A2D when needed
-- execute the conversation against the local runtime lease
-- keep transcript state only in temporary process memory
-
-Online mode behavior:
-- resolve a Matrix DM room for the target agent
-- send the message through Matrix DM
-- return a structured result that includes the room identity used
+- `local` remains the default mode.
+- `--message` means one turn and exit after the assistant response is surfaced.
+- No `--message` means interactive REPL mode.
+- Local turns refresh via verified A2D when needed, then execute through the
+  runtime lease with only temporary in-process transcript state.
+- Online turns use Matrix DM, surface assistant output, and include the DM room
+  in the success metadata.
 
 ## Boundary Rules
 
