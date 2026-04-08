@@ -237,7 +237,7 @@ test "ops history command renders multi-event history as json array" {
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
-test "ops sync-status command accepts writer interface pointers from entry wiring" {
+test "ops runtime-status command accepts writer interface pointers from entry wiring" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -278,5 +278,5 @@ test "ops sync-status command accepts writer interface pointers from entry wirin
     var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
     var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
 
-    try ops_surface_mod.run(std.testing.allocator, &.{"sync-status"}, &stdout_writer.interface, &stderr_writer.interface);
+    try ops_surface_mod.run(std.testing.allocator, &.{"runtime-status"}, &stdout_writer.interface, &stderr_writer.interface);
 }

@@ -91,11 +91,6 @@ pub fn parseCli(allocator: std.mem.Allocator, args: []const []const u8) !ParsedC
         if (parsed.args.len != 0) return error.InvalidArguments;
         return .{ .command = .rooms, .output_mode = parsed.output_mode };
     }
-    if (std.mem.eql(u8, cmd, "sync-status")) {
-        const parsed = parseOutputModeArgs(args[1..]);
-        if (parsed.args.len != 0) return error.InvalidArguments;
-        return .{ .command = .sync_status, .output_mode = parsed.output_mode };
-    }
     if (std.mem.eql(u8, cmd, "runtime-status")) {
         const parsed = parseOutputModeArgs(args[1..]);
         if (parsed.args.len != 0) return error.InvalidArguments;
@@ -134,24 +129,6 @@ pub fn parseCli(allocator: std.mem.Allocator, args: []const []const u8) !ParsedC
             .messages_json = args[3],
         } } };
     }
-    if (std.mem.eql(u8, cmd, "runtime-health")) {
-        const parsed = parseOutputModeArgs(args[1..]);
-        if (parsed.args.len != 0) return error.InvalidArguments;
-        return .{ .command = .runtime_health, .output_mode = parsed.output_mode };
-    }
-    if (std.mem.eql(u8, cmd, "runtime-readiness")) {
-        const parsed = parseOutputModeArgs(args[1..]);
-        if (parsed.args.len != 0) return error.InvalidArguments;
-        return .{ .command = .runtime_readiness, .output_mode = parsed.output_mode };
-    }
-    if (std.mem.eql(u8, cmd, "request-config")) {
-        if (args.len < 2 or args.len > 3) return error.InvalidArguments;
-        return .{ .command = .{ .request_config = .{
-            .selector = args[1],
-            .reason = if (args.len == 3) args[2] else null,
-        } } };
-    }
-
     return error.UnknownCommand;
 }
 
@@ -568,12 +545,6 @@ pub fn printUsage(writer: anytype) !void {
         \\  unseal ops send-room-raw <room-id> <event-type> <content-json>
         \\  unseal ops send-to-device-raw <event-type> <txn-id> <messages-json>
         \\
-        \\Advanced compatibility commands:
-        \\  unseal ops sync-status [--json]
-        \\  unseal ops runtime-health [--json]
-        \\  unseal ops runtime-readiness [--json]
-        \\  unseal ops request-config <agent-selector> [reason]
-        \\
         \\Examples:
         \\  unseal ops runtime-status --json
         \\  unseal ops send --room !ops:hs --message "hello"
@@ -583,7 +554,6 @@ pub fn printUsage(writer: anytype) !void {
 
 fn isReadOnlyCommand(cmd: []const u8) bool {
     return std.mem.eql(u8, cmd, "rooms") or
-        std.mem.eql(u8, cmd, "sync-status") or
         std.mem.eql(u8, cmd, "runtime-status") or
         std.mem.eql(u8, cmd, "members") or
         std.mem.eql(u8, cmd, "history");
@@ -699,22 +669,13 @@ test "parseCli parses history with explicit limit" {
     }
 }
 
-test "parseCli parses sync-status with no arguments" {
-    var parsed = try parseCli(std.testing.allocator, &.{"sync-status"});
-    defer parsed.deinit(std.testing.allocator);
-    switch (parsed.command) {
-        .sync_status => {},
-        else => return error.UnexpectedCommand,
-    }
+test "parseCli rejects legacy sync-status command name" {
+    // Regression: Task 3 keeps runtime-status as the only public runtime summary command.
+    try std.testing.expectError(error.UnknownCommand, parseCli(std.testing.allocator, &.{"sync-status"}));
 }
 
-test "parseCli parses runtime-health with no arguments" {
-    var parsed = try parseCli(std.testing.allocator, &.{"runtime-health"});
-    defer parsed.deinit(std.testing.allocator);
-    switch (parsed.command) {
-        .runtime_health => {},
-        else => return error.UnexpectedCommand,
-    }
+test "parseCli rejects legacy runtime-health command name" {
+    try std.testing.expectError(error.UnknownCommand, parseCli(std.testing.allocator, &.{"runtime-health"}));
 }
 
 test "parseCli rejects legacy send-to-device command name" {
@@ -759,25 +720,16 @@ test "parseCli parses explicit raw send-to-device variant" {
     }
 }
 
-test "parseCli parses request-config with optional reason" {
-    var parsed = try parseCli(std.testing.allocator, &.{ "request-config", "Cloud Agent", "initial" });
-    defer parsed.deinit(std.testing.allocator);
-    switch (parsed.command) {
-        .request_config => |request_config| {
-            try std.testing.expectEqualStrings("Cloud Agent", request_config.selector);
-            try std.testing.expectEqualStrings("initial", request_config.reason.?);
-        },
-        else => return error.UnexpectedCommand,
-    }
+test "parseCli rejects legacy request-config command name" {
+    try std.testing.expectError(error.UnknownCommand, parseCli(std.testing.allocator, &.{
+        "request-config",
+        "Cloud Agent",
+        "initial",
+    }));
 }
 
-test "parseCli parses runtime-readiness command" {
-    var parsed = try parseCli(std.testing.allocator, &.{"runtime-readiness"});
-    defer parsed.deinit(std.testing.allocator);
-    switch (parsed.command) {
-        .runtime_readiness => {},
-        else => return error.UnexpectedCommand,
-    }
+test "parseCli rejects legacy runtime-readiness command name" {
+    try std.testing.expectError(error.UnknownCommand, parseCli(std.testing.allocator, &.{"runtime-readiness"}));
 }
 
 test "parseCli parses runtime-status command" {
@@ -1201,7 +1153,7 @@ test "ops runtime status json renders consolidated runtime state" {
     );
 }
 
-test "ops sync-status command renders persisted sync freshness without matrix transport" {
+test "renderSyncStatusForCredentialsPath renders persisted sync freshness without matrix transport" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -1266,10 +1218,12 @@ test "ops sync-status command renders persisted sync freshness without matrix tr
 
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer stdout_buf.deinit(std.testing.allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stderr_buf.deinit(std.testing.allocator);
-
-    try run(std.testing.allocator, &.{"sync-status"}, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+    try ops_surface_mod.renderSyncStatusForCredentialsPath(
+        std.testing.allocator,
+        creds_path,
+        stdout_buf.writer(std.testing.allocator),
+        .text,
+    );
 
     try std.testing.expect(std.mem.startsWith(
         u8,
@@ -1277,7 +1231,6 @@ test "ops sync-status command renders persisted sync freshness without matrix tr
         "sync_token\ts-sync-status\nlast_successful_sync_at_ms\t1000\nsync_age_ms\t",
     ));
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "sync_age_ms\t") != null);
-    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
 test "ops runtime-status command renders consolidated runtime state as json" {
@@ -1360,7 +1313,7 @@ test "ops runtime-status command renders consolidated runtime state as json" {
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
-test "ops sync-status command accepts writer interface pointers from entry wiring" {
+test "ops runtime-status command accepts writer interface pointers from entry wiring" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -1429,7 +1382,7 @@ test "ops sync-status command accepts writer interface pointers from entry wirin
     var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
 
     // Regression: entry passes `&writer.interface`; ops.run must compile and work with that wiring.
-    try run(std.testing.allocator, &.{"sync-status"}, &stdout_writer.interface, &stderr_writer.interface);
+    try run(std.testing.allocator, &.{"runtime-status"}, &stdout_writer.interface, &stderr_writer.interface);
 }
 
 test "openStoreForCredentials creates the profile-scoped Matrix store on first access" {
@@ -1501,7 +1454,7 @@ test "openStoreForCredentials creates the profile-scoped Matrix store on first a
     try std.testing.expectEqualStrings("!profile:hs", profile_rooms[0].room_id);
 }
 
-test "ops runtime-health migrates a legacy matrix db without Matrix client access" {
+test "renderRuntimeHealthForCredentialsPath migrates a legacy matrix db without Matrix client access" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -1570,18 +1523,19 @@ test "ops runtime-health migrates a legacy matrix db without Matrix client acces
 
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer stdout_buf.deinit(std.testing.allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stderr_buf.deinit(std.testing.allocator);
-
-    try run(std.testing.allocator, &.{"runtime-health"}, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+    try renderRuntimeHealthForCredentialsPath(
+        std.testing.allocator,
+        creds_path,
+        stdout_buf.writer(std.testing.allocator),
+        .text,
+    );
 
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "status: healthy"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "last_sync_success_at:"));
-    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
     try std.testing.expect(absolutePathExists(profile_db_path));
 }
 
-test "ops runtime-readiness command reports ready for fresh healthy sync state" {
+test "renderRuntimeReadinessForCredentialsPath reports ready for fresh healthy sync state" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -1635,24 +1589,20 @@ test "ops runtime-readiness command reports ready for fresh healthy sync state" 
 
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer stdout_buf.deinit(std.testing.allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stderr_buf.deinit(std.testing.allocator);
-
-    try run(
+    try renderRuntimeReadinessForCredentialsPath(
         std.testing.allocator,
-        &.{"runtime-readiness"},
+        creds_path,
         stdout_buf.writer(std.testing.allocator),
-        stderr_buf.writer(std.testing.allocator),
+        .text,
     );
 
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: ready"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "rollout_gate: pass"));
-    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
 // Regression: runtime-readiness must stay local-store-only even if the homeserver
 // value would make any accidental Matrix network access fail fast.
-test "ops runtime-readiness command stays local on unreachable homeserver" {
+test "renderRuntimeReadinessForCredentialsPath stays local on unreachable homeserver" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -1706,22 +1656,18 @@ test "ops runtime-readiness command stays local on unreachable homeserver" {
 
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer stdout_buf.deinit(std.testing.allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stderr_buf.deinit(std.testing.allocator);
-
-    try run(
+    try renderRuntimeReadinessForCredentialsPath(
         std.testing.allocator,
-        &.{"runtime-readiness"},
+        creds_path,
         stdout_buf.writer(std.testing.allocator),
-        stderr_buf.writer(std.testing.allocator),
+        .text,
     );
 
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: ready"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "rollout_gate: pass"));
-    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
-test "ops runtime-readiness command reports not-ready when sync has never succeeded" {
+test "renderRuntimeReadinessForCredentialsPath reports not-ready when sync has never succeeded" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -1771,22 +1717,18 @@ test "ops runtime-readiness command reports not-ready when sync has never succee
 
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer stdout_buf.deinit(std.testing.allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stderr_buf.deinit(std.testing.allocator);
-
-    try run(
+    try renderRuntimeReadinessForCredentialsPath(
         std.testing.allocator,
-        &.{"runtime-readiness"},
+        creds_path,
         stdout_buf.writer(std.testing.allocator),
-        stderr_buf.writer(std.testing.allocator),
+        .text,
     );
 
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: not-ready"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "rollout_gate: block"));
-    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
-test "ops runtime-readiness command reports degraded on recent sync failure" {
+test "renderRuntimeReadinessForCredentialsPath reports degraded on recent sync failure" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -1840,25 +1782,21 @@ test "ops runtime-readiness command reports degraded on recent sync failure" {
 
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer stdout_buf.deinit(std.testing.allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stderr_buf.deinit(std.testing.allocator);
-
-    try run(
+    try renderRuntimeReadinessForCredentialsPath(
         std.testing.allocator,
-        &.{"runtime-readiness"},
+        creds_path,
         stdout_buf.writer(std.testing.allocator),
-        stderr_buf.writer(std.testing.allocator),
+        .text,
     );
 
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: degraded"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "rollout_gate: block"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "last_sync_failure_error_name: TestSyncFailure"));
-    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
 // Regression: readiness must remain a local-store-only read path even when the
 // profile points at a homeserver that would fail if Matrix transport were used.
-test "ops runtime-readiness command stays local with unreachable homeserver" {
+test "renderRuntimeReadinessForCredentialsPath stays local with unreachable homeserver" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -1912,18 +1850,14 @@ test "ops runtime-readiness command stays local with unreachable homeserver" {
 
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer stdout_buf.deinit(std.testing.allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stderr_buf.deinit(std.testing.allocator);
-
-    try run(
+    try renderRuntimeReadinessForCredentialsPath(
         std.testing.allocator,
-        &.{"runtime-readiness"},
+        creds_path,
         stdout_buf.writer(std.testing.allocator),
-        stderr_buf.writer(std.testing.allocator),
+        .text,
     );
 
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "readiness: ready"));
-    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
 const CaptureState = struct {

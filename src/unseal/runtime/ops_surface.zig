@@ -13,7 +13,6 @@ pub const OutputMode = ops_render_mod.OutputMode;
 
 pub const Command = union(enum) {
     rooms,
-    sync_status,
     runtime_status,
     members: struct {
         room_id: []const u8,
@@ -54,11 +53,6 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
         const parsed = parseOutputModeArgs(args[1..]);
         if (parsed.args.len != 0) return error.InvalidArguments;
         return .{ .command = .rooms, .output_mode = parsed.output_mode };
-    }
-    if (std.mem.eql(u8, cmd, "sync-status")) {
-        const parsed = parseOutputModeArgs(args[1..]);
-        if (parsed.args.len != 0) return error.InvalidArguments;
-        return .{ .command = .sync_status, .output_mode = parsed.output_mode };
     }
     if (std.mem.eql(u8, cmd, "runtime-status")) {
         const parsed = parseOutputModeArgs(args[1..]);
@@ -271,7 +265,6 @@ pub fn printUsage(writer: anytype) !void {
     try out.writeAll(
         \\Usage:
         \\  unseal ops rooms [--json]
-        \\  unseal ops sync-status [--json]
         \\  unseal ops runtime-status [--json]
         \\  unseal ops members <room-id> [--json]
         \\  unseal ops history <room-id> [limit] [--json]
@@ -298,7 +291,6 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
 
     switch (parsed.command) {
         .rooms => try renderRoomsForCredentialsPath(allocator, creds_path, out, parsed.output_mode),
-        .sync_status => try renderSyncStatusForCredentialsPath(allocator, creds_path, out, parsed.output_mode),
         .runtime_status => try renderRuntimeStatusForCredentialsPath(allocator, creds_path, out, parsed.output_mode),
         .members => |members| try renderMembersForCredentialsPath(allocator, creds_path, members.room_id, out, parsed.output_mode),
         .history => |history| try renderHistoryForCredentialsPath(allocator, creds_path, history.room_id, history.limit, out, parsed.output_mode),
@@ -312,6 +304,10 @@ test "ops runtime-status parser accepts json flag" {
         else => return error.UnexpectedCommand,
     }
     try std.testing.expectEqual(OutputMode.json, parsed.output_mode);
+}
+
+test "ops parser rejects legacy sync-status command name" {
+    try std.testing.expectError(error.UnknownCommand, parseCli(&.{"sync-status"}));
 }
 
 test "ops with no command prints usage without error" {
