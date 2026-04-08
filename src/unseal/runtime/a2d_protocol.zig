@@ -499,13 +499,59 @@ pub const MessageMeta = struct {
     }
 };
 
+pub const MessageMetaView = struct {
+    id: []const u8,
+    agent_id: []const u8,
+    lease_id: ?[]const u8 = null,
+    reply_to: ?[]const u8 = null,
+    causation_id: ?[]const u8 = null,
+    ts: i64,
+    attempt: u32,
+    deadline_ms: ?i64 = null,
+};
+
 pub const ToolResultStatus = enum {
     completed,
     failed,
 };
 
+fn writeEnvelopePrefix(writer: anytype, msgtype: []const u8, meta: MessageMetaView) !void {
+    try writer.print(
+        "{{\"v\":1,\"msgtype\":{f},\"id\":{f},\"agent_id\":{f},\"ts\":{d},\"attempt\":{d}",
+        .{
+            std.json.fmt(msgtype, .{}),
+            std.json.fmt(meta.id, .{}),
+            std.json.fmt(meta.agent_id, .{}),
+            meta.ts,
+            meta.attempt,
+        },
+    );
+    if (meta.lease_id) |lease_id| {
+        try writer.print(",\"lease_id\":{f}", .{std.json.fmt(lease_id, .{})});
+    }
+    if (meta.deadline_ms) |deadline_ms| {
+        try writer.print(",\"deadline_ms\":{d}", .{deadline_ms});
+    }
+    if (meta.reply_to) |reply_to| {
+        try writer.print(",\"reply_to\":{f}", .{std.json.fmt(reply_to, .{})});
+    }
+    if (meta.causation_id) |causation_id| {
+        try writer.print(",\"causation_id\":{f}", .{std.json.fmt(causation_id, .{})});
+    }
+}
+
+pub const TaskAcceptedContent = struct {
+    meta: MessageMetaView,
+    task_id: []const u8,
+};
+
+pub const ToolAcceptedContent = struct {
+    meta: MessageMetaView,
+    call_id: []const u8,
+};
+
 pub const ToolResultContent = struct {
-    meta: MessageMeta,
+    meta: MessageMetaView,
     call_id: []const u8,
     status: ToolResultStatus,
     output_text: ?[]const u8 = null,
@@ -524,28 +570,7 @@ pub fn serializeToolResult(allocator: std.mem.Allocator, content: ToolResultCont
         .failed => "failed",
     };
 
-    try writer.print(
-        "{{\"v\":1,\"msgtype\":\"tool.result\",\"id\":{f},\"agent_id\":{f},\"ts\":{d},\"attempt\":{d}",
-        .{
-            std.json.fmt(content.meta.id, .{}),
-            std.json.fmt(content.meta.agent_id, .{}),
-            content.meta.ts,
-            content.meta.attempt,
-        },
-    );
-    if (content.meta.lease_id) |lease_id| {
-        try writer.print(",\"lease_id\":{f}", .{std.json.fmt(lease_id, .{})});
-    }
-    if (content.meta.deadline_ms) |deadline_ms| {
-        try writer.print(",\"deadline_ms\":{d}", .{deadline_ms});
-    }
-    if (content.meta.reply_to) |reply_to| {
-        try writer.print(",\"reply_to\":{f}", .{std.json.fmt(reply_to, .{})});
-    }
-    if (content.meta.causation_id) |causation_id| {
-        try writer.print(",\"causation_id\":{f}", .{std.json.fmt(causation_id, .{})});
-    }
-
+    try writeEnvelopePrefix(writer, "tool.result", content.meta);
     try writer.print(",\"content\":{{\"call_id\":{f},\"status\":{f}", .{
         std.json.fmt(content.call_id, .{}),
         std.json.fmt(status_str, .{}),
@@ -561,6 +586,63 @@ pub fn serializeToolResult(allocator: std.mem.Allocator, content: ToolResultCont
     }
     if (content.error_message) |error_message| {
         try writer.print(",\"error_message\":{f}", .{std.json.fmt(error_message, .{})});
+    }
+    try writer.writeAll("}}");
+
+    return buf.toOwnedSlice(allocator);
+}
+
+pub const ErrorContent = struct {
+    meta: MessageMetaView,
+    code: []const u8,
+    message: []const u8,
+    retryable: bool,
+    related_id: ?[]const u8 = null,
+    details_json: ?[]const u8 = null,
+};
+
+pub fn serializeTaskAccepted(allocator: std.mem.Allocator, content: TaskAcceptedContent) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    const writer = buf.writer(allocator);
+
+    try writeEnvelopePrefix(writer, "task.accepted", content.meta);
+    try writer.writeAll(",\"content\":{\"task_id\":");
+    try writer.print("{f}", .{std.json.fmt(content.task_id, .{})});
+    try writer.writeAll("}}");
+
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn serializeToolAccepted(allocator: std.mem.Allocator, content: ToolAcceptedContent) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    const writer = buf.writer(allocator);
+
+    try writeEnvelopePrefix(writer, "tool.accepted", content.meta);
+    try writer.writeAll(",\"content\":{\"call_id\":");
+    try writer.print("{f}", .{std.json.fmt(content.call_id, .{})});
+    try writer.writeAll("}}");
+
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn serializeError(allocator: std.mem.Allocator, content: ErrorContent) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    const writer = buf.writer(allocator);
+
+    try writeEnvelopePrefix(writer, "error", content.meta);
+    try writer.writeAll(",\"content\":{\"code\":");
+    try writer.print("{f}", .{std.json.fmt(content.code, .{})});
+    try writer.writeAll(",\"message\":");
+    try writer.print("{f}", .{std.json.fmt(content.message, .{})});
+    try writer.print(",\"retryable\":{}", .{content.retryable});
+    if (content.related_id) |related_id| {
+        try writer.print(",\"related_id\":{f}", .{std.json.fmt(related_id, .{})});
+    }
+    if (content.details_json) |details_json| {
+        try writer.print(",\"details_json\":{f}", .{std.json.fmt(details_json, .{})});
     }
     try writer.writeAll("}}");
 
@@ -881,17 +963,16 @@ test "runtime a2d_protocol normalizes legacy task.execute payload" {
 
 test "runtime a2d_protocol serializes tool.result v1 envelope" {
     const testing = std.testing;
-    var meta = MessageMeta{
-        .id = try testing.allocator.dupe(u8, "reply-1"),
-        .agent_id = try testing.allocator.dupe(u8, "@agent:hs"),
-        .lease_id = try testing.allocator.dupe(u8, "lease-1"),
+    const meta = MessageMetaView{
+        .id = "reply-1",
+        .agent_id = "@agent:hs",
+        .lease_id = "lease-1",
         .ts = 1,
         .attempt = 1,
         .deadline_ms = null,
-        .reply_to = try testing.allocator.dupe(u8, "req-1"),
-        .causation_id = try testing.allocator.dupe(u8, "req-1"),
+        .reply_to = "req-1",
+        .causation_id = "req-1",
     };
-    defer meta.deinit(testing.allocator);
 
     const json = try serializeToolResult(testing.allocator, .{
         .meta = meta,
