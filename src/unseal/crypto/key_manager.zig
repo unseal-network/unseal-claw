@@ -270,8 +270,8 @@ pub const KeyManager = struct {
         sender_device_id: []const u8,
     ) ![]u8 {
         return std.fmt.allocPrint(allocator, "!a2d_{s}_{s}:{s}", .{
-            sender_device_id,
             self.device_id,
+            sender_device_id,
             self.server_name,
         });
     }
@@ -473,15 +473,17 @@ pub const KeyManager = struct {
         sender_key: []const u8,
         ciphertext: []const u8,
     ) !?[]u8 {
-        const room_id = try self.generateA2DVirtualRoomID(allocator, sender_device_id);
-        defer allocator.free(room_id);
-
         const row = (try self.store.loadMegolmInbound(self.allocator, session_id)) orelse return null;
         defer row.deinit(self.allocator);
 
-        if (!std.mem.eql(u8, row.room_id, room_id)) return null;
+        if (!row.is_a2d) return null;
         if (row.sender_key.len != 0 and !std.mem.eql(u8, row.sender_key, sender_key)) {
             return error.SenderKeyMismatch;
+        }
+        if (sender_device_id.len != 0) {
+            const room_id = try self.generateA2DVirtualRoomID(allocator, sender_device_id);
+            defer allocator.free(room_id);
+            if (!std.mem.eql(u8, row.room_id, room_id)) return null;
         }
 
         const pickle_key = self.derivePickleKey();
@@ -583,23 +585,47 @@ pub const KeyManager = struct {
         content_json: []const u8,
         txn_id: []const u8,
     ) !void {
+        if (std.mem.eql(u8, event_type, "io.unseal.a2d")) {
+            return self.sendEncryptedA2DToUserDevices(
+                allocator,
+                sender_user_id,
+                target_user_id,
+                target_device_id,
+                content_json,
+                txn_id,
+            );
+        }
+
+        return self.sendEncryptedOlmToUserDevices(
+            allocator,
+            sender_user_id,
+            target_user_id,
+            target_device_id,
+            event_type,
+            content_json,
+            txn_id,
+        );
+    }
+
+    fn sendEncryptedOlmToUserDevices(
+        self: *KeyManager,
+        allocator: std.mem.Allocator,
+        sender_user_id: []const u8,
+        target_user_id: []const u8,
+        target_device_id: ?[]const u8,
+        event_type: []const u8,
+        content_json: []const u8,
+        txn_id: []const u8,
+    ) !void {
         const account = self.account orelse return KeyManagerError.AccountNotLoaded;
         const our_identity_key = self.identity_key orelse return KeyManagerError.IdentityKeyNotLoaded;
+        const our_signing_key = self.signing_key orelse return KeyManagerError.SigningKeyNotLoaded;
 
         const devices = try self.loadTargetDevices(allocator, target_user_id, target_device_id);
         defer {
             for (devices) |entry| entry.deinit(allocator);
             allocator.free(devices);
         }
-
-        const plaintext = try buildOlmInnerEventJson(
-            allocator,
-            sender_user_id,
-            self.device_id,
-            event_type,
-            content_json,
-        );
-        defer allocator.free(plaintext);
 
         var messages_json: std.ArrayListUnmanaged(u8) = .empty;
         defer messages_json.deinit(allocator);
@@ -634,6 +660,18 @@ pub const KeyManager = struct {
                 entry,
             );
             errdefer mutation.deinit(self.allocator);
+
+            const plaintext = try buildOlmInnerEventJson(
+                allocator,
+                sender_user_id,
+                self.device_id,
+                target_user_id,
+                device.signing_key,
+                our_signing_key,
+                event_type,
+                content_json,
+            );
+            defer allocator.free(plaintext);
 
             const ciphertext = try entry.session.encrypt(self.allocator, plaintext);
             defer self.allocator.free(ciphertext.body);
@@ -671,6 +709,127 @@ pub const KeyManager = struct {
         try self.client.sendToDevice("m.room.encrypted", txn_id, owned_messages_json);
         self.persistToStore() catch |err| {
             log.warn("persist outbound sessions after send failed: {}", .{err});
+        };
+    }
+
+    fn sendEncryptedA2DToUserDevices(
+        self: *KeyManager,
+        allocator: std.mem.Allocator,
+        sender_user_id: []const u8,
+        target_user_id: []const u8,
+        target_device_id: ?[]const u8,
+        content_json: []const u8,
+        txn_id: []const u8,
+    ) !void {
+        const signing_key = self.signing_key orelse return KeyManagerError.SigningKeyNotLoaded;
+        const identity_key = self.identity_key orelse return KeyManagerError.IdentityKeyNotLoaded;
+
+        const devices = try self.loadTargetDevices(allocator, target_user_id, target_device_id);
+        defer {
+            for (devices) |entry| entry.deinit(allocator);
+            allocator.free(devices);
+        }
+
+        var messages_json: std.ArrayListUnmanaged(u8) = .empty;
+        defer messages_json.deinit(allocator);
+        var writer = messages_json.writer(allocator);
+        try writer.print("{{{f}:{{", .{std.json.fmt(target_user_id, .{})});
+
+        var first_device = true;
+        var sent_count: usize = 0;
+
+        for (devices) |device| {
+            if (std.mem.eql(u8, sender_user_id, target_user_id) and std.mem.eql(u8, device.device_id, self.device_id)) {
+                continue;
+            }
+
+            const virtual_room_id = try buildA2DVirtualRoomIDForSend(allocator, self.device_id, device.device_id, self.server_name);
+            defer allocator.free(virtual_room_id);
+
+            var outbound = try self.loadOrCreateOutboundMegolm(allocator, virtual_room_id);
+            defer outbound.session.deinit(self.allocator);
+            defer allocator.free(outbound.session_id);
+
+            if (outbound.is_new) {
+                const session_key = try outbound.session.getSessionKey(allocator);
+                defer allocator.free(session_key);
+
+                const room_key_content = try buildRoomKeyContentJson(
+                    allocator,
+                    virtual_room_id,
+                    outbound.session_id,
+                    session_key,
+                    signing_key,
+                );
+                defer allocator.free(room_key_content);
+
+                const key_txn_id = try std.fmt.allocPrint(allocator, "{s}-key-{s}", .{ txn_id, device.device_id });
+                defer allocator.free(key_txn_id);
+
+                try self.sendEncryptedOlmToUserDevices(
+                    allocator,
+                    sender_user_id,
+                    target_user_id,
+                    device.device_id,
+                    "m.room_key",
+                    room_key_content,
+                    key_txn_id,
+                );
+            }
+
+            const plaintext = try buildMegolmA2DPlaintextEventJson(
+                allocator,
+                virtual_room_id,
+                "io.unseal.a2d",
+                content_json,
+            );
+            defer allocator.free(plaintext);
+
+            const ciphertext = try outbound.session.encrypt(allocator, plaintext);
+            defer allocator.free(ciphertext);
+
+            const pickle_key = self.derivePickleKey();
+            const pickled = try outbound.session.pickle(self.allocator, &pickle_key);
+            defer self.allocator.free(pickled);
+            const message_index = outbound.session.getMessageIndex();
+            try self.store.saveMegolmOutbound(
+                virtual_room_id,
+                outbound.session_id,
+                pickled,
+                message_index,
+                outbound.created_at,
+                true,
+                outbound.rotation_messages,
+                outbound.rotation_ms,
+            );
+
+            const encrypted_content = try buildMegolmEncryptedA2DContentJson(
+                allocator,
+                identity_key,
+                self.device_id,
+                outbound.session_id,
+                ciphertext,
+            );
+            defer allocator.free(encrypted_content);
+
+            if (!first_device) try writer.writeByte(',');
+            first_device = false;
+            sent_count += 1;
+            try writer.print("{f}:{s}", .{
+                std.json.fmt(device.device_id, .{}),
+                encrypted_content,
+            });
+        }
+
+        if (sent_count == 0) return KeyManagerError.NoTargetDevices;
+
+        try writer.writeAll("}}");
+        const owned_messages_json = try messages_json.toOwnedSlice(allocator);
+        defer allocator.free(owned_messages_json);
+
+        try self.client.sendToDevice("io.unseal.a2d", txn_id, owned_messages_json);
+        self.persistToStore() catch |err| {
+            log.warn("persist outbound a2d sessions after send failed: {}", .{err});
         };
     }
 
@@ -1087,16 +1246,22 @@ fn buildOlmInnerEventJson(
     allocator: std.mem.Allocator,
     sender_user_id: []const u8,
     sender_device_id: []const u8,
+    recipient_user_id: []const u8,
+    recipient_signing_key: []const u8,
+    sender_signing_key: []const u8,
     event_type: []const u8,
     content_json: []const u8,
 ) ![]u8 {
     return std.fmt.allocPrint(
         allocator,
-        "{{\"type\":{f},\"sender\":{f},\"sender_device\":{f},\"content\":{s}}}",
+        "{{\"type\":{f},\"sender\":{f},\"sender_device\":{f},\"recipient\":{f},\"keys\":{{\"ed25519\":{f}}},\"recipient_keys\":{{\"ed25519\":{f}}},\"content\":{s}}}",
         .{
             std.json.fmt(event_type, .{}),
             std.json.fmt(sender_user_id, .{}),
             std.json.fmt(sender_device_id, .{}),
+            std.json.fmt(recipient_user_id, .{}),
+            std.json.fmt(sender_signing_key, .{}),
+            std.json.fmt(recipient_signing_key, .{}),
             content_json,
         },
     );
@@ -1170,6 +1335,23 @@ fn buildMegolmPlaintextEventJson(
     );
 }
 
+fn buildMegolmA2DPlaintextEventJson(
+    allocator: std.mem.Allocator,
+    room_id: []const u8,
+    event_type: []const u8,
+    content_json: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"room_id\":{f},\"type\":{f},\"content\":{s}}}",
+        .{
+            std.json.fmt(room_id, .{}),
+            std.json.fmt(event_type, .{}),
+            content_json,
+        },
+    );
+}
+
 fn buildMegolmEncryptedRoomContentJson(
     allocator: std.mem.Allocator,
     sender_key: []const u8,
@@ -1185,6 +1367,38 @@ fn buildMegolmEncryptedRoomContentJson(
             std.json.fmt(ciphertext, .{}),
         },
     );
+}
+
+fn buildMegolmEncryptedA2DContentJson(
+    allocator: std.mem.Allocator,
+    sender_key: []const u8,
+    sender_device_id: []const u8,
+    session_id: []const u8,
+    ciphertext: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"sender_key\":{f},\"device_id\":{f},\"session_id\":{f},\"ciphertext\":{f}}}",
+        .{
+            std.json.fmt(sender_key, .{}),
+            std.json.fmt(sender_device_id, .{}),
+            std.json.fmt(session_id, .{}),
+            std.json.fmt(ciphertext, .{}),
+        },
+    );
+}
+
+fn buildA2DVirtualRoomIDForSend(
+    allocator: std.mem.Allocator,
+    local_device_id: []const u8,
+    target_device_id: []const u8,
+    server_name: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(allocator, "!a2d_{s}_{s}:{s}", .{
+        local_device_id,
+        target_device_id,
+        server_name,
+    });
 }
 
 fn extractEd25519Key(keys_json: []const u8) ![]const u8 {
@@ -1772,7 +1986,7 @@ test "KeyManager.storeMegolmInboundFromRoomKey saves A2D session and rejects mis
 
     const room_key_content = try std.fmt.allocPrint(
         std.testing.allocator,
-        "{{\"type\":\"m.room_key\",\"content\":{{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"room_id\":\"!a2d_OTHERDEV_MYDEV:unseal.network\",\"session_id\":\"{s}\",\"session_key\":\"{s}\",\"signing_key\":\"sender-ed25519\"}}}}",
+        "{{\"type\":\"m.room_key\",\"content\":{{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"room_id\":\"!a2d_MYDEV_OTHERDEV:unseal.network\",\"session_id\":\"{s}\",\"session_key\":\"{s}\",\"signing_key\":\"sender-ed25519\"}}}}",
         .{ session_id, session_key },
     );
     defer std.testing.allocator.free(room_key_content);
@@ -1785,7 +1999,7 @@ test "KeyManager.storeMegolmInboundFromRoomKey saves A2D session and rejects mis
     );
     defer stored.deinit(std.testing.allocator);
 
-    try std.testing.expectEqualStrings("!a2d_OTHERDEV_MYDEV:unseal.network", stored.room_id);
+    try std.testing.expectEqualStrings("!a2d_MYDEV_OTHERDEV:unseal.network", stored.room_id);
 
     const row = (try store.loadMegolmInbound(std.testing.allocator, session_id)).?;
     defer row.deinit(std.testing.allocator);
@@ -1794,7 +2008,7 @@ test "KeyManager.storeMegolmInboundFromRoomKey saves A2D session and rejects mis
 
     const bad_content = try std.fmt.allocPrint(
         std.testing.allocator,
-        "{{\"type\":\"m.room_key\",\"content\":{{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"room_id\":\"!a2d_WRONG_MYDEV:unseal.network\",\"session_id\":\"{s}\",\"session_key\":\"{s}\"}}}}",
+        "{{\"type\":\"m.room_key\",\"content\":{{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"room_id\":\"!a2d_MYDEV_WRONG:unseal.network\",\"session_id\":\"{s}\",\"session_key\":\"{s}\"}}}}",
         .{ session_id, session_key },
     );
     defer std.testing.allocator.free(bad_content);
@@ -1866,6 +2080,77 @@ test "KeyManager.megolmDecryptRoomEvent decrypts stored inbound session" {
     const decrypted = (try receiver_km.megolmDecryptRoomEvent(
         std.testing.allocator,
         room_id,
+        session_id,
+        sender_km.identity_key.?,
+        ciphertext,
+    )).?;
+    defer std.testing.allocator.free(decrypted);
+
+    try std.testing.expectEqualStrings(plaintext, decrypted);
+}
+
+test "KeyManager.megolmDecryptA2D decrypts stored A2D session without sender device hint" {
+    var sender_store = try store_mod.MatrixStore.open(std.testing.allocator, ":memory:");
+    defer sender_store.close();
+    var receiver_store = try store_mod.MatrixStore.open(std.testing.allocator, ":memory:");
+    defer receiver_store.close();
+
+    var sender_client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example.com",
+        "sender-token",
+        "ALICEDEV",
+        mockNoOpTransport,
+    );
+    defer sender_client.deinit();
+    var receiver_client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example.com",
+        "receiver-token",
+        "BOBDEV",
+        mockNoOpTransport,
+    );
+    defer receiver_client.deinit();
+
+    var sender_km = try KeyManager.init(std.testing.allocator, &sender_store, &sender_client, "ALICEDEV", "hs");
+    defer sender_km.deinit();
+    try sender_km.loadFromStore();
+
+    var receiver_km = try KeyManager.init(std.testing.allocator, &receiver_store, &receiver_client, "BOBDEV", "hs");
+    defer receiver_km.deinit();
+    try receiver_km.loadFromStore();
+
+    const outbound = try megolm.MegolmOutboundSession.init(std.testing.allocator);
+    defer outbound.deinit(std.testing.allocator);
+    const session_key = try outbound.getSessionKey(std.testing.allocator);
+    defer std.testing.allocator.free(session_key);
+    const session_id = try outbound.getSessionId(std.testing.allocator);
+    defer std.testing.allocator.free(session_id);
+
+    const room_key_content = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{{\"type\":\"m.room_key\",\"content\":{{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"room_id\":\"!a2d_BOBDEV_ALICEDEV:hs\",\"session_id\":\"{s}\",\"session_key\":\"{s}\"}}}}",
+        .{ session_id, session_key },
+    );
+    defer std.testing.allocator.free(room_key_content);
+
+    const stored = try receiver_km.storeMegolmInboundFromRoomKey(
+        std.testing.allocator,
+        "ALICEDEV",
+        sender_km.identity_key.?,
+        room_key_content,
+    );
+    defer stored.deinit(std.testing.allocator);
+
+    const plaintext = "{\"msgtype\":\"task.execute\",\"content\":{\"prompt\":\"hello a2d\"}}";
+    const ciphertext = try outbound.encrypt(std.testing.allocator, plaintext);
+    defer std.testing.allocator.free(ciphertext);
+
+    // Regression: cloud A2D payloads may omit device_id. Existing stored inbound
+    // A2D sessions should still decrypt via session_id + sender_key.
+    const decrypted = (try receiver_km.megolmDecryptA2D(
+        std.testing.allocator,
+        "",
         session_id,
         sender_km.identity_key.?,
         ciphertext,

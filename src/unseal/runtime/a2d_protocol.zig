@@ -184,16 +184,36 @@ pub const ContextAssignContent = struct {
 };
 
 fn parseIso8601ToMs(s: []const u8) !i64 {
-    if (s.len != 20) return error.InvalidIso8601;
+    if (s.len < 20) return error.InvalidIso8601;
     if (s[4] != '-' or
         s[7] != '-' or
         s[10] != 'T' or
         s[13] != ':' or
-        s[16] != ':' or
-        s[19] != 'Z')
+        s[16] != ':')
     {
         return error.InvalidIso8601;
     }
+
+    var fraction_ms: i64 = 0;
+    var tz_index: usize = 19;
+    if (s[19] == '.') {
+        tz_index = 20;
+        while (tz_index < s.len and s[tz_index] >= '0' and s[tz_index] <= '9') : (tz_index += 1) {}
+        const frac = s[20..tz_index];
+        if (frac.len == 0) return error.InvalidIso8601;
+
+        var padded: [3]u8 = .{ '0', '0', '0' };
+        const keep = @min(frac.len, padded.len);
+        for (frac[0..keep], 0..) |ch, idx| {
+            if (ch < '0' or ch > '9') return error.InvalidIso8601;
+            padded[idx] = ch;
+        }
+        for (frac[keep..]) |ch| {
+            if (ch < '0' or ch > '9') return error.InvalidIso8601;
+        }
+        fraction_ms = std.fmt.parseInt(i64, padded[0..], 10) catch return error.InvalidIso8601;
+    }
+
     const year = std.fmt.parseInt(i32, s[0..4], 10) catch return error.InvalidIso8601;
     const month = std.fmt.parseInt(u8, s[5..7], 10) catch return error.InvalidIso8601;
     const day = std.fmt.parseInt(u8, s[8..10], 10) catch return error.InvalidIso8601;
@@ -221,9 +241,34 @@ fn parseIso8601ToMs(s: []const u8) !i64 {
     const doy: i64 = @divFloor((153 * (if (m > 2) m - 3 else m + 9) + 2), 5) + day - 1;
     const doe: i64 = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
     const days: i64 = era * 146097 + doe - 719468;
+    const local_s: i64 = days * 86400 + @as(i64, hour) * 3600 + @as(i64, minute) * 60 + @as(i64, second);
 
-    const unix_s: i64 = days * 86400 + @as(i64, hour) * 3600 + @as(i64, minute) * 60 + @as(i64, second);
-    return unix_s * 1000;
+    const tz = s[tz_index..];
+    const offset_seconds: i64 = blk: {
+        if (tz.len == 1 and tz[0] == 'Z') break :blk 0;
+        if (tz.len != 6 and tz.len != 5) return error.InvalidIso8601;
+        const sign: i64 = switch (tz[0]) {
+            '+' => 1,
+            '-' => -1,
+            else => return error.InvalidIso8601,
+        };
+
+        const hours = std.fmt.parseInt(i64, tz[1..3], 10) catch return error.InvalidIso8601;
+        if (hours > 23) return error.InvalidIso8601;
+
+        const minutes = if (tz.len == 6) blk_minutes: {
+            if (tz[3] != ':') return error.InvalidIso8601;
+            break :blk_minutes std.fmt.parseInt(i64, tz[4..6], 10) catch return error.InvalidIso8601;
+        } else blk_minutes: {
+            break :blk_minutes std.fmt.parseInt(i64, tz[3..5], 10) catch return error.InvalidIso8601;
+        };
+        if (minutes > 59) return error.InvalidIso8601;
+
+        break :blk sign * (hours * 3600 + minutes * 60);
+    };
+
+    const unix_s: i64 = local_s - offset_seconds;
+    return unix_s * 1000 + fraction_ms;
 }
 
 fn parseStsPayload(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !?StsPayload {
@@ -601,6 +646,17 @@ test "parseContextAssignContent rejects malformed expires_at delimiters and time
     try testing.expectError(error.InvalidIso8601, parseContextAssignContent(testing.allocator,
         \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"expires_at":"2026-04-07T12:30:00+01:00"}
     ));
+}
+
+test "parseContextAssignContent accepts millisecond UTC expires_at" {
+    const testing = std.testing;
+
+    var content = try parseContextAssignContent(testing.allocator,
+        \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"expires_at":"2026-04-07T12:30:00.000Z"}
+    );
+    defer content.deinit(testing.allocator);
+
+    try testing.expect(content.expires_at_ms > 0);
 }
 
 test "parseContextAssignContent rejects impossible expires_at numeric values" {

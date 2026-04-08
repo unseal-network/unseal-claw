@@ -140,6 +140,24 @@ pub const RuntimeManager = struct {
         return runtime_ptr;
     }
 
+    pub fn warmRuntime(
+        self: *RuntimeManager,
+        spec: runtime_spec_mod.RuntimeSpec,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        agent_id: []const u8,
+    ) !void {
+        try spec.validate();
+        const runtime_key = try makeRuntimeKey(
+            self.allocator,
+            sender_user_id,
+            sender_device_id,
+            agent_id,
+        );
+        defer self.allocator.free(runtime_key);
+        _ = try self.ensureRuntime(runtime_key, spec);
+    }
+
     pub fn executeConversationTurn(
         self: *RuntimeManager,
         spec: runtime_spec_mod.RuntimeSpec,

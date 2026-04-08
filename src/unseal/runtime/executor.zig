@@ -36,6 +36,17 @@ pub const Executor = struct {
         return try self.runtime_manager.executeConversationTurn(spec, request);
     }
 
+    pub fn warmRuntime(
+        self: *Executor,
+        spec: runtime_spec_mod.RuntimeSpec,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        agent_id: []const u8,
+    ) !void {
+        try spec.validate();
+        try self.runtime_manager.warmRuntime(spec, sender_user_id, sender_device_id, agent_id);
+    }
+
     pub fn executeDelegatedTask(
         self: *Executor,
         comptime ToolsApi: type,

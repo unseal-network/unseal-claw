@@ -324,6 +324,23 @@ pub fn selectAgentUserId(
     return selected orelse error.AgentNotFound;
 }
 
+pub fn listAgentUserIds(
+    allocator: std.mem.Allocator,
+    agents_json: []const u8,
+) ![][]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, agents_json, .{});
+    defer parsed.deinit();
+
+    var out: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (out.items) |value| allocator.free(value);
+        out.deinit(allocator);
+    }
+
+    try collectAgentUserIds(allocator, &out, parsed.value);
+    return out.toOwnedSlice(allocator);
+}
+
 fn selectAgentUserIdFromValue(
     allocator: std.mem.Allocator,
     value: std.json.Value,
@@ -361,6 +378,35 @@ fn selectAgentUserIdFromValue(
         else => error.ExpectedJsonObject,
     };
 }
+
+fn collectAgentUserIds(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged([]u8),
+    value: std.json.Value,
+) !void {
+    switch (value) {
+        .array => |items| {
+            for (items.items) |item| try collectAgentUserIds(allocator, out, item);
+        },
+        .object => |obj| {
+            if (obj.get("agents")) |agents| try collectAgentUserIds(allocator, out, agents);
+            if (obj.get("items")) |items| try collectAgentUserIds(allocator, out, items);
+
+            const user_id = deriveAgentUserId(allocator, obj) catch |err| switch (err) {
+                error.MissingAgentLocalpart, error.MissingServerName => return,
+                else => return err,
+            };
+            errdefer allocator.free(user_id);
+
+            for (out.items) |existing| {
+                if (std.mem.eql(u8, existing, user_id)) return;
+            }
+            try out.append(allocator, user_id);
+        },
+        else => {},
+    }
+}
+
 
 fn agentMatchesSelector(obj: std.json.ObjectMap, selector: []const u8) bool {
     if (jsonStringField(obj, "user_id")) |value| {

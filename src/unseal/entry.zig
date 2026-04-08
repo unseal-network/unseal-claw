@@ -206,6 +206,11 @@ fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
         };
     }
 
+    try runtime.start();
+    runtime.bootstrapCloudAgents() catch |err| {
+        log.warn("auto agent context sync failed: {s}", .{@errorName(err)});
+    };
+
     var bw_buf: [256]u8 = undefined;
     var bw = std.fs.File.stdout().writer(&bw_buf);
     try bw.interface.print("unseal runtime starting (homeserver={s})\n", .{login.creds.homeserver});

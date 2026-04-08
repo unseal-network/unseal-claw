@@ -1385,6 +1385,7 @@ pub const MatrixStore = struct {
         };
     }
 
+
     pub fn saveDeviceKey(
         self: *MatrixStore,
         user_id: []const u8,

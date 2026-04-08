@@ -155,7 +155,7 @@ test "daemon helpers keep pending A2D ownership on key manager allocator" {
 
     const room_key_event_content = try std.fmt.allocPrint(
         std.testing.allocator,
-        "{{\"type\":\"m.room_key\",\"sender_device\":\"ALICEDEV\",\"content\":{{\"room_id\":\"!a2d_ALICEDEV_DEVICE:hs\",\"session_id\":\"{s}\",\"session_key\":\"{s}\",\"algorithm\":\"m.megolm.v1.aes-sha2\"}}}}",
+        "{{\"type\":\"m.room_key\",\"sender_device\":\"ALICEDEV\",\"content\":{{\"room_id\":\"!a2d_DEVICE_ALICEDEV:hs\",\"session_id\":\"{s}\",\"session_key\":\"{s}\",\"algorithm\":\"m.megolm.v1.aes-sha2\"}}}}",
         .{ session_id, session_key },
     );
     defer std.testing.allocator.free(room_key_event_content);

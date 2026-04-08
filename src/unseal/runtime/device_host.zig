@@ -10,12 +10,14 @@ const lease_store_mod = @import("lease_store.zig");
 const memory_client_mod = @import("memory_client.zig");
 const reply_bridge_mod = @import("reply_bridge.zig");
 const skill_client_mod = @import("skill_client.zig");
+const runtime_spec_mod = @import("runtime_spec.zig");
 const api_unseal_mod = @import("../matrix/api_unseal.zig");
 const client_mod = @import("../matrix/client.zig");
 const events_mod = @import("../matrix/events.zig");
 const key_manager_mod = @import("../crypto/key_manager.zig");
 
 const MAX_HYDRATED_ROOMS: usize = 32;
+const log = std.log.scoped(.unseal_runtime);
 
 fn buildTargetedMessagesJson(
     allocator: std.mem.Allocator,
@@ -200,6 +202,7 @@ pub const DeviceRuntimeHost = struct {
     allocator: std.mem.Allocator,
     matrix_client: *client_mod.MatrixClient,
     key_manager: ?*key_manager_mod.KeyManager,
+    local_user_id: []u8,
     workspace_dir: []u8,
     lease_store: lease_store_mod.LeaseStore,
     entry: a2d_entry_mod.A2DEntry,
@@ -213,11 +216,15 @@ pub const DeviceRuntimeHost = struct {
         allocator: std.mem.Allocator,
         matrix_client: *client_mod.MatrixClient,
         key_manager: ?*key_manager_mod.KeyManager,
+        local_user_id: []const u8,
         lease_dir: []const u8,
         workspace_dir: []const u8,
     ) !*DeviceRuntimeHost {
         const host = try allocator.create(DeviceRuntimeHost);
         errdefer allocator.destroy(host);
+
+        const owned_local_user_id = try allocator.dupe(u8, local_user_id);
+        errdefer allocator.free(owned_local_user_id);
 
         const owned_workspace_dir = try allocator.dupe(u8, workspace_dir);
         errdefer allocator.free(owned_workspace_dir);
@@ -229,6 +236,7 @@ pub const DeviceRuntimeHost = struct {
             .allocator = allocator,
             .matrix_client = matrix_client,
             .key_manager = key_manager,
+            .local_user_id = owned_local_user_id,
             .workspace_dir = owned_workspace_dir,
             .lease_store = lease_store,
             .entry = undefined,
@@ -248,22 +256,39 @@ pub const DeviceRuntimeHost = struct {
         self.room_memory_order.deinit(self.allocator);
         self.executor.deinit();
         self.lease_store.deinit();
+        self.allocator.free(self.local_user_id);
         self.allocator.free(self.workspace_dir);
         self.allocator.destroy(self);
     }
 
     fn nextTxnId(self: *DeviceRuntimeHost, prefix: []const u8) ![]u8 {
         self.txn_counter += 1;
-        return std.fmt.allocPrint(self.allocator, "{s}-{d}", .{ prefix, self.txn_counter });
+        return std.fmt.allocPrint(self.allocator, "{s}-{d}-{d}", .{
+            prefix,
+            std.time.nanoTimestamp(),
+            self.txn_counter,
+        });
     }
 
     fn sendToDevice(self: *DeviceRuntimeHost, target: reply_bridge_mod.ReplyTarget, message_json: []const u8) !void {
-        const messages_json = try buildTargetedMessagesJson(self.allocator, target.user_id, target.device_id, message_json);
-        defer self.allocator.free(messages_json);
-
         const txn_id = try self.nextTxnId("a2d");
         defer self.allocator.free(txn_id);
 
+        if (self.key_manager) |key_manager| {
+            try key_manager.sendEncryptedToUserDevices(
+                self.allocator,
+                self.local_user_id,
+                target.user_id,
+                target.device_id,
+                events_mod.EVENT_A2D,
+                message_json,
+                txn_id,
+            );
+            return;
+        }
+
+        const messages_json = try buildTargetedMessagesJson(self.allocator, target.user_id, target.device_id, message_json);
+        defer self.allocator.free(messages_json);
         try self.matrix_client.sendToDevice(events_mod.EVENT_A2D, txn_id, messages_json);
     }
 
@@ -271,12 +296,24 @@ pub const DeviceRuntimeHost = struct {
         const content_json = try a2d_protocol_mod.serializeContextRequest(self.allocator, reason);
         defer self.allocator.free(content_json);
 
-        const messages_json = try buildTargetedMessagesJson(self.allocator, sender_user_id, sender_device_id, content_json);
-        defer self.allocator.free(messages_json);
-
         const txn_id = try self.nextTxnId("ctx-req");
         defer self.allocator.free(txn_id);
 
+        if (self.key_manager) |key_manager| {
+            try key_manager.sendEncryptedToUserDevices(
+                self.allocator,
+                self.local_user_id,
+                sender_user_id,
+                sender_device_id,
+                events_mod.EVENT_A2D,
+                content_json,
+                txn_id,
+            );
+            return;
+        }
+
+        const messages_json = try buildTargetedMessagesJson(self.allocator, sender_user_id, sender_device_id, content_json);
+        defer self.allocator.free(messages_json);
         try self.matrix_client.sendToDevice(events_mod.EVENT_A2D, txn_id, messages_json);
     }
 
@@ -287,7 +324,7 @@ pub const DeviceRuntimeHost = struct {
         if (self.key_manager) |key_manager| {
             const event_id = try key_manager.sendRoomEvent(
                 self.allocator,
-                self.matrix_client.device_id,
+                self.local_user_id,
                 payload.room_id,
                 payload.event_type,
                 payload.content_json,
@@ -426,7 +463,9 @@ pub const DeviceRuntimeHost = struct {
     fn executeTask(self: *DeviceRuntimeHost, execution: *const a2d_entry_mod.ExecutionOutcome) !void {
         const agent_memory = self.agent_memory_cache.get(execution.execution_request.agent_id);
         const room_memory = if (execution.execution_request.room_id) |room_id| blk: {
-            try self.hydrateRoomWorkingMemory(room_id);
+            self.hydrateRoomWorkingMemory(room_id) catch |err| {
+                log.warn("unseal_runtime: room working memory hydrate failed for {s}: {}", .{ room_id, err });
+            };
             break :blk self.room_memory_cache.get(room_id);
         } else null;
 
@@ -510,7 +549,21 @@ pub const DeviceRuntimeHost = struct {
 
         switch (outcome) {
             .lease_assigned => |lease| {
-                try self.hydrateAgentWorkingMemory(lease.agent_id);
+                self.hydrateAgentWorkingMemory(lease.agent_id) catch |err| {
+                    log.warn("unseal_runtime: agent working memory hydrate failed for {s}: {}", .{ lease.agent_id, err });
+                };
+                var active_lease = (try self.lease_store.loadActiveForSender(
+                    self.allocator,
+                    sender_user_id,
+                    sender_device_id,
+                    now_ms,
+                )) orelse return error.MissingActiveLeaseAfterAssign;
+                defer active_lease.deinit(self.allocator);
+
+                var spec = try runtime_spec_mod.RuntimeSpec.fromLease(self.allocator, active_lease);
+                defer spec.deinit(self.allocator);
+                try self.executor.warmRuntime(spec, sender_user_id, sender_device_id, lease.agent_id);
+                log.info("unseal_runtime: runtime warmed for {s} via {s}/{s}", .{ lease.agent_id, sender_user_id, sender_device_id });
             },
             .context_request_needed => |value| {
                 try self.sendContextRequest(value.sender_user_id, value.sender_device_id, value.reason);
@@ -645,7 +698,7 @@ fn makeHost(
     lease_dir: []const u8,
     workspace_dir: []const u8,
 ) !*DeviceRuntimeHost {
-    return try DeviceRuntimeHost.init(allocator, matrix_client, null, lease_dir, workspace_dir);
+    return try DeviceRuntimeHost.init(allocator, matrix_client, null, "@local:example.com", lease_dir, workspace_dir);
 }
 
 fn writeLocalSkillFixture(workspace_dir: []const u8, skill_name: []const u8) !void {

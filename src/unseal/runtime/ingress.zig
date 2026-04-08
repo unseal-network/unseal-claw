@@ -1,10 +1,12 @@
 const std = @import("std");
 
+const api_unseal_mod = @import("../matrix/api_unseal.zig");
 const channel_mod = @import("../channel.zig");
 const config_bridge = @import("../config_bridge.zig");
 const config_mod = @import("../../config.zig");
 const client_mod = @import("../matrix/client.zig");
 const setup_mod = @import("../setup.zig");
+const log = std.log.scoped(.unseal_ingress);
 
 fn applyLiveMatrixIdentity(
     channel: *channel_mod.UnsealChannel,
@@ -54,6 +56,7 @@ pub const IngressRuntime = struct {
         errdefer self.channel.deinit();
 
         self.channel.setMatrixClient(self.session.client());
+        self.channel.key_manager = self.session.keyManager();
         try self.session.daemon().registerHandler(self.channel.eventHandler());
         return self;
     }
@@ -87,10 +90,44 @@ pub const IngressRuntime = struct {
     }
 
     pub fn deinit(self: *IngressRuntime) void {
+        self.channel.matrix_client = null;
+        self.channel.key_manager = null;
+        self.channel.daemon = null;
+        self.channel.store = null;
         self.session.deinit();
         self.channel.deinit();
         self.config.deinit();
         self.allocator.destroy(self);
+    }
+
+    pub fn start(self: *IngressRuntime) !void {
+        try self.session.startSync();
+    }
+
+    pub fn bootstrapCloudAgents(self: *IngressRuntime) !void {
+        var api = api_unseal_mod.UnsealApiClient.init(self.allocator, self.session.client());
+        const agents_json = api.listAgents() catch |err| {
+            log.warn("bootstrapCloudAgents listAgents failed: {s}", .{@errorName(err)});
+            return;
+        };
+        defer self.allocator.free(agents_json);
+
+        const agent_user_ids = api_unseal_mod.listAgentUserIds(self.allocator, agents_json) catch |err| {
+            log.warn("bootstrapCloudAgents parse failed: {s}", .{@errorName(err)});
+            return;
+        };
+        defer {
+            for (agent_user_ids) |user_id| self.allocator.free(user_id);
+            self.allocator.free(agent_user_ids);
+        }
+
+        log.info("bootstrapCloudAgents discovered {d} agent(s)", .{agent_user_ids.len});
+        for (agent_user_ids) |agent_user_id| {
+            log.info("bootstrapCloudAgents requesting context for {s}", .{agent_user_id});
+            self.channel.sendContextRequest(agent_user_id, "startup-bootstrap") catch |err| {
+                log.warn("bootstrapCloudAgents request failed for {s}: {s}", .{ agent_user_id, @errorName(err) });
+            };
+        }
     }
 };
 

@@ -369,6 +369,7 @@ pub const UnsealChannel = struct {
             self.allocator,
             matrix_client,
             self.key_manager,
+            self.user_id,
             lease_dir,
             workspace_dir,
         );
@@ -386,17 +387,36 @@ pub const UnsealChannel = struct {
         target_device_id: ?[]const u8,
         reason: ?[]const u8,
     ) !void {
-        const mc = self.matrix_client orelse return error.NotStarted;
         const content_json = try a2d_mod.serializeContextRequest(self.allocator, reason);
         defer self.allocator.free(content_json);
 
-        const messages_json = try buildTargetedMessagesJson(self.allocator, target_user_id, target_device_id, content_json);
-        defer self.allocator.free(messages_json);
-
         self.txn_counter += 1;
-        const txn_id = try std.fmt.allocPrint(self.allocator, "ctx-req-{d}", .{self.txn_counter});
+        const txn_id = try std.fmt.allocPrint(self.allocator, "ctx-req-{d}-{d}", .{
+            std.time.nanoTimestamp(),
+            self.txn_counter,
+        });
         defer self.allocator.free(txn_id);
 
+        if (self.key_manager) |key_manager| {
+            log.info("unseal: sending encrypted context.request to {s}{s}", .{
+                target_user_id,
+                if (target_device_id) |value| value else "/*",
+            });
+            try key_manager.sendEncryptedToUserDevices(
+                self.allocator,
+                self.user_id,
+                target_user_id,
+                target_device_id,
+                events_mod.EVENT_A2D,
+                content_json,
+                txn_id,
+            );
+            return;
+        }
+
+        const mc = self.matrix_client orelse return error.NotStarted;
+        const messages_json = try buildTargetedMessagesJson(self.allocator, target_user_id, target_device_id, content_json);
+        defer self.allocator.free(messages_json);
         try mc.sendToDevice(events_mod.EVENT_A2D, txn_id, messages_json);
     }
 
@@ -482,7 +502,10 @@ pub const UnsealChannel = struct {
         defer allocator.free(messages_json);
 
         self.txn_counter += 1;
-        const txn_id = std.fmt.allocPrint(allocator, "d2d-{d}", .{self.txn_counter}) catch |err| {
+        const txn_id = std.fmt.allocPrint(allocator, "d2d-{d}-{d}", .{
+            std.time.nanoTimestamp(),
+            self.txn_counter,
+        }) catch |err| {
             log.warn("unseal: failed to allocate approval txn id: {}", .{err});
             return false;
         };

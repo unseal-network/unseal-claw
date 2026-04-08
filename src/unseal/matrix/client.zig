@@ -264,6 +264,9 @@ pub const MatrixClient = struct {
 
         const body = try std.fmt.allocPrint(self.allocator, "{{\"messages\":{s}}}", .{messages_json});
         defer self.allocator.free(body);
+        if (std.mem.eql(u8, event_type, "io.unseal.a2d") or std.mem.eql(u8, event_type, "m.room.encrypted")) {
+            std.log.info("[A2D SEND] type={s} txn={s} body={s}", .{ event_type, txn_id, body });
+        }
         var headers = [_][2][]const u8{.{ "Content-Type", "application/json" }};
 
         const req = HttpRequest{
