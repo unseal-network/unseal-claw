@@ -384,6 +384,40 @@ pub const MatrixClient = struct {
         return try rooms.toOwnedSlice(self.allocator);
     }
 
+    pub fn createDirectMessageRoom(self: *MatrixClient, target_user_id: []const u8) ![]u8 {
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer url_buf.deinit();
+        try url_buf.writer().print(
+            "{s}/_matrix/client/v3/createRoom",
+            .{self.base_url},
+        );
+        const url = try url_buf.toOwnedSlice();
+        defer self.allocator.free(url);
+
+        const body = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"is_direct\":true,\"preset\":\"trusted_private_chat\",\"invite\":[{f}]}}",
+            .{std.json.fmt(target_user_id, .{})},
+        );
+        defer self.allocator.free(body);
+
+        var headers = [_][2][]const u8{.{ "Content-Type", "application/json" }};
+        const resp = try self.sendAuthorizedRequest(.{
+            .method = "POST",
+            .url = url,
+            .body = body,
+            .headers = headers[0..],
+        }, headers[0..]);
+        defer self.allocator.free(resp.body);
+        if (resp.status != 200) return error.CreateRoomFailed;
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{});
+        defer parsed.deinit();
+        const root = try expectObjectValue(parsed.value);
+        const room_id = try expectStringValue(root.get("room_id") orelse return error.MissingRoomId);
+        return try self.allocator.dupe(u8, room_id);
+    }
+
     pub fn uploadKeys(self: *MatrixClient, device_keys_json: []const u8, one_time_keys_json: []const u8) !void {
         var url_buf = std.array_list.Managed(u8).init(self.allocator);
         defer url_buf.deinit();

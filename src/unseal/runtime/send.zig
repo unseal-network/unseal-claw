@@ -197,6 +197,58 @@ pub fn sendRoomMessage(
     return buildSendResult(allocator, room_id, "m.room.message", event_id, txn_id);
 }
 
+pub fn resolveDirectMessageRoom(
+    allocator: std.mem.Allocator,
+    store: *store_mod.MatrixStore,
+    matrix: *client_mod.MatrixClient,
+    sender_user_id: []const u8,
+    target_user_id: []const u8,
+) ![]u8 {
+    if (try store.findDirectMessageRoom(allocator, sender_user_id, target_user_id)) |room_id| {
+        return room_id;
+    }
+
+    const room_id = try matrix.createDirectMessageRoom(target_user_id);
+    errdefer allocator.free(room_id);
+
+    try store.upsertRoom(room_id, null, null);
+    try store.upsertRoomMember(room_id, sender_user_id, "join", null);
+    try store.upsertRoomMember(room_id, target_user_id, "invite", null);
+
+    return room_id;
+}
+
+pub fn sendDirectMessage(
+    allocator: std.mem.Allocator,
+    store: *store_mod.MatrixStore,
+    matrix: *client_mod.MatrixClient,
+    key_manager: *key_manager_mod.KeyManager,
+    sender_user_id: []const u8,
+    target_user_id: []const u8,
+    message: []const u8,
+    mentions: []const []const u8,
+    reply_to: ?[]const u8,
+) !ops_models_mod.SendResult {
+    const room_id = try resolveDirectMessageRoom(
+        allocator,
+        store,
+        matrix,
+        sender_user_id,
+        target_user_id,
+    );
+    defer allocator.free(room_id);
+
+    return sendRoomMessage(
+        allocator,
+        key_manager,
+        sender_user_id,
+        room_id,
+        message,
+        mentions,
+        reply_to,
+    );
+}
+
 pub fn sendEncryptedToDevice(
     allocator: std.mem.Allocator,
     key_manager: *key_manager_mod.KeyManager,
@@ -553,6 +605,120 @@ test "sendRoomEvent returns normalized send result DTO" {
     try std.testing.expect(std.mem.startsWith(u8, result.event_id.?, "$"));
 }
 
+test "chat reuses existing dm room for target user id" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+    try store.upsertRoom("!dm-z:hs.example", null, null);
+    try store.upsertRoomMember("!dm-z:hs.example", "@target:hs.example", "join", null);
+    try store.upsertRoomMember("!dm-z:hs.example", "@local:hs.example", "join", null);
+    try store.upsertRoom("!dm-a:hs.example", null, null);
+    try store.upsertRoomMember("!dm-a:hs.example", "@target:hs.example", "join", null);
+    try store.upsertRoomMember("!dm-a:hs.example", "@local:hs.example", "join", null);
+    try store.upsertRoom("!group:hs.example", null, null);
+    try store.upsertRoomMember("!group:hs.example", "@target:hs.example", "join", null);
+    try store.upsertRoomMember("!group:hs.example", "@local:hs.example", "join", null);
+    try store.upsertRoomMember("!group:hs.example", "@extra:hs.example", "join", null);
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const result = try sendDirectMessage(
+        allocator,
+        &store,
+        &matrix,
+        &key_manager,
+        "@local:hs.example",
+        "@target:hs.example",
+        "hello",
+        &.{},
+        null,
+    );
+    defer result.deinit(allocator);
+
+    try std.testing.expect(state.last_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/rooms/%21dm-a%3Ahs.example/send/m.room.message/") != null);
+    try std.testing.expectEqualStrings("!dm-a:hs.example", result.destination);
+}
+
+test "chat creates dm room when no existing dm is found" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const result = try sendDirectMessage(
+        allocator,
+        &store,
+        &matrix,
+        &key_manager,
+        "@local:hs.example",
+        "@target:hs.example",
+        "hello",
+        &.{},
+        null,
+    );
+    defer result.deinit(allocator);
+
+    try std.testing.expect(state.last_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/rooms/%21created-dm%3Ahs.example/send/m.room.message/") != null);
+    try std.testing.expectEqualStrings("!created-dm:hs.example", result.destination);
+
+    const resolved_room_id = try store.findDirectMessageRoom(allocator, "@local:hs.example", "@target:hs.example");
+    defer if (resolved_room_id) |room_id| allocator.free(room_id);
+    try std.testing.expectEqualStrings("!created-dm:hs.example", resolved_room_id.?);
+}
+
 test "sendEncryptedToDevice does not require the sync loop" {
     const allocator = std.testing.allocator;
     var state = CaptureState{ .allocator = allocator };
@@ -795,6 +961,17 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
         return .{
             .status = 200,
             .body = try allocator.dupe(u8, response_body),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/createRoom") != null) {
+        if (state.last_url) |value| allocator.free(value);
+        state.last_url = try allocator.dupe(u8, req.url);
+        if (state.send_body) |value| allocator.free(value);
+        state.send_body = if (req.body) |value| try allocator.dupe(u8, value) else null;
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{\"room_id\":\"!created-dm:hs.example\"}"),
         };
     }
 

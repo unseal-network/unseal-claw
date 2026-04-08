@@ -1,5 +1,11 @@
 const std = @import("std");
-const build_options = @import("build_options");
+const builtin = @import("builtin");
+const build_options = if (builtin.is_test)
+    struct {
+        pub const enable_sqlite = true;
+    }
+else
+    @import("build_options");
 const c = @cImport({
     @cInclude("stdlib.h");
 });
@@ -16,6 +22,8 @@ const ops_render_mod = @import("runtime/ops_render.zig");
 const ops_surface_mod = @import("runtime/ops_surface.zig");
 const runtime_send_mod = @import("runtime/send.zig");
 const unseal_setup = @import("setup.zig");
+
+var ops_test_transport: if (builtin.is_test) ?client_mod.TransportFn else void = if (builtin.is_test) null else {};
 
 pub const Command = union(enum) {
     rooms,
@@ -279,6 +287,30 @@ pub fn sendRoomMessage(
     );
 }
 
+pub fn sendChatMessage(
+    allocator: std.mem.Allocator,
+    sender_user_id: []const u8,
+    store: *store_mod.MatrixStore,
+    matrix: *client_mod.MatrixClient,
+    key_manager: *key_manager_mod.KeyManager,
+    target_user_id: []const u8,
+    message: []const u8,
+    mentions: []const []const u8,
+    reply_to: ?[]const u8,
+) !ops_models_mod.SendResult {
+    return runtime_send_mod.sendDirectMessage(
+        allocator,
+        store,
+        matrix,
+        key_manager,
+        sender_user_id,
+        target_user_id,
+        message,
+        mentions,
+        reply_to,
+    );
+}
+
 fn writeJsonString(writer: anytype, value: []const u8) !void {
     try writer.print("{f}", .{std.json.fmt(value, .{})});
 }
@@ -381,11 +413,6 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
     };
     defer parsed.deinit(allocator);
 
-    switch (parsed.command) {
-        .chat => return error.NotImplemented,
-        else => {},
-    }
-
     const creds_path = try credentialsPath(allocator);
     defer allocator.free(creds_path);
 
@@ -454,8 +481,35 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
 
             try renderSendResult(out, result, parsed.output_mode);
         },
-        .chat => {
-            return error.NotImplemented;
+        .chat => |chat| {
+            var ops_client = try loadOpsClient(allocator, creds_path);
+            defer ops_client.deinit(allocator);
+            var store = try openStoreForCredentials(allocator, creds_path);
+            defer store.close();
+            var key_manager = try key_manager_mod.KeyManager.init(
+                allocator,
+                &store,
+                &ops_client.matrix,
+                ops_client.creds.device_id,
+                extractServerName(ops_client.creds.user_id),
+            );
+            defer key_manager.deinit();
+            try key_manager.loadFromStore();
+
+            const result = try sendChatMessage(
+                allocator,
+                ops_client.creds.user_id,
+                &store,
+                &ops_client.matrix,
+                &key_manager,
+                chat.user_id,
+                chat.message,
+                chat.mentions.items,
+                chat.reply_to,
+            );
+            defer result.deinit(allocator);
+
+            try renderSendResult(out, result, parsed.output_mode);
         },
         .send_room => |send_room| {
             var ops_client = try loadOpsClient(allocator, creds_path);
@@ -559,6 +613,13 @@ fn opsTransport(
     };
 }
 
+fn currentOpsTransport() client_mod.TransportFn {
+    if (builtin.is_test) {
+        if (ops_test_transport) |transport| return transport;
+    }
+    return opsTransport;
+}
+
 fn loadOpsClient(allocator: std.mem.Allocator, creds_path: []const u8) !LoadedOpsClient {
     var creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
     errdefer creds.deinit(allocator);
@@ -570,7 +631,7 @@ fn loadOpsClient(allocator: std.mem.Allocator, creds_path: []const u8) !LoadedOp
         client.creds.homeserver,
         client.creds.access_token,
         client.creds.device_id,
-        opsTransport,
+        currentOpsTransport(),
     );
     return client;
 }
@@ -1426,6 +1487,17 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
         };
     }
 
+    if (std.mem.indexOf(u8, req.url, "/createRoom") != null) {
+        if (state.send_url) |value| allocator.free(value);
+        if (state.send_body) |value| allocator.free(value);
+        state.send_url = try allocator.dupe(u8, req.url);
+        state.send_body = if (req.body) |value| try allocator.dupe(u8, value) else null;
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{\"room_id\":\"!created-dm:hs.example\"}"),
+        };
+    }
+
     if (std.mem.indexOf(u8, req.url, "/rooms/") != null) {
         if (state.send_url) |value| allocator.free(value);
         if (state.send_body) |value| allocator.free(value);
@@ -1508,6 +1580,95 @@ test "sendRoomEvent uses semantic room message path" {
     try std.testing.expectEqualStrings("m.room.message", result.event_type);
     try std.testing.expect(result.event_id != null);
     try std.testing.expect(result.transaction_id != null);
+}
+
+test "ops chat command returns resolved room information as json" {
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+    ops_test_transport = captureTransport;
+    defer ops_test_transport = null;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
+        .access_token = try std.testing.allocator.dupe(u8, "token"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVICE"),
+        .user_id = try std.testing.allocator.dupe(u8, "@local:hs.example"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+    try store.upsertRoom("!dm-room:hs.example", null, null);
+    try store.upsertRoomMember("!dm-room:hs.example", "@local:hs.example", "join", null);
+    try store.upsertRoomMember("!dm-room:hs.example", "@target:hs.example", "join", null);
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(
+        std.testing.allocator,
+        &.{ "chat", "--user", "@target:hs.example", "--message", "hello", "--json" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"destination\":\"!dm-room:hs.example\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"event_type\":\"m.room.message\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
 test "requestConfigForSelectedAgent targets selected Matrix user id" {

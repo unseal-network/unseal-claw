@@ -1703,6 +1703,35 @@ pub const MatrixStore = struct {
         }
         return try rows.toOwnedSlice(allocator);
     }
+
+    pub fn findDirectMessageRoom(
+        self: *MatrixStore,
+        allocator: std.mem.Allocator,
+        local_user_id: []const u8,
+        target_user_id: []const u8,
+    ) !?[]u8 {
+        const sql =
+            "SELECT room_id FROM room_members " ++
+            "GROUP BY room_id " ++
+            "HAVING SUM(CASE WHEN user_id = ?1 AND membership IN ('join', 'invite') THEN 1 ELSE 0 END) = 1 " ++
+            "AND SUM(CASE WHEN user_id = ?2 AND membership IN ('join', 'invite') THEN 1 ELSE 0 END) = 1 " ++
+            "AND SUM(CASE WHEN membership IN ('join', 'invite') THEN 1 ELSE 0 END) = 2 " ++
+            "ORDER BY room_id LIMIT 1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, local_user_id);
+        try bindText(stmt, 2, target_user_id);
+
+        rc = c.sqlite3_step(stmt);
+        if (rc == c.SQLITE_DONE) return null;
+        if (rc != c.SQLITE_ROW) return error.StepFailed;
+
+        const room_ptr = c.sqlite3_column_text(stmt, 0);
+        const room_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+        return try allocator.dupe(u8, room_ptr[0..room_len]);
+    }
 };
 
 test "MatrixStore: open and close" {
@@ -1894,6 +1923,30 @@ test "MatrixStore: room members round-trip" {
     try std.testing.expectEqualStrings("@bob:hs", members[1].user_id);
     try std.testing.expectEqualStrings("invite", members[1].membership);
     try std.testing.expect(members[1].display_name == null);
+}
+
+test "MatrixStore: findDirectMessageRoom returns deterministic candidate by target user id" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.upsertRoomMember("!dm-z:hs", "@local:hs", "join", null);
+    try store.upsertRoomMember("!dm-z:hs", "@target:hs", "join", null);
+    try store.upsertRoomMember("!dm-a:hs", "@local:hs", "join", null);
+    try store.upsertRoomMember("!dm-a:hs", "@target:hs", "invite", null);
+    try store.upsertRoomMember("!group:hs", "@local:hs", "join", null);
+    try store.upsertRoomMember("!group:hs", "@target:hs", "join", null);
+    try store.upsertRoomMember("!group:hs", "@extra:hs", "join", null);
+
+    const room_id = (try store.findDirectMessageRoom(std.testing.allocator, "@local:hs", "@target:hs")) orelse return error.ExpectedRoomId;
+    defer std.testing.allocator.free(room_id);
+
+    try std.testing.expectEqualStrings("!dm-a:hs", room_id);
 }
 
 test "MatrixStore: room state round-trip and upsert" {
