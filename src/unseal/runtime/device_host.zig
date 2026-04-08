@@ -7,6 +7,7 @@ const a2d_entry_mod = @import("a2d_entry.zig");
 const a2d_protocol_mod = @import("a2d_protocol.zig");
 const executor_mod = @import("executor.zig");
 const lease_store_mod = @import("lease_store.zig");
+const message_tracker_mod = @import("message_tracker.zig");
 const memory_client_mod = @import("memory_client.zig");
 const reply_bridge_mod = @import("reply_bridge.zig");
 const skill_client_mod = @import("skill_client.zig");
@@ -132,8 +133,79 @@ fn removeOwnedRoomMemory(
     }
 }
 
+fn dupeOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
+    if (value) |slice| return try allocator.dupe(u8, slice);
+    return null;
+}
+
 fn toTaskResultStatus(success: bool) a2d_protocol_mod.TaskResultStatus {
     return if (success) .completed else .failed;
+}
+
+fn makeResponseId(allocator: std.mem.Allocator, prefix: []const u8, request_id: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}-{s}", .{ prefix, request_id });
+}
+
+fn buildErrorMeta(
+    allocator: std.mem.Allocator,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+) !a2d_protocol_mod.MessageMeta {
+    const request_id = envelope.id orelse return error.MissingA2DMessageId;
+    const response_id = try makeResponseId(allocator, "err", request_id);
+    errdefer allocator.free(response_id);
+    const agent_id = try allocator.dupe(u8, envelope.agent_id orelse return error.MissingA2DAgentId);
+    errdefer allocator.free(agent_id);
+    const lease_id = try dupeOptional(allocator, envelope.lease_id);
+    errdefer if (lease_id) |value| allocator.free(value);
+    const reply_to = try allocator.dupe(u8, request_id);
+    errdefer allocator.free(reply_to);
+    const causation_id = try allocator.dupe(u8, request_id);
+    errdefer allocator.free(causation_id);
+    return .{
+        .id = response_id,
+        .agent_id = agent_id,
+        .lease_id = lease_id,
+        .ts = std.time.milliTimestamp(),
+        .attempt = 1,
+        .deadline_ms = null,
+        .reply_to = reply_to,
+        .causation_id = causation_id,
+    };
+}
+
+fn buildLeaseMismatchError(
+    allocator: std.mem.Allocator,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    active_lease_id: []const u8,
+) !a2d_protocol_mod.ErrorContent {
+    var meta = try buildErrorMeta(allocator, envelope);
+    errdefer meta.deinit(allocator);
+    const details_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"expected_lease_id\":{f},\"received_lease_id\":{f}}}",
+        .{
+            std.json.fmt(active_lease_id, .{}),
+            std.json.fmt(envelope.lease_id orelse "", .{}),
+        },
+    );
+    errdefer allocator.free(details_json);
+    return .{
+        .meta = .{
+            .id = meta.id,
+            .agent_id = meta.agent_id,
+            .lease_id = meta.lease_id,
+            .reply_to = meta.reply_to,
+            .causation_id = meta.causation_id,
+            .ts = meta.ts,
+            .attempt = meta.attempt,
+            .deadline_ms = meta.deadline_ms,
+        },
+        .code = "lease_mismatch",
+        .message = "execution lease does not match active runtime lease",
+        .retryable = true,
+        .related_id = envelope.id,
+        .details_json = details_json,
+    };
 }
 
 fn buildMemoryAwarePrompt(
@@ -207,6 +279,7 @@ pub const DeviceRuntimeHost = struct {
     lease_store: lease_store_mod.LeaseStore,
     entry: a2d_entry_mod.A2DEntry,
     executor: executor_mod.Executor,
+    message_tracker: message_tracker_mod.MessageTracker,
     agent_memory_cache: std.StringHashMapUnmanaged([]u8) = .empty,
     room_memory_cache: std.StringHashMapUnmanaged([]u8) = .empty,
     room_memory_order: std.ArrayListUnmanaged([]const u8) = .empty,
@@ -241,6 +314,7 @@ pub const DeviceRuntimeHost = struct {
             .lease_store = lease_store,
             .entry = undefined,
             .executor = executor_mod.Executor.init(allocator),
+            .message_tracker = message_tracker_mod.MessageTracker.init(allocator),
             .agent_memory_cache = .empty,
             .room_memory_cache = .empty,
             .room_memory_order = .empty,
@@ -255,6 +329,7 @@ pub const DeviceRuntimeHost = struct {
         freeOwnedStringMap(self.allocator, &self.room_memory_cache);
         self.room_memory_order.deinit(self.allocator);
         self.executor.deinit();
+        self.message_tracker.deinit();
         self.lease_store.deinit();
         self.allocator.free(self.local_user_id);
         self.allocator.free(self.workspace_dir);
@@ -484,7 +559,12 @@ pub const DeviceRuntimeHost = struct {
         defer result.deinit();
     }
 
-    fn executeTool(self: *DeviceRuntimeHost, execution: *const a2d_entry_mod.ExecutionOutcome) !void {
+    fn executeTool(
+        self: *DeviceRuntimeHost,
+        execution: *const a2d_entry_mod.ExecutionOutcome,
+        tracker_agent_id: ?[]const u8,
+        tracker_message_id: ?[]const u8,
+    ) !void {
         const cloud_skills = try self.buildCloudSkillEntries(execution.execution_request.agent_id);
         defer freeSkillEntries(self.allocator, cloud_skills);
         const local_skills = try self.buildLocalSkillEntries();
@@ -507,15 +587,24 @@ pub const DeviceRuntimeHost = struct {
         defer result.deinit();
 
         const call_id = execution.execution_request.payload.tool_call.call_id orelse execution.execution_request.payload.tool_call.tool_name;
-        try bridge.sendTaskResult(.{
+        const reply_target: reply_bridge_mod.ReplyTarget = .{
             .user_id = execution.execution_request.sender_user_id,
             .device_id = execution.execution_request.sender_device_id,
-        }, .{
+        };
+        const reply_content: a2d_protocol_mod.TaskResultContent = .{
             .task_id = call_id,
             .status = toTaskResultStatus(result.success),
             .message = if (result.success) result.output else null,
             .err = if (!result.success) result.output else null,
-        });
+        };
+        try bridge.sendTaskResult(reply_target, reply_content);
+        if (tracker_agent_id) |agent_id| {
+            if (tracker_message_id) |message_id| {
+                const reply_json = try a2d_protocol_mod.serializeTaskResult(self.allocator, reply_content);
+                defer self.allocator.free(reply_json);
+                try self.message_tracker.recordTerminalReply(agent_id, message_id, reply_json);
+            }
+        }
 
         if (execution.transport_context) |transport| {
             const room_id = execution.execution_request.room_id orelse return;
@@ -536,6 +625,80 @@ pub const DeviceRuntimeHost = struct {
         content_json: []const u8,
         now_ms: i64,
     ) !void {
+        var envelope = try a2d_protocol_mod.parseEnvelope(self.allocator, content_json);
+        defer envelope.deinit(self.allocator);
+
+        switch (envelope.msgtype) {
+            .task_execute, .tool_execute => {
+                const tracker_agent_id = envelope.agent_id;
+                const tracker_message_id = envelope.id;
+                if (tracker_agent_id) |agent_id| {
+                    if (tracker_message_id) |message_id| {
+                        if (self.message_tracker.lookup(agent_id, message_id)) |replay| {
+                            switch (replay.state) {
+                                .terminal_reply => {
+                                    try self.sendToDevice(.{
+                                        .user_id = sender_user_id,
+                                        .device_id = sender_device_id,
+                                    }, replay.message_json.?);
+                                },
+                                .accepted => {},
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                var active_lease = try self.lease_store.loadActiveForSender(
+                    self.allocator,
+                    sender_user_id,
+                    sender_device_id,
+                    now_ms,
+                );
+                defer if (active_lease) |*value| value.deinit(self.allocator);
+
+                if (active_lease) |lease| {
+                    if (envelope.lease_id) |lease_id| {
+                        if (!std.mem.eql(u8, lease.lease_id, lease_id)) {
+                            var bridge = reply_bridge_mod.ReplyBridge.init(
+                                self.allocator,
+                                @ptrCast(self),
+                                sendReply,
+                                persistRoomEvent,
+                            );
+                            const error_content = try buildLeaseMismatchError(self.allocator, &envelope, lease.lease_id);
+                            defer self.allocator.free(error_content.meta.id);
+                            defer self.allocator.free(error_content.meta.agent_id);
+                            if (error_content.meta.lease_id) |value| self.allocator.free(value);
+                            if (error_content.meta.reply_to) |value| self.allocator.free(value);
+                            if (error_content.meta.causation_id) |value| self.allocator.free(value);
+                            self.allocator.free(error_content.details_json.?);
+
+                            const reply_json = try a2d_protocol_mod.serializeError(self.allocator, error_content);
+                            defer self.allocator.free(reply_json);
+                            try bridge.sendError(.{
+                                .user_id = sender_user_id,
+                                .device_id = sender_device_id,
+                            }, error_content);
+                            if (tracker_agent_id) |agent_id| {
+                                if (tracker_message_id) |message_id| {
+                                    try self.message_tracker.recordTerminalReply(agent_id, message_id, reply_json);
+                                }
+                            }
+                            return;
+                        }
+                    }
+
+                    if (tracker_agent_id) |agent_id| {
+                        if (tracker_message_id) |message_id| {
+                            try self.message_tracker.recordAccepted(agent_id, message_id);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+
         var outcome = try self.entry.handle(
             self.allocator,
             .{
@@ -570,7 +733,7 @@ pub const DeviceRuntimeHost = struct {
             },
             .execution_ready => |execution| switch (execution.execution_request.mode) {
                 .conversational_turn => try self.executeTask(&execution),
-                .tool_call => try self.executeTool(&execution),
+                .tool_call => try self.executeTool(&execution, envelope.agent_id, envelope.id),
             },
         }
     }
@@ -626,6 +789,110 @@ const TestTransportState = struct {
         self.skill_list_request.deinit();
         self.send_to_device_request.deinit();
         self.room_event_request.deinit();
+    }
+};
+
+const SentReply = struct {
+    msgtype: []u8,
+    error_code: ?[]u8 = null,
+
+    fn deinit(self: *SentReply, allocator: std.mem.Allocator) void {
+        allocator.free(self.msgtype);
+        if (self.error_code) |value| allocator.free(value);
+    }
+};
+
+const DeviceHostFixture = struct {
+    allocator: std.mem.Allocator,
+    tmp_dir: std.testing.TmpDir,
+    state: TestTransportState,
+    matrix_client: client_mod.MatrixClient,
+    host: *DeviceRuntimeHost,
+    dir_path: []u8,
+
+    fn init(allocator: std.mem.Allocator) !DeviceHostFixture {
+        var temp_dir = testing.tmpDir(.{});
+        const dir_path = try temp_dir.dir.realpathAlloc(allocator, ".");
+        errdefer allocator.free(dir_path);
+
+        var state = TestTransportState.init(allocator);
+        errdefer state.deinit();
+        test_transport_state = &state;
+        errdefer test_transport_state = null;
+
+        const matrix_client = client_mod.MatrixClient.init(
+            allocator,
+            "https://matrix.example.com",
+            "test-token",
+            "DEVICE",
+            captureTransport,
+        );
+
+        const host = try makeHost(allocator, @constCast(&matrix_client), dir_path, dir_path);
+        errdefer host.deinit();
+
+        return .{
+            .allocator = allocator,
+            .tmp_dir = temp_dir,
+            .state = state,
+            .matrix_client = matrix_client,
+            .host = host,
+            .dir_path = dir_path,
+        };
+    }
+
+    fn deinit(self: *DeviceHostFixture) void {
+        self.host.deinit();
+        self.state.deinit();
+        self.allocator.free(self.dir_path);
+        self.tmp_dir.cleanup();
+        test_transport_state = null;
+    }
+
+    fn installLease(self: *DeviceHostFixture, lease_id: []const u8) !void {
+        const context_assign_json = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"v\":1,\"msgtype\":\"context.assign\",\"id\":\"assign-1\",\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":1,\"attempt\":1,\"content\":{{\"agent\":{{\"id\":\"agent-a\",\"apiKey\":\"sk-test\",\"baseUrl\":\"https://api.example.com\",\"provider\":\"openai\",\"model\":\"gpt-4.1\"}},\"soul\":\"Be helpful.\",\"expires_at\":\"2026-04-07T12:30:00Z\"}}}}",
+            .{std.json.fmt(lease_id, .{})},
+        );
+        defer self.allocator.free(context_assign_json);
+        try self.host.handleVerifiedA2D("@alice:example.com", "device-a", context_assign_json, 1_700_000_000_000);
+    }
+
+    fn handleTaskExecuteWithLease(self: *DeviceHostFixture, lease_id: []const u8) !SentReply {
+        self.state.send_to_device_request.deinit();
+        self.state.send_to_device_count = 0;
+
+        const task_execute_json = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"v\":1,\"msgtype\":\"task.execute\",\"id\":\"req-1\",\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"taskId\":\"task-1\",\"prompt\":\"hello\"}}}}",
+            .{std.json.fmt(lease_id, .{})},
+        );
+        defer self.allocator.free(task_execute_json);
+        try self.host.handleVerifiedA2D("@alice:example.com", "device-a", task_execute_json, 1_700_000_000_001);
+
+        const body = self.state.send_to_device_request.body orelse return error.MissingSendBody;
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, body, .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        const messages = root.get("messages").?.object;
+        var user_it = messages.iterator();
+        const user_entry = user_it.next() orelse return error.MissingUserEntry;
+        const devices = user_entry.value_ptr.object;
+        var device_it = devices.iterator();
+        const device_entry = device_it.next() orelse return error.MissingDeviceEntry;
+        const payload = device_entry.value_ptr.object;
+        const msgtype = try self.allocator.dupe(u8, payload.get("msgtype").?.string);
+        errdefer self.allocator.free(msgtype);
+        const content = payload.get("content").?.object;
+        const error_code = if (content.get("code")) |value|
+            try self.allocator.dupe(u8, value.string)
+        else
+            null;
+        return .{
+            .msgtype = msgtype,
+            .error_code = error_code,
+        };
     }
 };
 
@@ -959,4 +1226,16 @@ test "tool.execute skill discovery merges cloud and local catalogs" {
     try testing.expect(std.mem.indexOf(u8, payload_json, "\"local-helper\"") != null);
     try testing.expect(std.mem.indexOf(u8, payload_json, "\"origin\":\"cloud\"") != null);
     try testing.expect(std.mem.indexOf(u8, payload_json, "\"origin\":\"local\"") != null);
+}
+
+test "DeviceRuntimeHost rejects execution lease mismatch with protocol error" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    var reply = try fixture.handleTaskExecuteWithLease("lease-other");
+    defer reply.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("error", reply.msgtype);
+    try testing.expectEqualStrings("lease_mismatch", reply.error_code.?);
 }

@@ -38,6 +38,7 @@ fn emptyRuntimeLease() RuntimeLease {
         .sender_user_id = &.{},
         .sender_device_id = &.{},
         .agent_id = &.{},
+        .lease_id = &.{},
         .provider = &.{},
         .model = &.{},
         .api_key = &.{},
@@ -56,6 +57,7 @@ fn cloneFailureImpl(allocator: std.mem.Allocator) !void {
         .sender_user_id = try test_allocator.dupe(u8, "@alice:example.com"),
         .sender_device_id = try test_allocator.dupe(u8, "device-a"),
         .agent_id = try test_allocator.dupe(u8, "agent-a"),
+        .lease_id = try test_allocator.dupe(u8, "lease-a"),
         .provider = try test_allocator.dupe(u8, "openai"),
         .model = try test_allocator.dupe(u8, "gpt-4.1"),
         .api_key = try test_allocator.dupe(u8, "test-key"),
@@ -77,6 +79,7 @@ fn fromRecordFailureImpl(allocator: std.mem.Allocator) !void {
         .sender_user_id = "@alice:example.com",
         .sender_device_id = "device-a",
         .agent_id = "agent-a",
+        .lease_id = "lease-a",
         .provider = "openai",
         .model = "gpt-4.1",
         .api_key = "test-key",
@@ -102,6 +105,7 @@ pub const RuntimeLeaseRecord = struct {
     sender_user_id: []const u8,
     sender_device_id: []const u8,
     agent_id: []const u8,
+    lease_id: []const u8 = "",
     provider: []const u8,
     model: []const u8,
     api_key: []const u8,
@@ -117,6 +121,7 @@ pub const RuntimeLease = struct {
     sender_user_id: []u8,
     sender_device_id: []u8,
     agent_id: []u8,
+    lease_id: []u8 = &.{},
     provider: []u8,
     model: []u8,
     api_key: []u8,
@@ -131,6 +136,7 @@ pub const RuntimeLease = struct {
         allocator.free(self.sender_user_id);
         allocator.free(self.sender_device_id);
         allocator.free(self.agent_id);
+        allocator.free(self.lease_id);
         allocator.free(self.provider);
         allocator.free(self.model);
         allocator.free(self.api_key);
@@ -148,6 +154,7 @@ pub const RuntimeLease = struct {
         lease_copy.sender_user_id = try allocator.dupe(u8, self.sender_user_id);
         lease_copy.sender_device_id = try allocator.dupe(u8, self.sender_device_id);
         lease_copy.agent_id = try allocator.dupe(u8, self.agent_id);
+        lease_copy.lease_id = try allocator.dupe(u8, self.lease_id);
         lease_copy.provider = try allocator.dupe(u8, self.provider);
         lease_copy.model = try allocator.dupe(u8, self.model);
         lease_copy.api_key = try allocator.dupe(u8, self.api_key);
@@ -184,6 +191,7 @@ pub const RuntimeLease = struct {
         updateBytes(&hasher, lease.sender_user_id);
         updateBytes(&hasher, lease.sender_device_id);
         updateBytes(&hasher, lease.agent_id);
+        updateBytes(&hasher, lease.lease_id);
         updateBytes(&hasher, lease.provider);
         updateBytes(&hasher, lease.model);
         updateBytes(&hasher, lease.api_key);
@@ -203,6 +211,7 @@ pub const RuntimeLease = struct {
             .sender_user_id = self.sender_user_id,
             .sender_device_id = self.sender_device_id,
             .agent_id = self.agent_id,
+            .lease_id = self.lease_id,
             .provider = self.provider,
             .model = self.model,
             .api_key = self.api_key,
@@ -222,6 +231,7 @@ pub const RuntimeLease = struct {
         lease.sender_user_id = try allocator.dupe(u8, record.sender_user_id);
         lease.sender_device_id = try allocator.dupe(u8, record.sender_device_id);
         lease.agent_id = try allocator.dupe(u8, record.agent_id);
+        lease.lease_id = try allocator.dupe(u8, record.lease_id);
         lease.provider = try allocator.dupe(u8, record.provider);
         lease.model = try allocator.dupe(u8, record.model);
         lease.api_key = try allocator.dupe(u8, record.api_key);

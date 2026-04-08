@@ -13,6 +13,7 @@ const memory_client_mod = @import("memory_client.zig");
 const skill_client_mod = @import("skill_client.zig");
 const reply_bridge_mod = @import("reply_bridge.zig");
 const compat_cases_mod = @import("compat_cases.zig");
+const message_tracker_mod = @import("message_tracker.zig");
 
 // When `zig test src/unseal/runtime/root.zig` is run directly, this file
 // becomes the root module. Export a local `tools` module so runtime-local test
@@ -72,6 +73,7 @@ pub const StorageStsTokenResponse = skill_client_mod.StorageStsTokenResponse;
 pub const SkillClient = skill_client_mod.SkillClient;
 pub const ReplyTarget = reply_bridge_mod.ReplyTarget;
 pub const ReplyBridge = reply_bridge_mod.ReplyBridge;
+pub const MessageTracker = message_tracker_mod.MessageTracker;
 pub const SendRequestFn = memory_client_mod.SendRequestFn;
 pub const SendReplyFn = reply_bridge_mod.SendReplyFn;
 pub const PersistRoomEventFn = reply_bridge_mod.PersistRoomEventFn;
