@@ -15,6 +15,7 @@ const daemon_mod = @import("matrix/daemon.zig");
 const credentials_mod = @import("credentials.zig");
 const key_manager_mod = @import("crypto/key_manager.zig");
 const device_verification_mod = @import("crypto/device_verification.zig");
+const runtime_auth_mod = @import("runtime_auth.zig");
 const store_mod = @import("matrix/store.zig");
 const unseal_verification_mod = @import("verification_ui.zig");
 const olm_mod = @import("crypto/olm.zig");
@@ -381,10 +382,12 @@ const MatrixRuntime = struct {
     client: matrix_client_mod.MatrixClient,
     key_manager: key_manager_mod.KeyManager,
     daemon: daemon_mod.MatrixDaemon,
+    runtime_auth: ?runtime_auth_mod.RuntimeAuth = null,
 
     pub fn deinit(self: *MatrixRuntime) void {
         self.daemon.deinit();
         self.key_manager.deinit();
+        if (self.runtime_auth) |*runtime_auth| runtime_auth.deinit();
         self.store.close();
     }
 };
@@ -462,6 +465,16 @@ fn bootstrapMatrixRuntime(
         device_id,
         transport,
     );
+    runtime.runtime_auth = null;
+
+    if (try loadCredentials(allocator, credentials_path)) |creds| {
+        var creds_owned = creds;
+        defer creds_owned.deinit(allocator);
+        if (try runtime_auth_mod.initForCredentials(allocator, creds_owned, credentials_path, transport)) |runtime_auth| {
+            runtime.runtime_auth = runtime_auth;
+            runtime.client.runtime_auth = &runtime.runtime_auth.?;
+        }
+    }
 
     runtime.key_manager = try key_manager_mod.KeyManager.init(
         allocator,
@@ -1967,6 +1980,130 @@ test "MatrixRuntimeSession.startSync starts and owns a live daemon thread" {
 
     try std.testing.expect(state.sync_calls.load(.acquire) > 0);
     try std.testing.expect(session.daemon_thread != null);
+}
+
+const RuntimeSessionRefreshState = struct {
+    sync_calls: usize = 0,
+    refresh_calls: usize = 0,
+};
+
+var runtime_session_refresh_state: ?*RuntimeSessionRefreshState = null;
+
+fn runtimeSessionRefreshTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    const state = runtime_session_refresh_state orelse return error.MissingRuntimeSessionRefreshState;
+
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/sync") != null) {
+        state.sync_calls += 1;
+        const auth_value = if (req.headers) |hdrs| blk: {
+            for (hdrs) |h| {
+                if (std.mem.eql(u8, h[0], "Authorization")) break :blk h[1];
+            }
+            break :blk null;
+        } else null;
+
+        if (state.sync_calls == 1) {
+            try std.testing.expectEqualStrings("Bearer stale_tok", auth_value orelse return error.MissingAuthorization);
+            return .{ .status = 401, .body = try allocator.dupe(u8, "{}") };
+        }
+
+        try std.testing.expectEqualStrings("Bearer fresh_sync_tok", auth_value orelse return error.MissingAuthorization);
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(
+                u8,
+                "{\"next_batch\":\"s-refresh\",\"rooms\":{\"join\":{}},\"device_lists\":{}}",
+            ),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/oauth2/device-session/exchange") != null) {
+        state.refresh_calls += 1;
+        try std.testing.expectEqualStrings("POST", req.method);
+        try std.testing.expect(req.body != null);
+        try std.testing.expect(std.mem.indexOf(u8, req.body.?, "dst_runtime_123") != null);
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{\"access_token\":\"fresh_sync_tok\",\"expires_in\":300}"),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "auth_metadata") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8,
+                \\{"issuer":"https://account.example.com/",
+                \\"device_authorization_endpoint":"https://account.example.com/device_authorization",
+                \\"token_endpoint":"https://account.example.com/token",
+                \\"registration_endpoint":"https://account.example.com/oauth2/registration"}
+            ),
+        };
+    }
+    if (std.mem.indexOf(u8, req.url, "auth_issuer") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{\"issuer\":\"https://account.example.com/\"}"),
+        };
+    }
+    if (std.mem.indexOf(u8, req.url, "openid-configuration") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8,
+                \\{"device_authorization_endpoint":"https://account.example.com/device_authorization",
+                \\"token_endpoint":"https://account.example.com/token",
+                \\"registration_endpoint":"https://account.example.com/oauth2/registration"}
+            ),
+        };
+    }
+
+    return HttpResponse{ .status = 404, .body = try allocator.dupe(u8, "not found") };
+}
+
+// Regression: runtime sessions must attach RuntimeAuth so Matrix sync can
+// refresh access tokens after a 401 instead of entering permanent SyncFailed.
+test "startMatrixRuntimeSession attaches runtime auth for sync refresh" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    const creds = Credentials{
+        .homeserver = try allocator.dupe(u8, "https://example.com"),
+        .access_token = try allocator.dupe(u8, "stale_tok"),
+        .device_id = try allocator.dupe(u8, "DEVTEST"),
+        .user_id = try allocator.dupe(u8, "@alice:example.com"),
+        .device_session_token = try allocator.dupe(u8, "dst_runtime_123"),
+    };
+    defer {
+        var owned = creds;
+        owned.deinit(allocator);
+    }
+    try saveCredentials(allocator, creds_path, creds);
+
+    var state = RuntimeSessionRefreshState{};
+    runtime_session_refresh_state = &state;
+    defer runtime_session_refresh_state = null;
+
+    var session = try startMatrixRuntimeSession(
+        allocator,
+        runtimeSessionRefreshTransport,
+        "https://example.com",
+        "stale_tok",
+        "DEVTEST",
+        "@alice:example.com",
+        creds_path,
+    );
+    defer session.deinit();
+
+    var result = try session.client().sync(null, 1);
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), state.sync_calls);
+    try std.testing.expectEqual(@as(usize, 1), state.refresh_calls);
 }
 
 test "runDeviceAuth returns credentials via mock transport" {

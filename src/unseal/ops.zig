@@ -10,6 +10,7 @@ const events_mod = @import("matrix/events.zig");
 const store_mod = @import("matrix/store.zig");
 const key_manager_mod = @import("crypto/key_manager.zig");
 const olm_mod = @import("crypto/olm.zig");
+const ops_models_mod = @import("runtime/ops_models.zig");
 const runtime_read_mod = @import("runtime/read.zig");
 const runtime_send_mod = @import("runtime/send.zig");
 const unseal_setup = @import("setup.zig");
@@ -122,7 +123,7 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
     return error.UnknownCommand;
 }
 
-fn writeJoinedRooms(writer: anytype, rooms: []const store_mod.RoomRow) !void {
+fn writeJoinedRooms(writer: anytype, rooms: []const ops_models_mod.RoomSummary) !void {
     var out = writer;
     for (rooms) |room| {
         try out.print("{s}", .{room.room_id});
@@ -132,7 +133,7 @@ fn writeJoinedRooms(writer: anytype, rooms: []const store_mod.RoomRow) !void {
     }
 }
 
-fn writeRoomMembers(writer: anytype, rows: []const store_mod.RoomMemberRow) !void {
+fn writeRoomMembers(writer: anytype, rows: []const ops_models_mod.MemberSummary) !void {
     var out = writer;
     for (rows) |row| {
         try out.print("{s}\t{s}", .{ row.user_id, row.membership });
@@ -141,7 +142,7 @@ fn writeRoomMembers(writer: anytype, rows: []const store_mod.RoomMemberRow) !voi
     }
 }
 
-fn writeRoomHistory(writer: anytype, events: []const store_mod.StoredEvent) !void {
+fn writeRoomHistory(writer: anytype, events: []const ops_models_mod.HistoryEvent) !void {
     var out = writer;
     for (events) |event| {
         const payload = event.decrypted_json orelse event.content_json;

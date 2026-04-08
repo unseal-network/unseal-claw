@@ -1,4 +1,4 @@
 //! Test suite root for tests directory.
 //!
-//! Unseal device-verification coverage now lives with the implementation tests
-//! under src/unseal/crypto/device_verification.zig, so this root stays empty.
+//! Unseal runtime read integration coverage lives in a separate full-suite-only
+//! test executable so the direct `zig test src/unseal/main.zig` path stays clean.

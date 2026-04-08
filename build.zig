@@ -652,7 +652,12 @@ pub fn build(b: *std.Build) void {
         }
 
         const exe_tests = b.addTest(.{ .root_module = nullclaw_exe.root_module });
-        const unseal_tests = b.addTest(.{ .root_module = unseal_exe.root_module });
+        const unseal_test_root_module = b.createModule(.{
+            .root_source_file = b.path("src/unseal/main.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const unseal_tests = b.addTest(.{ .root_module = unseal_test_root_module });
         if (enable_channel_unseal) {
             addLibolmDeps(unseal_tests.root_module, b);
         }
@@ -668,6 +673,16 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "nullclaw", .module = lib_mod.? }},
         });
         tests_mod.addImport("build_options", build_options_module);
+        const unseal_runtime_matrix_store_mod = b.createModule(.{
+            .root_source_file = b.path("src/unseal/matrix/store.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const unseal_runtime_read_mod = b.createModule(.{
+            .root_source_file = b.path("src/unseal/runtime/read.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
         if (sqlite3) |lib| {
             tests_mod.linkLibrary(lib);
         }
@@ -680,5 +695,27 @@ pub fn build(b: *std.Build) void {
         }
         const tests_tests = b.addTest(.{ .root_module = tests_mod });
         test_step.dependOn(&b.addRunArtifact(tests_tests).step);
+
+        const runtime_read_tests_mod = b.createModule(.{
+            .root_source_file = b.path("tests/unseal_runtime_read_integration.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "unseal_runtime_read", .module = unseal_runtime_read_mod },
+                .{ .name = "unseal_runtime_matrix_store", .module = unseal_runtime_matrix_store_mod },
+            },
+        });
+        if (sqlite3) |lib| {
+            runtime_read_tests_mod.linkLibrary(lib);
+        }
+        if (enable_postgres) {
+            runtime_read_tests_mod.linkSystemLibrary("pq", .{});
+        }
+        if (enable_channel_unseal) {
+            runtime_read_tests_mod.addIncludePath(b.path("vendor/libolm"));
+            runtime_read_tests_mod.addObjectFile(b.path("vendor/libolm/libolm.a"));
+        }
+        const runtime_read_tests = b.addTest(.{ .root_module = runtime_read_tests_mod });
+        test_step.dependOn(&b.addRunArtifact(runtime_read_tests).step);
     }
 }
