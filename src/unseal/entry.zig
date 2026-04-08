@@ -6,6 +6,7 @@ const c = @cImport({
 });
 
 const ops = yc.unseal_ops;
+const chat = yc.unseal_chat;
 const unseal_runtime = yc.unseal_runtime_ingress;
 const unseal_setup = yc.unseal_setup;
 const daemon = yc.daemon;
@@ -21,6 +22,7 @@ const USAGE =
     \\
     \\USAGE:
     \\  unseal               Start the runtime (authenticates automatically on first run)
+    \\  unseal chat ...      Talk to a cloud agent locally or online
     \\  unseal ops ...       Run headless Matrix operations
     \\  unseal version       Print version
     \\  unseal help           Print this help
@@ -244,6 +246,17 @@ fn runWithArgs(
         std.mem.eql(u8, subcmd, "-V"))
     {
         printVersion();
+    } else if (std.mem.eql(u8, subcmd, "chat")) {
+        var chat_index: usize = 1;
+        while (chat_index < args.len) : (chat_index += 1) {
+            const arg = args[chat_index];
+            if (std.mem.eql(u8, arg, "--unseal-verify-debug")) continue;
+            if (std.mem.eql(u8, arg, "chat")) break;
+        }
+        chat.run(allocator, if (chat_index + 1 < args.len) args[chat_index + 1 ..] else &.{}, stdout, stderr) catch |err| {
+            try stderr.print("error: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
     } else if (std.mem.eql(u8, subcmd, "ops")) {
         var ops_index: usize = 1;
         while (ops_index < args.len) : (ops_index += 1) {
@@ -601,5 +614,22 @@ test "runWithArgs routes ops after global verify flag" {
     );
 
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "Read commands:"));
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "runWithArgs routes top-level chat through entry wiring" {
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try runWithArgs(
+        std.testing.allocator,
+        &.{ "unseal", "chat", "--help" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal chat --agent"));
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
