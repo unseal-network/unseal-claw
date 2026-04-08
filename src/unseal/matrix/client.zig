@@ -387,6 +387,40 @@ pub const MatrixClient = struct {
         return try rooms.toOwnedSlice(self.allocator);
     }
 
+    pub fn createDirectMessageRoom(self: *MatrixClient, target_user_id: []const u8) ![]u8 {
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer url_buf.deinit();
+        try url_buf.writer().print(
+            "{s}/_matrix/client/v3/createRoom",
+            .{self.base_url},
+        );
+        const url = try url_buf.toOwnedSlice();
+        defer self.allocator.free(url);
+
+        const body = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"is_direct\":true,\"preset\":\"trusted_private_chat\",\"invite\":[{f}]}}",
+            .{std.json.fmt(target_user_id, .{})},
+        );
+        defer self.allocator.free(body);
+
+        var headers = [_][2][]const u8{.{ "Content-Type", "application/json" }};
+        const resp = try self.sendAuthorizedRequest(.{
+            .method = "POST",
+            .url = url,
+            .body = body,
+            .headers = headers[0..],
+        }, headers[0..]);
+        defer self.allocator.free(resp.body);
+        if (resp.status != 200) return error.CreateRoomFailed;
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{});
+        defer parsed.deinit();
+        const root = try expectObjectValue(parsed.value);
+        const room_id = try expectStringValue(root.get("room_id") orelse return error.MissingRoomId);
+        return try self.allocator.dupe(u8, room_id);
+    }
+
     pub fn uploadKeys(self: *MatrixClient, device_keys_json: []const u8, one_time_keys_json: []const u8) !void {
         var url_buf = std.array_list.Managed(u8).init(self.allocator);
         defer url_buf.deinit();
@@ -1139,6 +1173,52 @@ fn mockEmptyJoinedRoomsTransport(allocator: std.mem.Allocator, req: HttpRequest)
     };
 }
 
+fn mockCreateDirectMessageRoomTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    try expectAuthorizedRequest(
+        req,
+        "POST",
+        "https://hs.example.com/_matrix/client/v3/createRoom",
+        "tok",
+    );
+    if (req.body == null) return error.MissingBody;
+    try expectContentTypeJson(req);
+    if (std.mem.indexOf(u8, req.body.?, "\"is_direct\":true") == null) return error.MissingDirectFlag;
+    if (std.mem.indexOf(u8, req.body.?, "\"preset\":\"trusted_private_chat\"") == null) return error.MissingPreset;
+    if (std.mem.indexOf(u8, req.body.?, "\"invite\":[\"@alice:hs\"]") == null) return error.MissingInvite;
+    return HttpResponse{
+        .status = 200,
+        .body = try allocator.dupe(u8, "{\"room_id\":\"!dm:hs\"}"),
+    };
+}
+
+fn mockCreateDirectMessageRoomMissingRoomIdTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    try expectAuthorizedRequest(
+        req,
+        "POST",
+        "https://hs.example.com/_matrix/client/v3/createRoom",
+        "tok",
+    );
+    try expectContentTypeJson(req);
+    return HttpResponse{
+        .status = 200,
+        .body = try allocator.dupe(u8, "{\"creator\":\"@local:hs\"}"),
+    };
+}
+
+fn mockCreateDirectMessageRoomErrorTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    try expectAuthorizedRequest(
+        req,
+        "POST",
+        "https://hs.example.com/_matrix/client/v3/createRoom",
+        "tok",
+    );
+    try expectContentTypeJson(req);
+    return HttpResponse{
+        .status = 403,
+        .body = try allocator.dupe(u8, "{\"errcode\":\"M_FORBIDDEN\"}"),
+    };
+}
+
 fn mockClaimKeysTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
     try expectAuthorizedRequest(
         req,
@@ -1656,6 +1736,33 @@ test "MatrixClient.getJoinedRooms empty result still returns owned slice" {
     defer alloc.free(rooms);
 
     try std.testing.expectEqual(@as(usize, 0), rooms.len);
+}
+
+test "MatrixClient.createDirectMessageRoom returns owned room id" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockCreateDirectMessageRoomTransport);
+    defer client.deinit();
+
+    const room_id = try client.createDirectMessageRoom("@alice:hs");
+    defer alloc.free(room_id);
+
+    try std.testing.expectEqualStrings("!dm:hs", room_id);
+}
+
+test "MatrixClient.createDirectMessageRoom returns explicit error when response omits room_id" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockCreateDirectMessageRoomMissingRoomIdTransport);
+    defer client.deinit();
+
+    try std.testing.expectError(error.MissingRoomId, client.createDirectMessageRoom("@alice:hs"));
+}
+
+test "MatrixClient.createDirectMessageRoom returns explicit error on non-200" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockCreateDirectMessageRoomErrorTransport);
+    defer client.deinit();
+
+    try std.testing.expectError(error.CreateRoomFailed, client.createDirectMessageRoom("@alice:hs"));
 }
 
 test "MatrixClient.claimKeys returns raw response body" {

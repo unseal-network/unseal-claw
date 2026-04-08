@@ -58,6 +58,7 @@ else
     @import("unseal/runtime/ingress.zig");
 pub const unseal_setup = @import("unseal/setup.zig");
 pub const unseal_ops = @import("unseal/ops.zig");
+pub const unseal_test_exports = @import("unseal/test_exports.zig");
 // Phase 2: Agent core
 pub const agent = @import("agent.zig");
 pub const session = @import("session.zig");

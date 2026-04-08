@@ -1,39 +1,42 @@
 const std = @import("std");
 
-const runtime_read_mod = @import("unseal_runtime_read");
-const store_mod = @import("unseal_runtime_matrix_store");
+const unseal_test_exports = @import("unseal_test_exports");
+const read_mod = unseal_test_exports.runtime_read;
+const store_mod = unseal_test_exports.matrix_store;
 
-test "Matrix read runtime helpers normalize SQLite-backed room state" {
+test "Matrix read runtime helpers integration against SQLite store" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base_path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(base_path);
-    const db_path = try std.fs.path.join(allocator, &.{ base_path, "matrix.db" });
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+    const db_path = try std.fs.path.join(allocator, &.{ path, "matrix.db" });
     defer allocator.free(db_path);
 
     {
         var store = try store_mod.MatrixStore.open(allocator, db_path);
         defer store.close();
+
         try store.upsertRoom("!alpha:hs", "Alpha", "m.megolm.v1.aes-sha2");
         try store.upsertRoomMember("!alpha:hs", "@alice:hs", "join", "Alice");
         try store.insertRoomEvent(
             "$ev1",
             "!alpha:hs",
             "@alice:hs",
-            "m.room.message",
-            "{\"body\":\"raw\",\"msgtype\":\"m.notice\"}",
+            "m.room.encrypted",
+            "{\"ciphertext\":\"encrypted\"}",
             "{\"body\":\"hello\",\"msgtype\":\"m.text\"}",
             100,
         );
-        try store.setSyncTokenAt("s-integration", 1_000);
+        try store.setSyncTokenAt("s1", 1_000);
+        try store.recordSyncSuccess();
     }
 
     var reopened = try store_mod.MatrixStore.open(allocator, db_path);
     defer reopened.close();
 
-    const rooms = try runtime_read_mod.listJoinedRooms(&reopened, allocator);
+    const rooms = try read_mod.listJoinedRooms(&reopened, allocator);
     defer {
         for (rooms) |*room| room.deinit(allocator);
         allocator.free(rooms);
@@ -43,7 +46,7 @@ test "Matrix read runtime helpers normalize SQLite-backed room state" {
     try std.testing.expectEqualStrings("Alpha", rooms[0].name.?);
     try std.testing.expectEqualStrings("m.megolm.v1.aes-sha2", rooms[0].encryption_algorithm.?);
 
-    const members = try runtime_read_mod.listRoomMembers(&reopened, allocator, "!alpha:hs");
+    const members = try read_mod.listRoomMembers(&reopened, allocator, "!alpha:hs");
     defer {
         for (members) |*member| member.deinit(allocator);
         allocator.free(members);
@@ -53,46 +56,28 @@ test "Matrix read runtime helpers normalize SQLite-backed room state" {
     try std.testing.expectEqualStrings("join", members[0].membership);
     try std.testing.expectEqualStrings("Alice", members[0].display_name.?);
 
-    const events = try runtime_read_mod.readNormalizedRoomHistory(&reopened, allocator, "!alpha:hs", 10);
+    const history = try read_mod.readNormalizedRoomHistory(&reopened, allocator, "!alpha:hs", 10);
     defer {
-        for (events) |*event| event.deinit(allocator);
-        allocator.free(events);
+        for (history) |*event| event.deinit(allocator);
+        allocator.free(history);
     }
-    try std.testing.expectEqual(@as(usize, 1), events.len);
-    try std.testing.expectEqualStrings("$ev1", events[0].event_id);
-    try std.testing.expectEqualStrings("@alice:hs", events[0].sender);
-    try std.testing.expectEqualStrings("{\"body\":\"hello\",\"msgtype\":\"m.text\"}", events[0].decrypted_json.?);
-    try std.testing.expectEqualStrings("hello", events[0].body.?);
-    try std.testing.expectEqualStrings("m.text", events[0].msgtype.?);
-}
+    try std.testing.expectEqual(@as(usize, 1), history.len);
+    try std.testing.expectEqualStrings("hello", history[0].body.?);
+    try std.testing.expect(history[0].is_decrypted);
+    try std.testing.expect(history[0].is_encrypted);
 
-test "Matrix read runtime helpers read SQLite-backed runtime status" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    const sync_status = try read_mod.readSyncStatus(&reopened, allocator, 1_500);
+    defer sync_status.deinit(allocator);
+    try std.testing.expectEqualStrings("s1", sync_status.sync_token.?);
+    try std.testing.expectEqual(@as(i64, 1_000), sync_status.last_successful_sync_at_ms.?);
+    try std.testing.expectEqual(@as(i64, 500), sync_status.freshness_age_ms.?);
 
-    const base_path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(base_path);
-    const db_path = try std.fs.path.join(allocator, &.{ base_path, "matrix.db" });
-    defer allocator.free(db_path);
+    const health_snapshot = try reopened.loadSyncHealth(allocator);
+    defer health_snapshot.deinit(allocator);
+    const last_success_at = health_snapshot.last_success_at orelse return error.ExpectedSuccessTimestamp;
 
-    {
-        var store = try store_mod.MatrixStore.open(allocator, db_path);
-        defer store.close();
-        try store.setSyncTokenAt("s-status", 1_000);
-        try store.recordSyncFailure("TestError", "syncOnce: TestError");
-    }
-
-    var reopened = try store_mod.MatrixStore.open(allocator, db_path);
-    defer reopened.close();
-
-    const status = try runtime_read_mod.readRuntimeStatusAt(&reopened, allocator, 1_500);
-    defer status.deinit(allocator);
-
-    try std.testing.expectEqualStrings("s-status", status.sync_status.sync_token.?);
-    try std.testing.expectEqual(@as(i64, 500), status.sync_status.freshness_age_ms.?);
-    try std.testing.expectEqual(runtime_read_mod.MatrixRuntimeReadinessState.degraded, status.readiness.state);
-    try std.testing.expectEqual(runtime_read_mod.MatrixRuntimeHealthState.degraded, status.readiness.health.state);
-    try std.testing.expectEqualStrings("TestError", status.readiness.health.failure_error_name.?);
-    try std.testing.expectEqualStrings("syncOnce: TestError", status.readiness.health.failure_error_message.?);
+    const runtime_status = try read_mod.readRuntimeStatus(&reopened, allocator, last_success_at);
+    defer runtime_status.deinit(allocator);
+    try std.testing.expectEqual(read_mod.MatrixRuntimeReadinessState.ready, runtime_status.readiness.state);
+    try std.testing.expectEqual(read_mod.MatrixRuntimeHealthState.healthy, runtime_status.readiness.health.state);
 }

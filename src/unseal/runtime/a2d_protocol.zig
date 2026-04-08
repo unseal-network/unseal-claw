@@ -637,15 +637,20 @@ fn expectContextAssignParseError(content_json: []const u8, expected_error: anyty
     }
 }
 
-test "parseContextAssignContent rejects malformed expires_at delimiters and timezone" {
+test "parseContextAssignContent rejects malformed expires_at delimiters and accepts timezone offsets" {
     const testing = std.testing;
 
-    try testing.expectError(error.InvalidIso8601, parseContextAssignContent(testing.allocator,
-        \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"expires_at":"2026/04/07 12:30:00"}
-    ));
-    try testing.expectError(error.InvalidIso8601, parseContextAssignContent(testing.allocator,
+    try expectContextAssignParseError(
+        "{\"agent\":{\"id\":\"agent-a\",\"apiKey\":\"sk-live\",\"provider\":\"openai\",\"model\":\"gpt-4.1\"},\"expires_at\":\"2026/04/07 12:30:00\"}",
+        error.InvalidIso8601,
+    );
+
+    var content = try parseContextAssignContent(testing.allocator,
         \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"openai","model":"gpt-4.1"},"expires_at":"2026-04-07T12:30:00+01:00"}
-    ));
+    );
+    defer content.deinit(testing.allocator);
+
+    try testing.expect(content.expires_at_ms > 0);
 }
 
 test "parseContextAssignContent accepts millisecond UTC expires_at" {

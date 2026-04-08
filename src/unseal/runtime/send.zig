@@ -5,6 +5,7 @@ const client_mod = @import("../matrix/client.zig");
 const events_mod = @import("../matrix/events.zig");
 const key_manager_mod = @import("../crypto/key_manager.zig");
 const olm_mod = @import("../crypto/olm.zig");
+const ops_models_mod = @import("ops_models.zig");
 const store_mod = @import("../matrix/store.zig");
 const a2d_mod = @import("../protocol/a2d.zig");
 
@@ -46,6 +47,124 @@ fn nextTxnId(allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}-{d}-{d}", .{ prefix, std.time.nanoTimestamp(), nonce });
 }
 
+fn appendJsonString(writer: anytype, value: []const u8) !void {
+    try writer.print("{f}", .{std.json.fmt(value, .{})});
+}
+
+fn appendHtmlEscaped(writer: anytype, value: []const u8) !void {
+    for (value) |c| {
+        switch (c) {
+            '&' => try writer.writeAll("&amp;"),
+            '<' => try writer.writeAll("&lt;"),
+            '>' => try writer.writeAll("&gt;"),
+            '"' => try writer.writeAll("&quot;"),
+            '\'' => try writer.writeAll("&#39;"),
+            else => try writer.writeByte(c),
+        }
+    }
+}
+
+fn buildFormattedBody(
+    allocator: std.mem.Allocator,
+    message: []const u8,
+    mentions: []const []const u8,
+) ![]u8 {
+    var body: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer body.deinit(allocator);
+    const writer = body.writer(allocator);
+
+    try appendHtmlEscaped(writer, message);
+    if (mentions.len > 0) {
+        try writer.writeAll("<br/>");
+        for (mentions, 0..) |mention, index| {
+            if (index != 0) try writer.writeByte(' ');
+            try writer.writeAll("<a href=\"https://matrix.to/#/");
+            try appendHtmlEscaped(writer, mention);
+            try writer.writeAll("\">");
+            try appendHtmlEscaped(writer, mention);
+            try writer.writeAll("</a>");
+        }
+    }
+
+    return body.toOwnedSlice(allocator);
+}
+
+fn buildRoomMessageContentJson(
+    allocator: std.mem.Allocator,
+    message: []const u8,
+    mentions: []const []const u8,
+    reply_to: ?[]const u8,
+) ![]u8 {
+    var content: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer content.deinit(allocator);
+    const writer = content.writer(allocator);
+
+    try writer.writeAll("{\"msgtype\":\"m.text\",\"body\":");
+    try appendJsonString(writer, message);
+
+    if (mentions.len > 0) {
+        const formatted_body = try buildFormattedBody(allocator, message, mentions);
+        defer allocator.free(formatted_body);
+
+        try writer.writeAll(",\"format\":\"org.matrix.custom.html\",\"formatted_body\":");
+        try appendJsonString(writer, formatted_body);
+        try writer.writeAll(",\"m.mentions\":{\"user_ids\":[");
+        for (mentions, 0..) |mention, index| {
+            if (index != 0) try writer.writeByte(',');
+            try appendJsonString(writer, mention);
+        }
+        try writer.writeAll("]}");
+    }
+
+    if (reply_to) |event_id| {
+        try writer.writeAll(",\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":");
+        try appendJsonString(writer, event_id);
+        try writer.writeAll("}}");
+    }
+
+    try writer.writeByte('}');
+    return content.toOwnedSlice(allocator);
+}
+
+fn buildSendResult(
+    allocator: std.mem.Allocator,
+    destination: []const u8,
+    event_type: []const u8,
+    route_kind: ops_models_mod.SendRouteKind,
+    direct_message_resolution: ?ops_models_mod.DirectMessageResolution,
+    target_user_id: ?[]const u8,
+    event_id: []u8,
+    transaction_id: []u8,
+) !ops_models_mod.SendResult {
+    errdefer allocator.free(event_id);
+    errdefer allocator.free(transaction_id);
+
+    const destination_owned = try allocator.dupe(u8, destination);
+    errdefer allocator.free(destination_owned);
+    const event_type_owned = try allocator.dupe(u8, event_type);
+    errdefer allocator.free(event_type_owned);
+    const target_user_id_owned = if (target_user_id) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (target_user_id_owned) |value| allocator.free(value);
+
+    return .{
+        .destination = destination_owned,
+        .event_type = event_type_owned,
+        .route_kind = route_kind,
+        .direct_message_resolution = direct_message_resolution,
+        .target_user_id = target_user_id_owned,
+        .event_id = event_id,
+        .transaction_id = transaction_id,
+    };
+}
+
+const DirectMessageRoute = struct {
+    room_id: []u8,
+    resolution: ops_models_mod.DirectMessageResolution,
+};
+
 pub fn sendRoomEvent(
     allocator: std.mem.Allocator,
     key_manager: *key_manager_mod.KeyManager,
@@ -63,6 +182,116 @@ pub fn sendRoomEvent(
         room_id,
         event_type,
         content_json,
+        txn_id,
+    );
+}
+
+pub fn sendRoomMessage(
+    allocator: std.mem.Allocator,
+    key_manager: *key_manager_mod.KeyManager,
+    sender_user_id: []const u8,
+    room_id: []const u8,
+    message: []const u8,
+    mentions: []const []const u8,
+    reply_to: ?[]const u8,
+) !ops_models_mod.SendResult {
+    const content_json = try buildRoomMessageContentJson(allocator, message, mentions, reply_to);
+    defer allocator.free(content_json);
+
+    const txn_id = try nextTxnId(allocator, "ops-room");
+    errdefer allocator.free(txn_id);
+
+    const event_id = try key_manager.sendRoomEvent(
+        allocator,
+        sender_user_id,
+        room_id,
+        "m.room.message",
+        content_json,
+        txn_id,
+    );
+
+    return buildSendResult(
+        allocator,
+        room_id,
+        "m.room.message",
+        .room,
+        null,
+        null,
+        event_id,
+        txn_id,
+    );
+}
+
+pub fn resolveDirectMessageRoom(
+    allocator: std.mem.Allocator,
+    store: *store_mod.MatrixStore,
+    matrix: *client_mod.MatrixClient,
+    sender_user_id: []const u8,
+    target_user_id: []const u8,
+) !DirectMessageRoute {
+    if (try store.findDirectMessageRoom(allocator, sender_user_id, target_user_id)) |room_id| {
+        return .{
+            .room_id = room_id,
+            .resolution = .existing,
+        };
+    }
+
+    const room_id = try matrix.createDirectMessageRoom(target_user_id);
+    errdefer allocator.free(room_id);
+
+    try store.upsertRoom(room_id, null, null);
+    try store.upsertRoomMember(room_id, sender_user_id, "join", null);
+    try store.upsertRoomMember(room_id, target_user_id, "invite", null);
+
+    return .{
+        .room_id = room_id,
+        .resolution = .created,
+    };
+}
+
+pub fn sendDirectMessage(
+    allocator: std.mem.Allocator,
+    store: *store_mod.MatrixStore,
+    matrix: *client_mod.MatrixClient,
+    key_manager: *key_manager_mod.KeyManager,
+    sender_user_id: []const u8,
+    target_user_id: []const u8,
+    message: []const u8,
+    mentions: []const []const u8,
+    reply_to: ?[]const u8,
+) !ops_models_mod.SendResult {
+    const route = try resolveDirectMessageRoom(
+        allocator,
+        store,
+        matrix,
+        sender_user_id,
+        target_user_id,
+    );
+    defer allocator.free(route.room_id);
+
+    const content_json = try buildRoomMessageContentJson(allocator, message, mentions, reply_to);
+    defer allocator.free(content_json);
+
+    const txn_id = try nextTxnId(allocator, "ops-room");
+    errdefer allocator.free(txn_id);
+
+    const event_id = try key_manager.sendRoomEvent(
+        allocator,
+        sender_user_id,
+        route.room_id,
+        "m.room.message",
+        content_json,
+        txn_id,
+    );
+
+    return buildSendResult(
+        allocator,
+        route.room_id,
+        "m.room.message",
+        .direct_message,
+        route.resolution,
+        target_user_id,
+        event_id,
         txn_id,
     );
 }
@@ -189,6 +418,363 @@ test "sendRoomEvent does not require the sync loop" {
     try std.testing.expect(std.mem.indexOf(u8, event_id, "$") != null);
 }
 
+test "sendRoomEvent builds message-only room content" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const result = try sendRoomMessage(
+        allocator,
+        &key_manager,
+        "@local:hs.example",
+        "!room:hs.example",
+        "hello",
+        &.{},
+        null,
+    );
+    defer result.deinit(allocator);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, state.send_body.?, .{});
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("m.text", object.get("msgtype").?.string);
+    try std.testing.expectEqualStrings("hello", object.get("body").?.string);
+    try std.testing.expect(object.get("format") == null);
+    try std.testing.expect(object.get("formatted_body") == null);
+    try std.testing.expect(object.get("m.mentions") == null);
+    try std.testing.expect(object.get("m.relates_to") == null);
+}
+
+test "sendRoomEvent adds mention metadata" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const result = try sendRoomMessage(
+        allocator,
+        &key_manager,
+        "@local:hs.example",
+        "!room:hs.example",
+        "hello",
+        &.{ "@alice:hs.example", "@bob:hs.example" },
+        null,
+    );
+    defer result.deinit(allocator);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, state.send_body.?, .{});
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("m.text", object.get("msgtype").?.string);
+    try std.testing.expectEqualStrings("hello", object.get("body").?.string);
+    try std.testing.expectEqualStrings("org.matrix.custom.html", object.get("format").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, object.get("formatted_body").?.string, "@alice:hs.example") != null);
+    const mentions = switch (object.get("m.mentions").?) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    const user_ids = switch (mentions.get("user_ids").?) {
+        .array => |value| value,
+        else => return error.ExpectedJsonArray,
+    };
+    try std.testing.expectEqual(@as(usize, 2), user_ids.items.len);
+    try std.testing.expectEqualStrings("@alice:hs.example", user_ids.items[0].string);
+    try std.testing.expectEqualStrings("@bob:hs.example", user_ids.items[1].string);
+}
+
+test "sendRoomEvent adds reply target metadata" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const result = try sendRoomMessage(
+        allocator,
+        &key_manager,
+        "@local:hs.example",
+        "!room:hs.example",
+        "hello",
+        &.{},
+        "$reply-event",
+    );
+    defer result.deinit(allocator);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, state.send_body.?, .{});
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    const relates_to = switch (object.get("m.relates_to").?) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    const in_reply_to = switch (relates_to.get("m.in_reply_to").?) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("$reply-event", in_reply_to.get("event_id").?.string);
+}
+
+test "sendRoomEvent returns normalized send result DTO" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const result = try sendRoomMessage(
+        allocator,
+        &key_manager,
+        "@local:hs.example",
+        "!room:hs.example",
+        "hello",
+        &.{},
+        null,
+    );
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqualStrings("!room:hs.example", result.destination);
+    try std.testing.expectEqualStrings("m.room.message", result.event_type);
+    try std.testing.expectEqual(ops_models_mod.SendRouteKind.room, result.route_kind);
+    try std.testing.expect(result.direct_message_resolution == null);
+    try std.testing.expect(result.target_user_id == null);
+    try std.testing.expect(result.event_id != null);
+    try std.testing.expect(result.transaction_id != null);
+    try std.testing.expect(std.mem.startsWith(u8, result.transaction_id.?, "ops-room-"));
+    try std.testing.expect(std.mem.startsWith(u8, result.event_id.?, "$"));
+}
+
+test "chat reuses existing dm room for target user id" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+    try store.upsertRoom("!dm-z:hs.example", null, null);
+    try store.upsertRoomMember("!dm-z:hs.example", "@target:hs.example", "join", null);
+    try store.upsertRoomMember("!dm-z:hs.example", "@local:hs.example", "join", null);
+    try store.upsertRoom("!dm-a:hs.example", null, null);
+    try store.upsertRoomMember("!dm-a:hs.example", "@target:hs.example", "join", null);
+    try store.upsertRoomMember("!dm-a:hs.example", "@local:hs.example", "join", null);
+    try store.upsertRoom("!group:hs.example", null, null);
+    try store.upsertRoomMember("!group:hs.example", "@target:hs.example", "join", null);
+    try store.upsertRoomMember("!group:hs.example", "@local:hs.example", "join", null);
+    try store.upsertRoomMember("!group:hs.example", "@extra:hs.example", "join", null);
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const result = try sendDirectMessage(
+        allocator,
+        &store,
+        &matrix,
+        &key_manager,
+        "@local:hs.example",
+        "@target:hs.example",
+        "hello",
+        &.{},
+        null,
+    );
+    defer result.deinit(allocator);
+
+    try std.testing.expect(state.last_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/rooms/%21dm-a%3Ahs.example/send/m.room.message/") != null);
+    try std.testing.expectEqualStrings("!dm-a:hs.example", result.destination);
+    try std.testing.expectEqual(ops_models_mod.SendRouteKind.direct_message, result.route_kind);
+    try std.testing.expectEqual(ops_models_mod.DirectMessageResolution.existing, result.direct_message_resolution.?);
+    try std.testing.expectEqualStrings("@target:hs.example", result.target_user_id.?);
+}
+
+test "chat creates dm room when no existing dm is found" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const result = try sendDirectMessage(
+        allocator,
+        &store,
+        &matrix,
+        &key_manager,
+        "@local:hs.example",
+        "@target:hs.example",
+        "hello",
+        &.{},
+        null,
+    );
+    defer result.deinit(allocator);
+
+    try std.testing.expect(state.last_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/rooms/%21created-dm%3Ahs.example/send/m.room.message/") != null);
+    try std.testing.expectEqualStrings("!created-dm:hs.example", result.destination);
+    try std.testing.expectEqual(ops_models_mod.SendRouteKind.direct_message, result.route_kind);
+    try std.testing.expectEqual(ops_models_mod.DirectMessageResolution.created, result.direct_message_resolution.?);
+    try std.testing.expectEqualStrings("@target:hs.example", result.target_user_id.?);
+
+    const resolved_room_id = try store.findDirectMessageRoom(allocator, "@local:hs.example", "@target:hs.example");
+    defer if (resolved_room_id) |room_id| allocator.free(room_id);
+    try std.testing.expectEqualStrings("!created-dm:hs.example", resolved_room_id.?);
+}
+
 test "sendEncryptedToDevice does not require the sync loop" {
     const allocator = std.testing.allocator;
     var state = CaptureState{ .allocator = allocator };
@@ -263,7 +849,7 @@ test "sendEncryptedToDevice does not require the sync loop" {
 
     try std.testing.expectEqual(@as(usize, 0), state.sync_request_count);
     try std.testing.expect(state.last_url != null);
-    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/sendToDevice/m.room.encrypted/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/sendToDevice/io.unseal.a2d/") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"@cloud-bot:hs.example\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"CLOUDDEV\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"manual\"") == null);
@@ -356,7 +942,7 @@ test "requestConfigForSelectedAgent sends context request without sync" {
     try std.testing.expect(state.send_body != null);
     try std.testing.expect(std.mem.indexOf(u8, state.query_body.?, "\"@cloud-bot:hs.example\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.claim_body.?, "\"CLOUDDEV\":\"signed_curve25519\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/sendToDevice/m.room.encrypted/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/sendToDevice/io.unseal.a2d/") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"context.request\"") == null);
 }
 
@@ -434,6 +1020,17 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
         };
     }
 
+    if (std.mem.indexOf(u8, req.url, "/createRoom") != null) {
+        if (state.last_url) |value| allocator.free(value);
+        state.last_url = try allocator.dupe(u8, req.url);
+        if (state.send_body) |value| allocator.free(value);
+        state.send_body = if (req.body) |value| try allocator.dupe(u8, value) else null;
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{\"room_id\":\"!created-dm:hs.example\"}"),
+        };
+    }
+
     if (state.last_url) |value| allocator.free(value);
     state.last_url = try allocator.dupe(u8, req.url);
     if (state.send_body) |value| allocator.free(value);
@@ -447,6 +1044,13 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
     }
 
     if (std.mem.indexOf(u8, req.url, "/sendToDevice/m.room.encrypted/") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{}"),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/sendToDevice/io.unseal.a2d/") != null) {
         return .{
             .status = 200,
             .body = try allocator.dupe(u8, "{}"),

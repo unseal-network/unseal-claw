@@ -1,6 +1,7 @@
-const builtin = @import("builtin");
 const std = @import("std");
 
+const credentials_mod = @import("../credentials.zig");
+const store_mod = @import("../matrix/store.zig");
 const ops_models_mod = @import("ops_models.zig");
 const ops_render_mod = @import("ops_render.zig");
 const runtime_read_mod = @import("read.zig");
@@ -8,11 +9,11 @@ const c = @cImport({
     @cInclude("stdlib.h");
 });
 
-const store_mod = if (builtin.is_test) struct {} else @import("../matrix/store.zig");
+pub const OutputMode = ops_render_mod.OutputMode;
 
 pub const Command = union(enum) {
     rooms,
-    sync_status,
+    runtime_status,
     members: struct {
         room_id: []const u8,
     },
@@ -20,40 +21,76 @@ pub const Command = union(enum) {
         room_id: []const u8,
         limit: u32,
     },
-    runtime_health,
-    runtime_readiness,
-    runtime_status,
 };
 
 pub const ParsedCli = struct {
     command: Command,
-    output_mode: ops_render_mod.OutputMode = .text,
+    output_mode: OutputMode = .text,
 };
 
-const LoadedCredentials = struct {
-    homeserver: []u8,
-    user_id: []u8,
-    device_id: []u8,
-
-    fn deinit(self: *LoadedCredentials, allocator: std.mem.Allocator) void {
-        allocator.free(self.homeserver);
-        allocator.free(self.user_id);
-        allocator.free(self.device_id);
+fn parseOutputModeArgs(args: []const []const u8) struct {
+    args: []const []const u8,
+    output_mode: OutputMode,
+} {
+    if (args.len > 0 and std.mem.eql(u8, args[args.len - 1], "--json")) {
+        return .{
+            .args = args[0 .. args.len - 1],
+            .output_mode = .json,
+        };
     }
-};
 
-const TestSyncHealthSnapshot = struct {
-    last_success_at: ?i64,
-    last_failure_at: ?i64,
-    failure_error_name: ?[]u8,
-    failure_error_message: ?[]u8,
-    consecutive_failures: u32,
+    return .{
+        .args = args,
+        .output_mode = .text,
+    };
+}
 
-    pub fn deinit(self: *TestSyncHealthSnapshot, allocator: std.mem.Allocator) void {
-        if (self.failure_error_name) |value| allocator.free(value);
-        if (self.failure_error_message) |value| allocator.free(value);
+pub fn parseCli(args: []const []const u8) !ParsedCli {
+    if (args.len == 0) return error.MissingCommand;
+
+    const cmd = args[0];
+    if (std.mem.eql(u8, cmd, "rooms")) {
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len != 0) return error.InvalidArguments;
+        return .{ .command = .rooms, .output_mode = parsed.output_mode };
     }
-};
+    if (std.mem.eql(u8, cmd, "runtime-status")) {
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len != 0) return error.InvalidArguments;
+        return .{ .command = .runtime_status, .output_mode = parsed.output_mode };
+    }
+    if (std.mem.eql(u8, cmd, "members")) {
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len != 1) return error.InvalidArguments;
+        return .{ .command = .{ .members = .{ .room_id = parsed.args[0] } }, .output_mode = parsed.output_mode };
+    }
+    if (std.mem.eql(u8, cmd, "history")) {
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len < 1 or parsed.args.len > 2) return error.InvalidArguments;
+        const limit = if (parsed.args.len == 2) try std.fmt.parseInt(u32, parsed.args[1], 10) else 20;
+        return .{ .command = .{ .history = .{ .room_id = parsed.args[0], .limit = limit } }, .output_mode = parsed.output_mode };
+    }
+
+    return error.UnknownCommand;
+}
+
+fn writeJsonString(writer: anytype, value: []const u8) !void {
+    try writer.print("{f}", .{std.json.fmt(value, .{})});
+}
+
+fn expectObjectValue(value: std.json.Value) !std.json.ObjectMap {
+    return switch (value) {
+        .object => |object| object,
+        else => error.ExpectedJsonObject,
+    };
+}
+
+fn expectStringValue(value: std.json.Value) ![]const u8 {
+    return switch (value) {
+        .string => |string| string,
+        else => error.ExpectedJsonString,
+    };
+}
 
 fn encodePathComponentHex(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
     const encoded = try allocator.alloc(u8, value.len * 2);
@@ -68,29 +105,52 @@ fn encodePathComponentHex(allocator: std.mem.Allocator, value: []const u8) ![]u8
     return encoded;
 }
 
-fn loadCredentialsLite(allocator: std.mem.Allocator, path: []const u8) !LoadedCredentials {
-    const json = std.fs.cwd().readFileAlloc(allocator, path, 64 * 1024) catch |err| {
-        if (err == error.FileNotFound) return error.MissingCredentials;
-        return err;
-    };
-    defer allocator.free(json);
+pub fn matrixDbPath(
+    allocator: std.mem.Allocator,
+    homeserver: []const u8,
+    user_id: []const u8,
+    device_id: []const u8,
+    credentials_path: []const u8,
+) ![]u8 {
+    const dir = std.fs.path.dirname(credentials_path) orelse ".";
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    const homeserver_component = try encodePathComponentHex(allocator, homeserver);
+    defer allocator.free(homeserver_component);
+    const user_id_component = try encodePathComponentHex(allocator, user_id);
+    defer allocator.free(user_id_component);
+    const device_id_component = try encodePathComponentHex(allocator, device_id);
+    defer allocator.free(device_id_component);
+
+    const profile_dir = try std.fs.path.join(
+        allocator,
+        &.{ dir, "matrix", homeserver_component, user_id_component, device_id_component },
+    );
+    defer allocator.free(profile_dir);
+
+    return std.fs.path.join(allocator, &.{ profile_dir, "matrix.db" });
+}
+
+fn loadCredentials(allocator: std.mem.Allocator, credentials_path: []const u8) !?credentials_mod.Credentials {
+    const raw = std.fs.cwd().readFileAlloc(allocator, credentials_path, 64 * 1024) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer allocator.free(raw);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
     defer parsed.deinit();
 
-    const obj = switch (parsed.value) {
-        .object => |value| value,
-        else => return error.InvalidCredentials,
-    };
-
-    const homeserver = (obj.get("homeserver") orelse return error.MissingHomeserver).string;
-    const user_id = (obj.get("user_id") orelse return error.MissingUserId).string;
-    const device_id = (obj.get("device_id") orelse return error.MissingDeviceId).string;
+    const root = try expectObjectValue(parsed.value);
+    const homeserver = try expectStringValue(root.get("homeserver") orelse return error.MissingCredentialsField);
+    const access_token = try expectStringValue(root.get("access_token") orelse return error.MissingCredentialsField);
+    const device_id = try expectStringValue(root.get("device_id") orelse return error.MissingCredentialsField);
+    const user_id = try expectStringValue(root.get("user_id") orelse return error.MissingCredentialsField);
 
     return .{
         .homeserver = try allocator.dupe(u8, homeserver),
-        .user_id = try allocator.dupe(u8, user_id),
+        .access_token = try allocator.dupe(u8, access_token),
         .device_id = try allocator.dupe(u8, device_id),
+        .user_id = try allocator.dupe(u8, user_id),
     };
 }
 
@@ -103,356 +163,158 @@ fn credentialsPath(allocator: std.mem.Allocator) ![]u8 {
     return std.fs.path.join(allocator, &.{ home, ".config/nullclaw/credentials.json" });
 }
 
-fn matrixDbPath(allocator: std.mem.Allocator, creds_path: []const u8, creds: LoadedCredentials) ![]u8 {
-    const dir = std.fs.path.dirname(creds_path) orelse ".";
+fn openStoreForCredentials(allocator: std.mem.Allocator, creds_path: []const u8) !store_mod.MatrixStore {
+    var creds = (try loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
+    defer creds.deinit(allocator);
 
-    const homeserver_component = try encodePathComponentHex(allocator, creds.homeserver);
-    defer allocator.free(homeserver_component);
-    const user_id_component = try encodePathComponentHex(allocator, creds.user_id);
-    defer allocator.free(user_id_component);
-    const device_id_component = try encodePathComponentHex(allocator, creds.device_id);
-    defer allocator.free(device_id_component);
-
-    const profile_dir = try std.fs.path.join(
+    const db_path = try matrixDbPath(
         allocator,
-        &.{ dir, "matrix", homeserver_component, user_id_component, device_id_component },
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
     );
-    defer allocator.free(profile_dir);
-
-    return std.fs.path.join(allocator, &.{ profile_dir, "matrix.db" });
-}
-
-fn openStoreForCredentials(allocator: std.mem.Allocator, creds_path: []const u8) !if (builtin.is_test) TestStore else store_mod.MatrixStore {
-    const creds = try loadCredentialsLite(allocator, creds_path);
-    defer {
-        var owned = creds;
-        owned.deinit(allocator);
-    }
-
-    const db_path = try matrixDbPath(allocator, creds_path, creds);
     defer allocator.free(db_path);
-
-    if (std.fs.path.dirname(db_path)) |dir| {
-        try std.fs.cwd().makePath(dir);
-    }
-
-    if (builtin.is_test) {
-        return test_store_fixture orelse error.MissingTestStoreFixture;
-    } else {
-        return try store_mod.MatrixStore.open(allocator, db_path);
-    }
+    return store_mod.MatrixStore.open(allocator, db_path);
 }
 
-pub fn parseCli(args: []const []const u8) !ParsedCli {
-    if (args.len == 0) return error.MissingCommand;
-
-    var trimmed_args = args;
-    var output_mode = ops_render_mod.OutputMode.text;
-    if (std.mem.eql(u8, args[args.len - 1], "--json")) {
-        trimmed_args = args[0 .. args.len - 1];
-        output_mode = .json;
-    }
-
-    if (trimmed_args.len == 0) return error.InvalidArguments;
-
-    const cmd = trimmed_args[0];
-    if (std.mem.eql(u8, cmd, "rooms")) {
-        if (trimmed_args.len != 1) return error.InvalidArguments;
-        return .{ .command = .rooms, .output_mode = output_mode };
-    }
-    if (std.mem.eql(u8, cmd, "sync-status")) {
-        if (trimmed_args.len != 1) return error.InvalidArguments;
-        return .{ .command = .sync_status, .output_mode = output_mode };
-    }
-    if (std.mem.eql(u8, cmd, "members")) {
-        if (trimmed_args.len != 2) return error.InvalidArguments;
-        return .{ .command = .{ .members = .{ .room_id = trimmed_args[1] } }, .output_mode = output_mode };
-    }
-    if (std.mem.eql(u8, cmd, "history")) {
-        if (trimmed_args.len < 2 or trimmed_args.len > 3) return error.InvalidArguments;
-        const limit = if (trimmed_args.len == 3) try std.fmt.parseInt(u32, trimmed_args[2], 10) else 20;
-        return .{ .command = .{ .history = .{ .room_id = trimmed_args[1], .limit = limit } }, .output_mode = output_mode };
-    }
-    if (std.mem.eql(u8, cmd, "runtime-health")) {
-        if (trimmed_args.len != 1) return error.InvalidArguments;
-        return .{ .command = .runtime_health, .output_mode = output_mode };
-    }
-    if (std.mem.eql(u8, cmd, "runtime-readiness")) {
-        if (trimmed_args.len != 1) return error.InvalidArguments;
-        return .{ .command = .runtime_readiness, .output_mode = output_mode };
-    }
-    if (std.mem.eql(u8, cmd, "runtime-status")) {
-        if (trimmed_args.len != 1) return error.InvalidArguments;
-        return .{ .command = .runtime_status, .output_mode = output_mode };
-    }
-
-    return error.UnknownCommand;
-}
-
-fn renderCommandForCredentialsPath(
+pub fn renderRoomsForCredentialsPath(
     allocator: std.mem.Allocator,
     creds_path: []const u8,
-    parsed: ParsedCli,
     writer: anytype,
+    mode: OutputMode,
 ) !void {
-    switch (parsed.command) {
-        .rooms => {
-            var store = try openStoreForCredentials(allocator, creds_path);
-            defer store.close();
+    var store = try openStoreForCredentials(allocator, creds_path);
+    defer store.close();
 
-            const rooms = try runtime_read_mod.listJoinedRooms(&store, allocator);
-            defer {
-                for (rooms) |*room| room.deinit(allocator);
-                allocator.free(rooms);
-            }
-            try ops_render_mod.renderRooms(writer, allocator, rooms, parsed.output_mode);
-        },
-        .sync_status => {
-            var store = try openStoreForCredentials(allocator, creds_path);
-            defer store.close();
-
-            const status = try runtime_read_mod.readSyncStatus(&store, allocator, std.time.milliTimestamp());
-            defer status.deinit(allocator);
-            try ops_render_mod.renderSyncStatus(writer, allocator, status, parsed.output_mode);
-        },
-        .members => |members| {
-            var store = try openStoreForCredentials(allocator, creds_path);
-            defer store.close();
-
-            const rows = try runtime_read_mod.listRoomMembers(&store, allocator, members.room_id);
-            defer {
-                for (rows) |*row| row.deinit(allocator);
-                allocator.free(rows);
-            }
-            try ops_render_mod.renderMembers(writer, allocator, rows, parsed.output_mode);
-        },
-        .history => |history| {
-            var store = try openStoreForCredentials(allocator, creds_path);
-            defer store.close();
-
-            const events = try runtime_read_mod.readRecentRoomHistory(&store, allocator, history.room_id, history.limit);
-            defer {
-                for (events) |*event| event.deinit(allocator);
-                allocator.free(events);
-            }
-            try ops_render_mod.renderHistory(writer, allocator, events, parsed.output_mode);
-        },
-        .runtime_health => {
-            var store = try openStoreForCredentials(allocator, creds_path);
-            defer store.close();
-
-            const health = try runtime_read_mod.readMatrixRuntimeHealth(&store, allocator);
-            defer health.deinit(allocator);
-            try ops_render_mod.renderRuntimeHealth(writer, allocator, health, parsed.output_mode);
-        },
-        .runtime_readiness => {
-            var store = try openStoreForCredentials(allocator, creds_path);
-            defer store.close();
-
-            const readiness = try runtime_read_mod.readMatrixRuntimeReadiness(&store, allocator);
-            defer readiness.deinit(allocator);
-            try ops_render_mod.renderRuntimeReadiness(writer, allocator, readiness, parsed.output_mode);
-        },
-        .runtime_status => {
-            var store = try openStoreForCredentials(allocator, creds_path);
-            defer store.close();
-
-            const status = try runtime_read_mod.readRuntimeStatus(&store, allocator);
-            defer status.deinit(allocator);
-            try ops_render_mod.renderRuntimeStatus(writer, allocator, status, parsed.output_mode);
-        },
+    const rooms = try runtime_read_mod.listJoinedRooms(&store, allocator);
+    defer {
+        for (rooms) |*room| room.deinit(allocator);
+        allocator.free(rooms);
     }
+    try ops_render_mod.renderRoomSummaries(writer, rooms, mode);
 }
 
-pub fn runParsed(allocator: std.mem.Allocator, parsed: ParsedCli, stdout: anytype) !void {
-    const creds_path = try credentialsPath(allocator);
-    defer allocator.free(creds_path);
-    try renderCommandForCredentialsPath(allocator, creds_path, parsed, stdout);
+pub fn renderMembersForCredentialsPath(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    room_id: []const u8,
+    writer: anytype,
+    mode: OutputMode,
+) !void {
+    var store = try openStoreForCredentials(allocator, creds_path);
+    defer store.close();
+
+    const rows = try runtime_read_mod.listRoomMembers(&store, allocator, room_id);
+    defer {
+        for (rows) |*row| row.deinit(allocator);
+        allocator.free(rows);
+    }
+    try ops_render_mod.renderMemberSummaries(writer, rows, mode);
 }
 
-pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !void {
-    const parsed = parseCli(args) catch |err| {
-        if (err != error.UnknownCommand) {
-            try printUsage(stderr);
-        }
-        return err;
-    };
-    try runParsed(allocator, parsed, stdout);
+pub fn renderHistoryForCredentialsPath(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    room_id: []const u8,
+    limit: u32,
+    writer: anytype,
+    mode: OutputMode,
+) !void {
+    var store = try openStoreForCredentials(allocator, creds_path);
+    defer store.close();
+
+    const events = try runtime_read_mod.readNormalizedRoomHistory(&store, allocator, room_id, limit);
+    defer {
+        for (events) |*event| event.deinit(allocator);
+        allocator.free(events);
+    }
+    try ops_render_mod.renderHistoryEvents(writer, events, mode);
+}
+
+pub fn renderRuntimeStatusForCredentialsPath(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    writer: anytype,
+    mode: OutputMode,
+) !void {
+    var store = try openStoreForCredentials(allocator, creds_path);
+    defer store.close();
+
+    const status = try runtime_read_mod.readRuntimeStatus(&store, allocator, std.time.milliTimestamp());
+    defer status.deinit(allocator);
+    try ops_render_mod.renderRuntimeStatus(writer, status, mode);
 }
 
 pub fn printUsage(writer: anytype) !void {
-    var out = writer;
+    const out = writer;
     try out.writeAll(
         \\Usage:
         \\  unseal ops rooms [--json]
-        \\  unseal ops sync-status [--json]
+        \\  unseal ops runtime-status [--json]
         \\  unseal ops members <room-id> [--json]
         \\  unseal ops history <room-id> [limit] [--json]
-        \\  unseal ops runtime-health [--json]
-        \\  unseal ops runtime-readiness [--json]
-        \\  unseal ops runtime-status [--json]
         \\
     );
 }
 
-const TestStore = struct {
-    sync_token: ?[]u8 = null,
-    last_successful_sync_at_ms: ?i64 = null,
-    health: TestSyncHealthSnapshot = .{
-        .last_success_at = null,
-        .last_failure_at = null,
-        .failure_error_name = null,
-        .failure_error_message = null,
-        .consecutive_failures = 0,
-    },
-
-    rooms: []ops_models_mod.RoomSummary = &.{},
-    members: []ops_models_mod.MemberSummary = &.{},
-    events: []ops_models_mod.HistoryEvent = &.{},
-
-    fn deinit(self: *TestStore, allocator: std.mem.Allocator) void {
-        if (self.sync_token) |value| allocator.free(value);
-        self.health.deinit(allocator);
-        for (self.rooms) |*room| room.deinit(allocator);
-        allocator.free(self.rooms);
-        for (self.members) |*member| member.deinit(allocator);
-        allocator.free(self.members);
-        for (self.events) |*event| event.deinit(allocator);
-        allocator.free(self.events);
+pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !void {
+    if (args.len == 0) {
+        const out = stdout;
+        try printUsage(out);
+        return;
     }
 
-    pub fn close(self: *TestStore) void {
-        _ = self;
-    }
+    const out = stdout;
+    const err_writer = stderr;
+    const parsed = parseCli(args) catch |parse_err| {
+        try printUsage(err_writer);
+        return parse_err;
+    };
 
-    pub fn getSyncStatus(self: *TestStore, allocator: std.mem.Allocator) !ops_models_mod.SyncStatus {
-        return .{
-            .sync_token = if (self.sync_token) |token| try allocator.dupe(u8, token) else null,
-            .last_successful_sync_at_ms = self.last_successful_sync_at_ms,
-            .freshness_age_ms = if (self.last_successful_sync_at_ms) |value| std.time.milliTimestamp() - value else null,
-        };
-    }
+    const creds_path = try credentialsPath(allocator);
+    defer allocator.free(creds_path);
 
-    pub fn loadSyncHealth(self: *TestStore, allocator: std.mem.Allocator) !TestSyncHealthSnapshot {
-        return .{
-            .last_success_at = self.health.last_success_at,
-            .last_failure_at = self.health.last_failure_at,
-            .consecutive_failures = self.health.consecutive_failures,
-            .failure_error_name = if (self.health.failure_error_name) |value| try allocator.dupe(u8, value) else null,
-            .failure_error_message = if (self.health.failure_error_message) |value| try allocator.dupe(u8, value) else null,
-        };
+    switch (parsed.command) {
+        .rooms => try renderRoomsForCredentialsPath(allocator, creds_path, out, parsed.output_mode),
+        .runtime_status => try renderRuntimeStatusForCredentialsPath(allocator, creds_path, out, parsed.output_mode),
+        .members => |members| try renderMembersForCredentialsPath(allocator, creds_path, members.room_id, out, parsed.output_mode),
+        .history => |history| try renderHistoryForCredentialsPath(allocator, creds_path, history.room_id, history.limit, out, parsed.output_mode),
     }
-
-    pub fn getRooms(self: *TestStore, allocator: std.mem.Allocator) ![]ops_models_mod.RoomSummary {
-        return try cloneRooms(allocator, self.rooms);
-    }
-
-    pub fn getRoomMembers(self: *TestStore, allocator: std.mem.Allocator, room_id: []const u8) ![]ops_models_mod.MemberSummary {
-        _ = room_id;
-        return try cloneMembers(allocator, self.members);
-    }
-
-    pub fn getRecentRoomEvents(self: *TestStore, allocator: std.mem.Allocator, room_id: []const u8, limit: u32) ![]ops_models_mod.HistoryEvent {
-        _ = room_id;
-        const capped = @min(self.events.len, limit);
-        return try cloneEvents(allocator, self.events[0..capped]);
-    }
-};
-
-var test_store_fixture: ?TestStore = null;
-
-fn cloneRooms(allocator: std.mem.Allocator, rooms: []const ops_models_mod.RoomSummary) ![]ops_models_mod.RoomSummary {
-    var list: std.ArrayListUnmanaged(ops_models_mod.RoomSummary) = .empty;
-    errdefer {
-        for (list.items) |*room| room.deinit(allocator);
-        list.deinit(allocator);
-    }
-    for (rooms) |room| {
-        try list.append(allocator, try ops_models_mod.buildRoomSummary(allocator, .{
-            .room_id = room.room_id,
-            .name = room.name,
-            .encryption_algorithm = room.encryption_algorithm,
-        }));
-    }
-    return try list.toOwnedSlice(allocator);
 }
 
-fn cloneMembers(allocator: std.mem.Allocator, members: []const ops_models_mod.MemberSummary) ![]ops_models_mod.MemberSummary {
-    var list: std.ArrayListUnmanaged(ops_models_mod.MemberSummary) = .empty;
-    errdefer {
-        for (list.items) |*member| member.deinit(allocator);
-        list.deinit(allocator);
-    }
-    for (members) |member| {
-        try list.append(allocator, try ops_models_mod.buildMemberSummary(allocator, .{
-            .user_id = member.user_id,
-            .membership = member.membership,
-            .display_name = member.display_name,
-        }));
-    }
-    return try list.toOwnedSlice(allocator);
-}
-
-fn cloneEvents(allocator: std.mem.Allocator, events: []const ops_models_mod.HistoryEvent) ![]ops_models_mod.HistoryEvent {
-    var list: std.ArrayListUnmanaged(ops_models_mod.HistoryEvent) = .empty;
-    errdefer {
-        for (list.items) |*event| event.deinit(allocator);
-        list.deinit(allocator);
-    }
-    for (events) |event| {
-        try list.append(allocator, try ops_models_mod.buildHistoryEvent(allocator, .{
-            .event_id = event.event_id,
-            .sender = event.sender,
-            .event_type = event.event_type,
-            .content_json = event.content_json,
-            .decrypted_json = event.decrypted_json,
-            .body = event.body,
-            .msgtype = event.msgtype,
-            .origin_server_ts = event.origin_server_ts,
-        }));
-    }
-    return try list.toOwnedSlice(allocator);
-}
-
-test "ops read surface parses json output mode for runtime-status" {
+test "ops runtime-status parser accepts json flag" {
     const parsed = try parseCli(&.{ "runtime-status", "--json" });
-    try std.testing.expectEqual(ops_render_mod.OutputMode.json, parsed.output_mode);
     switch (parsed.command) {
         .runtime_status => {},
         else => return error.UnexpectedCommand,
     }
+    try std.testing.expectEqual(OutputMode.json, parsed.output_mode);
 }
 
-test "ops read surface prefers decrypted history body in text output" {
-    const allocator = std.testing.allocator;
-    const event = try ops_models_mod.buildHistoryEvent(allocator, .{
-        .event_id = "$ev1",
-        .sender = "@alice:hs",
-        .event_type = "m.room.message",
-        .content_json = "{\"body\":\"raw\"}",
-        .decrypted_json = "{\"body\":\"hello\",\"msgtype\":\"m.text\"}",
-        .body = "hello",
-        .msgtype = "m.text",
-        .origin_server_ts = 123,
-    });
-    defer event.deinit(allocator);
-
-    var buffer: std.ArrayListUnmanaged(u8) = .empty;
-    defer buffer.deinit(allocator);
-    const writer = buffer.writer(allocator);
-    try ops_render_mod.renderHistory(writer, allocator, &.{event}, .text);
-
-    try std.testing.expect(std.mem.indexOf(u8, buffer.items, "hello") != null);
-    try std.testing.expect(std.mem.indexOf(u8, buffer.items, "{\"body\":\"hello\"}") == null);
+test "ops parser rejects legacy sync-status command name" {
+    try std.testing.expectError(error.UnknownCommand, parseCli(&.{"sync-status"}));
 }
 
-test "ops read surface runtime-status command renders json" {
+test "ops with no command prints usage without error" {
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(std.testing.allocator, &.{}, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+
+    try std.testing.expect(std.mem.startsWith(u8, stdout_buf.items, "Usage:\n"));
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "ops history command renders multi-event json array" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+
     const root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(root);
-
     const home_dir = try std.fs.path.join(allocator, &.{ root, "home" });
     defer allocator.free(home_dir);
     try std.fs.cwd().makePath(home_dir);
@@ -466,7 +328,7 @@ test "ops read surface runtime-status command renders json" {
     {
         const file = try std.fs.cwd().createFile(creds_path, .{});
         defer file.close();
-        try file.writeAll("{\"homeserver\":\"https://example.com\",\"user_id\":\"@alice:hs\",\"device_id\":\"DEVICE\"}");
+        try file.writeAll("{\"homeserver\":\"https://example.com\",\"access_token\":\"token\",\"device_id\":\"DEVICE\",\"user_id\":\"@alice:hs\"}");
     }
 
     const previous_home = std.process.getEnvVarOwned(allocator, "HOME") catch null;
@@ -482,40 +344,65 @@ test "ops read surface runtime-status command renders json" {
         _ = c.unsetenv("HOME");
     };
 
-    const sync_token = try allocator.dupe(u8, "s-runtime");
-    const failure_error_name = try allocator.dupe(u8, "TestError");
-    const failure_error_message = try allocator.dupe(u8, "syncOnce: TestError");
-    const now_ms = std.time.milliTimestamp();
-    test_store_fixture = .{
-        .sync_token = sync_token,
-        .last_successful_sync_at_ms = now_ms,
-        .health = .{
-            .last_success_at = now_ms,
-            .last_failure_at = null,
-            .consecutive_failures = 0,
-            .failure_error_name = failure_error_name,
-            .failure_error_message = failure_error_message,
-        },
-        .rooms = &.{},
-        .members = &.{},
-        .events = &.{},
+    const db_path = try matrixDbPath(allocator, "https://example.com", "@alice:hs", "DEVICE", creds_path);
+    defer allocator.free(db_path);
+    if (std.fs.path.dirname(db_path)) |dir| try std.fs.cwd().makePath(dir);
+
+    var store = try store_mod.MatrixStore.open(allocator, db_path);
+    defer store.close();
+    try store.insertRoomEvent(
+        "$ev1",
+        "!room:hs",
+        "@alice:hs",
+        "m.room.message",
+        "{\"body\":\"raw-1\"}",
+        "{\"body\":\"hello 1\",\"msgtype\":\"m.text\"}",
+        100,
+    );
+    try store.insertRoomEvent(
+        "$ev2",
+        "!room:hs",
+        "@bob:hs",
+        "m.room.message",
+        "{\"body\":\"raw-2\"}",
+        null,
+        200,
+    );
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(allocator);
+
+    try run(allocator, &.{ "history", "!room:hs", "2", "--json" }, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, stdout_buf.items, .{});
+    defer parsed.deinit();
+    const array = switch (parsed.value) {
+        .array => |value| value,
+        else => return error.ExpectedJsonArray,
     };
-    defer {
-        if (test_store_fixture) |*store| {
-            store.deinit(allocator);
-            test_store_fixture = null;
+    try std.testing.expectEqual(@as(usize, 2), array.items.len);
+
+    var saw_ev1 = false;
+    var saw_ev2 = false;
+    for (array.items) |item| {
+        const object = switch (item) {
+            .object => |value| value,
+            else => return error.ExpectedJsonObject,
+        };
+        const event_id = object.get("event_id").?.string;
+        if (std.mem.eql(u8, event_id, "$ev1")) {
+            saw_ev1 = true;
+            try std.testing.expectEqualStrings("hello 1", object.get("body").?.string);
+            try std.testing.expectEqualStrings("m.text", object.get("message_type").?.string);
+        } else if (std.mem.eql(u8, event_id, "$ev2")) {
+            saw_ev2 = true;
+            try std.testing.expectEqualStrings("raw-2", object.get("body").?.string);
+            try std.testing.expect(object.get("message_type").? == .null);
         }
     }
-
-    const parsed = try parseCli(&.{ "runtime-status", "--json" });
-    var buffer: std.ArrayListUnmanaged(u8) = .empty;
-    defer buffer.deinit(allocator);
-    try runParsed(allocator, parsed, buffer.writer(allocator));
-
-    const trimmed = std.mem.trim(u8, buffer.items, "\r\n\t ");
-    const parsed_json = try std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{});
-    defer parsed_json.deinit();
-    const root_obj = parsed_json.value.object;
-    try std.testing.expect(root_obj.get("sync_status") != null);
-    try std.testing.expect(root_obj.get("readiness") != null);
+    try std.testing.expect(saw_ev1);
+    try std.testing.expect(saw_ev2);
 }
