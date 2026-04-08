@@ -215,9 +215,12 @@ fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
     try daemon.run(allocator, runtime_config, runtime_config.gateway.host, runtime_config.gateway.port);
 }
 
-pub fn run(allocator: std.mem.Allocator) !void {
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+fn runWithArgs(
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    stdout: anytype,
+    stderr: anytype,
+) !void {
     const options = parseCliOptions(args);
 
     if (options.subcmd == null) {
@@ -233,28 +236,32 @@ pub fn run(allocator: std.mem.Allocator) !void {
     {
         printVersion();
     } else if (std.mem.eql(u8, subcmd, "ops")) {
-        var out_buf: [1024]u8 = undefined;
-        var err_buf: [1024]u8 = undefined;
-        var stdout = std.fs.File.stdout().writer(&out_buf);
-        var stderr = std.fs.File.stderr().writer(&err_buf);
-        ops.run(allocator, if (args.len > 2) args[2..] else &.{}, &stdout.interface, &stderr.interface) catch |err| {
-            try stderr.interface.print("error: {s}\n", .{@errorName(err)});
-            try stdout.interface.flush();
-            try stderr.interface.flush();
+        ops.run(allocator, if (args.len > 2) args[2..] else &.{}, stdout, stderr) catch |err| {
+            try stderr.print("error: {s}\n", .{@errorName(err)});
             std.process.exit(1);
         };
-        try stdout.interface.flush();
-        try stderr.interface.flush();
     } else if (std.mem.eql(u8, subcmd, "help") or
         std.mem.eql(u8, subcmd, "--help") or
         std.mem.eql(u8, subcmd, "-h"))
     {
-        printUsage();
+        try stdout.writeAll(USAGE);
     } else {
         std.debug.print("Unknown command: {s}\n\n", .{subcmd});
-        printUsage();
+        try stdout.writeAll(USAGE);
         std.process.exit(1);
     }
+}
+
+pub fn run(allocator: std.mem.Allocator) !void {
+    const args = try std.process.argsAlloc(allocator);
+    defer std.process.argsFree(allocator, args);
+    var out_buf: [1024]u8 = undefined;
+    var err_buf: [1024]u8 = undefined;
+    var stdout = std.fs.File.stdout().writer(&out_buf);
+    var stderr = std.fs.File.stderr().writer(&err_buf);
+    try runWithArgs(allocator, args, &stdout.interface, &stderr.interface);
+    try stdout.interface.flush();
+    try stderr.interface.flush();
 }
 
 test "parseCliOptions detects --unseal-verify-debug and no subcommand" {
@@ -279,4 +286,21 @@ test "parseCliOptions keeps first non-flag argument as subcommand" {
     try std.testing.expect(options.debug_verify);
     try std.testing.expect(options.subcmd != null);
     try std.testing.expectEqualStrings("help", options.subcmd.?);
+}
+
+test "runWithArgs routes ops to grouped help without error" {
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try runWithArgs(
+        std.testing.allocator,
+        &.{ "unseal", "ops" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops runtime-status"));
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }

@@ -28,6 +28,18 @@ pub const Command = union(enum) {
         room_id: []const u8,
         limit: u32,
     },
+    send: struct {
+        room_id: []const u8,
+        message: []const u8,
+        mentions: std.ArrayListUnmanaged([]const u8),
+        reply_to: ?[]const u8,
+    },
+    chat: struct {
+        user_id: []const u8,
+        message: []const u8,
+        mentions: std.ArrayListUnmanaged([]const u8),
+        reply_to: ?[]const u8,
+    },
     send_room: struct {
         room_id: []const u8,
         event_type: []const u8,
@@ -55,6 +67,14 @@ pub const Command = union(enum) {
 pub const ParsedCli = struct {
     command: Command,
     output_mode: ops_render_mod.OutputMode = .text,
+
+    fn deinit(self: *ParsedCli, allocator: std.mem.Allocator) void {
+        switch (self.command) {
+            .send => |*send| send.mentions.deinit(allocator),
+            .chat => |*chat| chat.mentions.deinit(allocator),
+            else => {},
+        }
+    }
 };
 
 pub const OpsClient = struct {
@@ -62,7 +82,7 @@ pub const OpsClient = struct {
     unseal_api: *api_unseal_mod.UnsealApiClient,
 };
 
-pub fn parseCli(args: []const []const u8) !ParsedCli {
+pub fn parseCli(allocator: std.mem.Allocator, args: []const []const u8) !ParsedCli {
     if (args.len == 0) return error.MissingCommand;
 
     const cmd = args[0];
@@ -81,6 +101,12 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
         if (parsed.args.len != 0) return error.InvalidArguments;
         return .{ .command = .runtime_status, .output_mode = parsed.output_mode };
     }
+    if (std.mem.eql(u8, cmd, "send")) {
+        return parseSendCli(allocator, args[1..]);
+    }
+    if (std.mem.eql(u8, cmd, "chat")) {
+        return parseChatCli(allocator, args[1..]);
+    }
     if (std.mem.eql(u8, cmd, "members")) {
         const parsed = parseOutputModeArgs(args[1..]);
         if (parsed.args.len != 1) return error.InvalidArguments;
@@ -92,7 +118,7 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
         const limit = if (parsed.args.len == 2) try std.fmt.parseInt(u32, parsed.args[1], 10) else 20;
         return .{ .command = .{ .history = .{ .room_id = parsed.args[0], .limit = limit } }, .output_mode = parsed.output_mode };
     }
-    if (std.mem.eql(u8, cmd, "send-room")) {
+    if (std.mem.eql(u8, cmd, "send-room-raw") or std.mem.eql(u8, cmd, "send-room")) {
         if (args.len != 4) return error.InvalidArguments;
         return .{ .command = .{ .send_room = .{
             .room_id = args[1],
@@ -136,6 +162,114 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
     }
 
     return error.UnknownCommand;
+}
+
+fn parseSendCli(allocator: std.mem.Allocator, args: []const []const u8) !ParsedCli {
+    const parsed_args = parseOutputModeArgs(args);
+    var room_id: ?[]const u8 = null;
+    var message: ?[]const u8 = null;
+    var reply_to: ?[]const u8 = null;
+    var mentions: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer mentions.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < parsed_args.args.len) {
+        const flag = parsed_args.args[i];
+        i += 1;
+
+        if (std.mem.eql(u8, flag, "--room")) {
+            if (room_id != null or i >= parsed_args.args.len) return error.InvalidArguments;
+            room_id = parsed_args.args[i];
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, flag, "--message")) {
+            if (message != null or i >= parsed_args.args.len) return error.InvalidArguments;
+            message = parsed_args.args[i];
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, flag, "--mention")) {
+            if (i >= parsed_args.args.len) return error.InvalidArguments;
+            try mentions.append(allocator, parsed_args.args[i]);
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, flag, "--reply-to")) {
+            if (reply_to != null or i >= parsed_args.args.len) return error.InvalidArguments;
+            reply_to = parsed_args.args[i];
+            i += 1;
+            continue;
+        }
+
+        return error.InvalidArguments;
+    }
+
+    if (room_id == null or message == null) return error.InvalidArguments;
+
+    return .{
+        .command = .{ .send = .{
+            .room_id = room_id.?,
+            .message = message.?,
+            .mentions = mentions,
+            .reply_to = reply_to,
+        } },
+        .output_mode = parsed_args.output_mode,
+    };
+}
+
+fn parseChatCli(allocator: std.mem.Allocator, args: []const []const u8) !ParsedCli {
+    const parsed_args = parseOutputModeArgs(args);
+    var user_id: ?[]const u8 = null;
+    var message: ?[]const u8 = null;
+    var reply_to: ?[]const u8 = null;
+    var mentions: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer mentions.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < parsed_args.args.len) {
+        const flag = parsed_args.args[i];
+        i += 1;
+
+        if (std.mem.eql(u8, flag, "--user")) {
+            if (user_id != null or i >= parsed_args.args.len) return error.InvalidArguments;
+            user_id = parsed_args.args[i];
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, flag, "--message")) {
+            if (message != null or i >= parsed_args.args.len) return error.InvalidArguments;
+            message = parsed_args.args[i];
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, flag, "--mention")) {
+            if (i >= parsed_args.args.len) return error.InvalidArguments;
+            try mentions.append(allocator, parsed_args.args[i]);
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, flag, "--reply-to")) {
+            if (reply_to != null or i >= parsed_args.args.len) return error.InvalidArguments;
+            reply_to = parsed_args.args[i];
+            i += 1;
+            continue;
+        }
+
+        return error.InvalidArguments;
+    }
+
+    if (user_id == null or message == null) return error.InvalidArguments;
+
+    return .{
+        .command = .{ .chat = .{
+            .user_id = user_id.?,
+            .message = message.?,
+            .mentions = mentions,
+            .reply_to = reply_to,
+        } },
+        .output_mode = parsed_args.output_mode,
+    };
 }
 
 fn renderRuntimeHealthForCredentialsPath(
@@ -246,16 +380,27 @@ pub fn sendToDeviceRaw(
 }
 
 pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !void {
-    if (args.len == 0 or isReadOnlyCommand(args[0])) {
+    if (args.len == 0) {
+        try printUsage(stdout);
+        return;
+    }
+
+    if (isReadOnlyCommand(args[0])) {
         return ops_surface_mod.run(allocator, args, stdout, stderr);
     }
 
     var out = stdout;
     const err_writer = stderr;
-    const parsed = parseCli(args) catch |parse_err| {
+    var parsed = parseCli(allocator, args) catch |parse_err| {
         try printUsage(err_writer);
         return parse_err;
     };
+    defer parsed.deinit(allocator);
+
+    switch (parsed.command) {
+        .send, .chat => return error.NotImplemented,
+        else => {},
+    }
 
     const creds_path = try credentialsPath(allocator);
     defer allocator.free(creds_path);
@@ -310,6 +455,12 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
         },
         .runtime_readiness => {
             try renderRuntimeReadinessForCredentialsPath(allocator, creds_path, out, parsed.output_mode);
+        },
+        .send => {
+            return error.NotImplemented;
+        },
+        .chat => {
+            return error.NotImplemented;
         },
         .send_room => |send_room| {
             var ops_client = try loadOpsClient(allocator, creds_path);
@@ -410,17 +561,31 @@ pub fn printUsage(writer: anytype) !void {
     var out = writer;
     try out.writeAll(
         \\Usage:
+        \\  unseal ops
+        \\
+        \\Read commands:
         \\  unseal ops rooms [--json]
-        \\  unseal ops sync-status [--json]
-        \\  unseal ops runtime-status [--json]
         \\  unseal ops members <room-id> [--json]
         \\  unseal ops history <room-id> [limit] [--json]
-        \\  unseal ops send-room <room-id> <event-type> <content-json>
-        \\  unseal ops send-to-device <target-user-id> <target-device-id|*> <event-type> <content-json>
+        \\  unseal ops runtime-status [--json]
+        \\
+        \\Messaging commands:
+        \\  unseal ops send --room <room-id> --message <text> [--mention <user-id> ...] [--reply-to <event-id>]
+        \\  unseal ops chat --user <user-id> --message <text> [--mention <user-id> ...] [--reply-to <event-id>]
+        \\
+        \\Raw/debug commands:
+        \\  unseal ops send-room-raw <room-id> <event-type> <content-json>
         \\  unseal ops send-to-device-raw <event-type> <txn-id> <messages-json>
+        \\
+        \\Advanced compatibility commands:
+        \\  unseal ops sync-status [--json]
         \\  unseal ops runtime-health [--json]
         \\  unseal ops runtime-readiness [--json]
         \\  unseal ops request-config <agent-selector> [reason]
+        \\
+        \\Examples:
+        \\  unseal ops runtime-status --json
+        \\  unseal ops send --room !ops:hs --message "hello"
         \\
     );
 }
@@ -532,7 +697,8 @@ fn parseOutputModeArgs(args: []const []const u8) struct {
 }
 
 test "parseCli parses history with explicit limit" {
-    const parsed = try parseCli(&.{ "history", "!ops:hs", "5" });
+    var parsed = try parseCli(std.testing.allocator, &.{ "history", "!ops:hs", "5" });
+    defer parsed.deinit(std.testing.allocator);
     switch (parsed.command) {
         .history => |history| {
             try std.testing.expectEqualStrings("!ops:hs", history.room_id);
@@ -543,7 +709,8 @@ test "parseCli parses history with explicit limit" {
 }
 
 test "parseCli parses sync-status with no arguments" {
-    const parsed = try parseCli(&.{"sync-status"});
+    var parsed = try parseCli(std.testing.allocator, &.{"sync-status"});
+    defer parsed.deinit(std.testing.allocator);
     switch (parsed.command) {
         .sync_status => {},
         else => return error.UnexpectedCommand,
@@ -551,7 +718,8 @@ test "parseCli parses sync-status with no arguments" {
 }
 
 test "parseCli parses runtime-health with no arguments" {
-    const parsed = try parseCli(&.{"runtime-health"});
+    var parsed = try parseCli(std.testing.allocator, &.{"runtime-health"});
+    defer parsed.deinit(std.testing.allocator);
     switch (parsed.command) {
         .runtime_health => {},
         else => return error.UnexpectedCommand,
@@ -559,13 +727,14 @@ test "parseCli parses runtime-health with no arguments" {
 }
 
 test "parseCli parses targeted send-to-device and raw variant" {
-    const targeted = try parseCli(&.{
+    var targeted = try parseCli(std.testing.allocator, &.{
         "send-to-device",
         "@cloud-bot:hs.example",
         "CLOUDDEV",
         events_mod.EVENT_A2D,
         "{\"msgtype\":\"context.request\",\"content\":{}}",
     });
+    defer targeted.deinit(std.testing.allocator);
     switch (targeted.command) {
         .send_to_device => |send_to_device| {
             try std.testing.expectEqualStrings("@cloud-bot:hs.example", send_to_device.target_user_id);
@@ -579,12 +748,13 @@ test "parseCli parses targeted send-to-device and raw variant" {
         else => return error.UnexpectedCommand,
     }
 
-    const raw = try parseCli(&.{
+    var raw = try parseCli(std.testing.allocator, &.{
         "send-to-device-raw",
         "m.room.encrypted",
         "txn-1",
         "{\"@cloud-bot:hs.example\":{\"CLOUDDEV\":{\"ciphertext\":{}}}}",
     });
+    defer raw.deinit(std.testing.allocator);
     switch (raw.command) {
         .send_to_device_raw => |send_to_device_raw| {
             try std.testing.expectEqualStrings("m.room.encrypted", send_to_device_raw.event_type);
@@ -599,7 +769,8 @@ test "parseCli parses targeted send-to-device and raw variant" {
 }
 
 test "parseCli parses request-config with optional reason" {
-    const parsed = try parseCli(&.{ "request-config", "Cloud Agent", "initial" });
+    var parsed = try parseCli(std.testing.allocator, &.{ "request-config", "Cloud Agent", "initial" });
+    defer parsed.deinit(std.testing.allocator);
     switch (parsed.command) {
         .request_config => |request_config| {
             try std.testing.expectEqualStrings("Cloud Agent", request_config.selector);
@@ -610,11 +781,141 @@ test "parseCli parses request-config with optional reason" {
 }
 
 test "parseCli parses runtime-readiness command" {
-    const parsed = try parseCli(&.{"runtime-readiness"});
+    var parsed = try parseCli(std.testing.allocator, &.{"runtime-readiness"});
+    defer parsed.deinit(std.testing.allocator);
     switch (parsed.command) {
         .runtime_readiness => {},
         else => return error.UnexpectedCommand,
     }
+}
+
+test "parseCli parses runtime-status command" {
+    var parsed = try parseCli(std.testing.allocator, &.{"runtime-status"});
+    defer parsed.deinit(std.testing.allocator);
+    switch (parsed.command) {
+        .runtime_status => {},
+        else => return error.UnexpectedCommand,
+    }
+}
+
+test "parseCli parses send with room message mention and reply-to" {
+    var parsed = try parseCli(std.testing.allocator, &.{
+        "send",
+        "--room",
+        "!room:hs",
+        "--message",
+        "hello",
+        "--mention",
+        "@alice:hs",
+        "--mention",
+        "@bob:hs",
+        "--reply-to",
+        "$event",
+    });
+    defer parsed.deinit(std.testing.allocator);
+
+    switch (parsed.command) {
+        .send => |send| {
+            try std.testing.expectEqualStrings("!room:hs", send.room_id);
+            try std.testing.expectEqualStrings("hello", send.message);
+            try std.testing.expectEqualStrings("$event", send.reply_to.?);
+            try std.testing.expectEqual(@as(usize, 2), send.mentions.items.len);
+            try std.testing.expectEqualStrings("@alice:hs", send.mentions.items[0]);
+            try std.testing.expectEqualStrings("@bob:hs", send.mentions.items[1]);
+            try std.testing.expectEqual(ops_render_mod.OutputMode.text, parsed.output_mode);
+        },
+        else => return error.UnexpectedCommand,
+    }
+}
+
+test "parseCli parses send json mode" {
+    var parsed = try parseCli(std.testing.allocator, &.{
+        "send",
+        "--room",
+        "!room:hs",
+        "--message",
+        "hello",
+        "--json",
+    });
+    defer parsed.deinit(std.testing.allocator);
+
+    switch (parsed.command) {
+        .send => |send| {
+            try std.testing.expectEqualStrings("!room:hs", send.room_id);
+            try std.testing.expectEqualStrings("hello", send.message);
+            try std.testing.expectEqual(@as(usize, 0), send.mentions.items.len);
+            try std.testing.expect(send.reply_to == null);
+            try std.testing.expectEqual(ops_render_mod.OutputMode.json, parsed.output_mode);
+        },
+        else => return error.UnexpectedCommand,
+    }
+}
+
+test "parseCli parses chat with user message mention and reply-to" {
+    var parsed = try parseCli(std.testing.allocator, &.{
+        "chat",
+        "--user",
+        "@alice:hs",
+        "--message",
+        "hello",
+        "--mention",
+        "@bob:hs",
+        "--reply-to",
+        "$event",
+    });
+    defer parsed.deinit(std.testing.allocator);
+
+    switch (parsed.command) {
+        .chat => |chat| {
+            try std.testing.expectEqualStrings("@alice:hs", chat.user_id);
+            try std.testing.expectEqualStrings("hello", chat.message);
+            try std.testing.expectEqualStrings("$event", chat.reply_to.?);
+            try std.testing.expectEqual(@as(usize, 1), chat.mentions.items.len);
+            try std.testing.expectEqualStrings("@bob:hs", chat.mentions.items[0]);
+            try std.testing.expectEqual(ops_render_mod.OutputMode.text, parsed.output_mode);
+        },
+        else => return error.UnexpectedCommand,
+    }
+}
+
+test "parseCli parses chat json mode" {
+    var parsed = try parseCli(std.testing.allocator, &.{
+        "chat",
+        "--user",
+        "@alice:hs",
+        "--message",
+        "hello",
+        "--json",
+    });
+    defer parsed.deinit(std.testing.allocator);
+
+    switch (parsed.command) {
+        .chat => |chat| {
+            try std.testing.expectEqualStrings("@alice:hs", chat.user_id);
+            try std.testing.expectEqualStrings("hello", chat.message);
+            try std.testing.expectEqual(@as(usize, 0), chat.mentions.items.len);
+            try std.testing.expect(chat.reply_to == null);
+            try std.testing.expectEqual(ops_render_mod.OutputMode.json, parsed.output_mode);
+        },
+        else => return error.UnexpectedCommand,
+    }
+}
+
+test "ops bare command prints grouped help" {
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(std.testing.allocator, &.{}, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "Read commands:"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "Messaging commands:"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops send --room <room-id> --message <text>"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops chat --user <user-id> --message <text>"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "Raw/debug commands:"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "Examples:"));
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
 // Regression: read commands must stay store-only and should not depend on the
