@@ -6,6 +6,12 @@
 
 const std = @import("std");
 
+fn mapCloudProviderId(provider_id: []const u8) []const u8 {
+    if (std.mem.eql(u8, provider_id, "google")) return "gemini";
+    if (std.mem.eql(u8, provider_id, "kimi-coding")) return "kimi-code";
+    return provider_id;
+}
+
 fn getStringField(map: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const value = map.get(key) orelse return null;
     return switch (value) {
@@ -354,7 +360,7 @@ pub fn parseContextAssignContent(allocator: std.mem.Allocator, content_json: []c
     errdefer if (api_key) |s| allocator.free(s);
     const base_url = try dupeOptionalString(allocator, base_url_raw);
     errdefer if (base_url) |s| allocator.free(s);
-    const provider = try allocator.dupe(u8, provider_raw orelse return error.MissingProvider);
+    const provider = try allocator.dupe(u8, mapCloudProviderId(provider_raw orelse return error.MissingProvider));
     errdefer allocator.free(provider);
     const model = try allocator.dupe(u8, model_raw orelse return error.MissingModel);
     errdefer allocator.free(model);
@@ -662,6 +668,22 @@ test "parseContextAssignContent accepts millisecond UTC expires_at" {
     defer content.deinit(testing.allocator);
 
     try testing.expect(content.expires_at_ms > 0);
+}
+
+test "parseContextAssignContent maps cloud provider ids into local runtime ids" {
+    const testing = std.testing;
+
+    var google_content = try parseContextAssignContent(testing.allocator,
+        \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"google","model":"gemini-3.1-pro-preview"},"expires_at":"2026-04-07T12:30:00Z"}
+    );
+    defer google_content.deinit(testing.allocator);
+    try testing.expectEqualStrings("gemini", google_content.provider);
+
+    var kimi_content = try parseContextAssignContent(testing.allocator,
+        \\{"agent":{"id":"agent-a","apiKey":"sk-live","provider":"kimi-coding","model":"k2p5"},"expires_at":"2026-04-07T12:30:00Z"}
+    );
+    defer kimi_content.deinit(testing.allocator);
+    try testing.expectEqualStrings("kimi-code", kimi_content.provider);
 }
 
 test "parseContextAssignContent rejects impossible expires_at numeric values" {
