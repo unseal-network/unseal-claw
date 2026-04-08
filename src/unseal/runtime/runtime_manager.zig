@@ -7,6 +7,13 @@ const runtime_spec_mod = @import("runtime_spec.zig");
 
 const MAX_CACHED_RUNTIMES: usize = 16;
 
+fn updateBytes(hasher: anytype, bytes: []const u8) void {
+    var len_buf: [@sizeOf(u64)]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, @intCast(bytes.len), .little);
+    hasher.update(&len_buf);
+    hasher.update(bytes);
+}
+
 pub const RuntimeManager = struct {
     allocator: std.mem.Allocator,
     runtimes: std.StringHashMapUnmanaged(*runtime_mod.Runtime) = .empty,
@@ -48,20 +55,30 @@ pub const RuntimeManager = struct {
         sender_device_id: []const u8,
         agent_id: []const u8,
     ) ![]u8 {
-        return std.fmt.allocPrint(allocator, "{s}\x1f{s}\x1f{s}", .{
-            sender_user_id,
-            sender_device_id,
-            agent_id,
-        });
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update("unseal.runtime.host.v1");
+        updateBytes(&hasher, sender_user_id);
+        updateBytes(&hasher, sender_device_id);
+        updateBytes(&hasher, agent_id);
+
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        hasher.final(&digest);
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        return allocator.dupe(u8, hex[0..]);
     }
 
-    fn touchRuntime(self: *RuntimeManager, runtime_key: []const u8) !void {
+    fn touchRuntime(self: *RuntimeManager, runtime_key: []const u8) void {
         for (self.runtime_order.items, 0..) |existing_key, index| {
             if (!std.mem.eql(u8, existing_key, runtime_key)) continue;
             if (index + 1 == self.runtime_order.items.len) return;
 
-            const touched_key = self.runtime_order.orderedRemove(index);
-            try self.runtime_order.append(self.allocator, touched_key);
+            const touched_key = existing_key;
+            std.mem.copyForwards(
+                []const u8,
+                self.runtime_order.items[index .. self.runtime_order.items.len - 1],
+                self.runtime_order.items[index + 1 ..],
+            );
+            self.runtime_order.items[self.runtime_order.items.len - 1] = touched_key;
             return;
         }
     }
@@ -83,7 +100,7 @@ pub const RuntimeManager = struct {
         if (self.runtimes.getPtr(runtime_key)) |runtime_ptr| {
             const reuse_decision = try execution_planner_mod.ExecutionPlanner.decideRuntimeReuse(runtime_ptr.*.spec().*, spec);
             if (reuse_decision == .reuse) {
-                try self.touchRuntime(runtime_key);
+                self.touchRuntime(runtime_key);
                 return runtime_ptr.*;
             }
 
@@ -96,7 +113,7 @@ pub const RuntimeManager = struct {
             runtime_ptr.*.deinit();
             self.allocator.destroy(runtime_ptr.*);
             runtime_ptr.* = next_runtime;
-            try self.touchRuntime(runtime_key);
+            self.touchRuntime(runtime_key);
             return next_runtime;
         }
 
@@ -242,6 +259,63 @@ test "runtime manager isolates same sender across distinct agent ids" {
         .agent_id = try testing.allocator.dupe(u8, "agent-b"),
         .mode = .conversational_turn,
         .room_id = try testing.allocator.dupe(u8, "!room:b"),
+        .thread_id = null,
+        .payload = .{
+            .conversational_turn = .{
+                .task_id = null,
+                .prompt = try testing.allocator.dupe(u8, "second prompt"),
+            },
+        },
+    };
+    defer request_b.deinit(testing.allocator);
+
+    var result_a = try manager.executeConversationTurn(spec, request_a);
+    defer result_a.deinit();
+    var result_b = try manager.executeConversationTurn(spec, request_b);
+    defer result_b.deinit();
+
+    try testing.expectEqual(@as(usize, 1), result_a.session_turn_index);
+    try testing.expectEqual(@as(usize, 1), result_b.session_turn_index);
+    try testing.expect(std.mem.containsAtLeast(u8, result_b.assistant_output, 1, "previous_prompt=none"));
+}
+
+test "runtime manager isolates same sender and agent across distinct device ids" {
+    const testing = std.testing;
+
+    var spec = runtime_spec_mod.RuntimeSpec{
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+    };
+    defer spec.deinit(testing.allocator);
+
+    var manager = RuntimeManager.init(testing.allocator);
+    defer manager.deinit();
+
+    var request_a = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .conversational_turn,
+        .room_id = try testing.allocator.dupe(u8, "!room:a"),
+        .thread_id = null,
+        .payload = .{
+            .conversational_turn = .{
+                .task_id = null,
+                .prompt = try testing.allocator.dupe(u8, "first prompt"),
+            },
+        },
+    };
+    defer request_a.deinit(testing.allocator);
+
+    var request_b = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-b"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .conversational_turn,
+        .room_id = try testing.allocator.dupe(u8, "!room:a"),
         .thread_id = null,
         .payload = .{
             .conversational_turn = .{
