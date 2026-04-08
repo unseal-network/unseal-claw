@@ -15,7 +15,7 @@ pub const UnsealSkillDiscoveryTool = struct {
     local_skills: []const SkillCatalogEntry = &.{},
 
     pub const tool_name = "unseal_skill_discovery";
-    pub const tool_description = "List visible cloud and local skills with file hints, without reading skill bodies.";
+    pub const tool_description = "List visible cloud and local skills in one discovery catalog, without reading skill bodies.";
     pub const tool_params = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}";
 
     pub const vtable = root.ToolVTable(@This());
@@ -42,19 +42,35 @@ pub const UnsealSkillDiscoveryTool = struct {
         const writer = buf.writer(allocator);
 
         try writer.writeByte('{');
-        try writer.writeAll("\"cloud_skills\":");
-        try writeSkillArray(writer, cloud_skills, "cloud");
-        try writer.writeAll(",\"local_skills\":");
-        try writeSkillArray(writer, local_skills, "local");
+        try writer.writeAll("\"skills\":");
+        try writeMergedSkillCatalog(writer, cloud_skills, local_skills);
         try writer.writeByte('}');
 
         return buf.toOwnedSlice(allocator);
     }
 
-    fn writeSkillArray(writer: anytype, skills: []const SkillCatalogEntry, origin: []const u8) !void {
+    fn writeMergedSkillCatalog(
+        writer: anytype,
+        cloud_skills: []const SkillCatalogEntry,
+        local_skills: []const SkillCatalogEntry,
+    ) !void {
         try writer.writeByte('[');
-        for (skills, 0..) |skill, index| {
-            if (index != 0) try writer.writeByte(',');
+        var first = true;
+        first = try writeSkillArray(writer, cloud_skills, "cloud", first);
+        _ = try writeSkillArray(writer, local_skills, "local", first);
+        try writer.writeByte(']');
+    }
+
+    fn writeSkillArray(
+        writer: anytype,
+        skills: []const SkillCatalogEntry,
+        origin: []const u8,
+        first: bool,
+    ) !bool {
+        var is_first = first;
+        for (skills) |skill| {
+            if (!is_first) try writer.writeByte(',');
+            is_first = false;
             try writer.writeByte('{');
             try writer.print(
                 "\"id\":{f},\"name\":{f},\"origin\":{f}",
@@ -65,7 +81,7 @@ pub const UnsealSkillDiscoveryTool = struct {
             }
             try writer.writeByte('}');
         }
-        try writer.writeByte(']');
+        return is_first;
     }
 };
 
@@ -79,7 +95,7 @@ test "unseal_skill_discovery tool metadata" {
     try testing.expectEqualStrings("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", t.parametersJson());
 }
 
-test "unseal_skill_discovery returns cloud and local skill catalogs with file hints" {
+test "unseal_skill_discovery returns merged skill catalog with origin markers and file hints" {
     const cloud_skills = [_]SkillCatalogEntry{
         .{ .id = "cloud-docs", .name = "Cloud Docs", .file_hint = "cloud/docs.md" },
     };
@@ -102,15 +118,13 @@ test "unseal_skill_discovery returns cloud and local skill catalogs with file hi
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, result.output, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
-    const cloud = obj.get("cloud_skills").?.array.items;
-    const local = obj.get("local_skills").?.array.items;
+    const skills = obj.get("skills").?.array.items;
 
-    try testing.expectEqual(@as(usize, 1), cloud.len);
-    try testing.expectEqual(@as(usize, 1), local.len);
-    try testing.expectEqualStrings("cloud", cloud[0].object.get("origin").?.string);
-    try testing.expectEqualStrings("cloud-docs", cloud[0].object.get("id").?.string);
-    try testing.expectEqualStrings("cloud/docs.md", cloud[0].object.get("file_hint").?.string);
-    try testing.expectEqualStrings("local", local[0].object.get("origin").?.string);
-    try testing.expectEqualStrings("local-planner", local[0].object.get("id").?.string);
-    try testing.expectEqualStrings("skills/planner.md", local[0].object.get("file_hint").?.string);
+    try testing.expectEqual(@as(usize, 2), skills.len);
+    try testing.expectEqualStrings("cloud", skills[0].object.get("origin").?.string);
+    try testing.expectEqualStrings("cloud-docs", skills[0].object.get("id").?.string);
+    try testing.expectEqualStrings("cloud/docs.md", skills[0].object.get("file_hint").?.string);
+    try testing.expectEqualStrings("local", skills[1].object.get("origin").?.string);
+    try testing.expectEqualStrings("local-planner", skills[1].object.get("id").?.string);
+    try testing.expectEqualStrings("skills/planner.md", skills[1].object.get("file_hint").?.string);
 }
