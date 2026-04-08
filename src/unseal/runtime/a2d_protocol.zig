@@ -39,7 +39,7 @@ fn parseOptionalI64Field(obj: std.json.ObjectMap, key: []const u8) !?i64 {
     const value = obj.get(key) orelse return null;
     return switch (value) {
         .integer => |integer| integer,
-        .float => |float| @as(i64, @intFromFloat(float)),
+        .float => return error.InvalidA2DEnvelope,
         .string => |string| std.fmt.parseInt(i64, string, 10) catch return error.InvalidA2DEnvelope,
         else => return error.InvalidA2DEnvelope,
     };
@@ -49,7 +49,7 @@ fn parseOptionalU32Field(obj: std.json.ObjectMap, key: []const u8) !?u32 {
     const value = obj.get(key) orelse return null;
     const parsed: i64 = switch (value) {
         .integer => |integer| integer,
-        .float => |float| @as(i64, @intFromFloat(float)),
+        .float => return error.InvalidA2DEnvelope,
         .string => |string| std.fmt.parseInt(i64, string, 10) catch return error.InvalidA2DEnvelope,
         else => return error.InvalidA2DEnvelope,
     };
@@ -755,7 +755,7 @@ pub fn parseEnvelope(allocator: std.mem.Allocator, content_json: []const u8) !Pa
     const is_v1 = if (version_value) |value| blk: {
         const parsed_version = switch (value) {
             .integer => |integer| integer,
-            .float => |float| @as(i64, @intFromFloat(float)),
+            .float => return error.InvalidA2DEnvelopeVersion,
             .string => |string| std.fmt.parseInt(i64, string, 10) catch return error.InvalidA2DEnvelopeVersion,
             else => return error.InvalidA2DEnvelopeVersion,
         };
@@ -874,6 +874,9 @@ test "runtime a2d_protocol normalizes legacy task.execute payload" {
     try testing.expectEqual(A2DMsgtype.task_execute, parsed.msgtype);
     try testing.expect(parsed.id != null);
     try testing.expectEqual(@as(u32, 1), parsed.version);
+    try testing.expect(parsed.legacy);
+    try testing.expectEqual(@as(i64, 0), parsed.ts);
+    try testing.expectEqual(@as(u32, 1), parsed.attempt);
 }
 
 test "runtime a2d_protocol serializes tool.result v1 envelope" {
@@ -903,7 +906,53 @@ test "runtime a2d_protocol serializes tool.result v1 envelope" {
 
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
-    try testing.expectEqualStrings("tool.result", parsed.value.object.get("msgtype").?.string);
+    const root = parsed.value.object;
+    try testing.expectEqualStrings("tool.result", root.get("msgtype").?.string);
+    try testing.expectEqual(@as(i64, 1), root.get("v").?.integer);
+    try testing.expectEqualStrings("reply-1", root.get("id").?.string);
+    try testing.expectEqualStrings("@agent:hs", root.get("agent_id").?.string);
+    try testing.expectEqual(@as(i64, 1), root.get("ts").?.integer);
+    try testing.expectEqual(@as(i64, 1), root.get("attempt").?.integer);
+
+    const content = root.get("content").?.object;
+    try testing.expectEqualStrings("call-1", content.get("call_id").?.string);
+    try testing.expectEqualStrings("completed", content.get("status").?.string);
+    try testing.expectEqualStrings("ok", content.get("output_text").?.string);
+    try testing.expectEqualStrings("lease-1", root.get("lease_id").?.string);
+    try testing.expectEqualStrings("req-1", root.get("reply_to").?.string);
+    try testing.expectEqualStrings("req-1", root.get("causation_id").?.string);
+}
+
+test "runtime a2d_protocol rejects fractional envelope metadata and missing v1 fields" {
+    const testing = std.testing;
+
+    try testing.expectError(error.InvalidA2DEnvelopeVersion, parseEnvelope(testing.allocator,
+        \\{"v":1.5,"msgtype":"task.execute","id":"a2d-1","agent_id":"@agent:hs","ts":1,"attempt":1,"content":{"task_id":"task-1","prompt":"hello"}}
+    ));
+    try testing.expectError(error.InvalidA2DEnvelope, parseEnvelope(testing.allocator,
+        \\{"v":1,"msgtype":"task.execute","id":"a2d-1","agent_id":"@agent:hs","ts":1.5,"attempt":1,"content":{"task_id":"task-1","prompt":"hello"}}
+    ));
+    try testing.expectError(error.InvalidA2DEnvelope, parseEnvelope(testing.allocator,
+        \\{"v":1,"msgtype":"task.execute","id":"a2d-1","agent_id":"@agent:hs","ts":1,"attempt":1.5,"content":{"task_id":"task-1","prompt":"hello"}}
+    ));
+    try testing.expectError(error.InvalidA2DEnvelope, parseEnvelope(testing.allocator,
+        \\{"v":1,"msgtype":"task.execute","id":"a2d-1","agent_id":"@agent:hs","ts":1,"attempt":1,"deadline_ms":2.5,"content":{"task_id":"task-1","prompt":"hello"}}
+    ));
+    try testing.expectError(error.MissingA2DMessageId, parseEnvelope(testing.allocator,
+        \\{"v":1,"msgtype":"task.execute","agent_id":"@agent:hs","ts":1,"attempt":1,"content":{"task_id":"task-1","prompt":"hello"}}
+    ));
+    try testing.expectError(error.MissingA2DAgentId, parseEnvelope(testing.allocator,
+        \\{"v":1,"msgtype":"task.execute","id":"a2d-1","ts":1,"attempt":1,"content":{"task_id":"task-1","prompt":"hello"}}
+    ));
+    try testing.expectError(error.MissingA2DTimestamp, parseEnvelope(testing.allocator,
+        \\{"v":1,"msgtype":"task.execute","id":"a2d-1","agent_id":"@agent:hs","attempt":1,"content":{"task_id":"task-1","prompt":"hello"}}
+    ));
+    try testing.expectError(error.MissingA2DAttempt, parseEnvelope(testing.allocator,
+        \\{"v":1,"msgtype":"task.execute","id":"a2d-1","agent_id":"@agent:hs","ts":1,"content":{"task_id":"task-1","prompt":"hello"}}
+    ));
+    try testing.expectError(error.MissingA2DContent, parseEnvelope(testing.allocator,
+        \\{"v":1,"msgtype":"task.execute","id":"a2d-1","agent_id":"@agent:hs","ts":1,"attempt":1}
+    ));
 }
 
 fn expectContextAssignParseError(content_json: []const u8, expected_error: anytype) !void {
