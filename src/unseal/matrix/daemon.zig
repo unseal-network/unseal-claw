@@ -49,6 +49,7 @@ const key_manager_mod = if (builtin.is_test) struct {
         persist_calls: usize = 0,
         replenish_calls: usize = 0,
         refresh_device_keys_calls: usize = 0,
+        refresh_device_keys_fail_users: []const []const u8 = &.{},
         olm_decrypt_calls: usize = 0,
         store_room_key_calls: usize = 0,
         retry_pending_calls: usize = 0,
@@ -82,8 +83,10 @@ const key_manager_mod = if (builtin.is_test) struct {
             user_id: []const u8,
         ) !void {
             _ = allocator;
-            _ = user_id;
             self.refresh_device_keys_calls += 1;
+            for (self.refresh_device_keys_fail_users) |failed_user_id| {
+                if (std.mem.eql(u8, failed_user_id, user_id)) return error.TestRefreshDeviceKeysForUserFailed;
+            }
         }
 
         pub fn olmDecryptToDevice(
@@ -494,6 +497,21 @@ fn recordToDeviceInboxEvent(
             );
         },
     }
+
+    const kind = inner_type orelse event_type;
+    if (std.mem.eql(u8, kind, "m.room_key") or std.mem.eql(u8, kind, "m.forwarded_room_key")) {
+        self.store.recordRoomKeyImport() catch |err| {
+            log.warn("failed to persist room key import marker: {}", .{err});
+        };
+    } else if (std.mem.eql(u8, kind, "m.room_key_request")) {
+        self.store.recordRoomKeyRequest() catch |err| {
+            log.warn("failed to persist room key request marker: {}", .{err});
+        };
+    } else if (std.mem.eql(u8, kind, "m.room_key.withheld")) {
+        self.store.recordRoomKeyWithheld() catch |err| {
+            log.warn("failed to persist room key withheld marker: {}", .{err});
+        };
+    }
 }
 
 pub fn queuePendingMegolmA2D(
@@ -559,6 +577,8 @@ pub const MatrixDaemon = struct {
     running: std.atomic.Value(bool),
     device_list_change_batches: usize,
     device_list_change_users: usize,
+    device_key_refresh_cycle_attempted: bool,
+    device_key_refresh_cycle_failed: bool,
     pending_device_key_refresh_users: std.ArrayListUnmanaged([]u8),
 
     pub fn init(
@@ -578,6 +598,8 @@ pub const MatrixDaemon = struct {
             .running = std.atomic.Value(bool).init(false),
             .device_list_change_batches = 0,
             .device_list_change_users = 0,
+            .device_key_refresh_cycle_attempted = false,
+            .device_key_refresh_cycle_failed = false,
             .pending_device_key_refresh_users = .empty,
         };
     }
@@ -605,8 +627,11 @@ pub const MatrixDaemon = struct {
             return device_id;
         }
 
+        self.device_key_refresh_cycle_attempted = true;
         self.key_manager.refreshDeviceKeysForUser(allocator, sender_user_id) catch |err| {
             log.warn("refresh device keys for A2D sender {s} failed: {}", .{ sender_user_id, err });
+            self.device_key_refresh_cycle_failed = true;
+            self.recordDeviceKeyRefreshFailure(sender_user_id, err);
             return null;
         };
 
@@ -705,6 +730,22 @@ pub const MatrixDaemon = struct {
         self.refreshSharedHealthRegistry();
     }
 
+    fn recordDeviceKeyRefreshFailure(self: *MatrixDaemon, user_id: []const u8, err: anyerror) void {
+        const error_name = @errorName(err);
+        var error_message_buf: [128]u8 = undefined;
+        const error_message = std.fmt.bufPrint(&error_message_buf, "refreshDeviceKeysForUser({s}): {s}", .{ user_id, error_name }) catch error_name;
+
+        self.store.recordDeviceKeyRefreshFailure(user_id, error_name, error_message) catch |record_err| {
+            log.warn("failed to persist device key refresh failure marker: {}", .{record_err});
+        };
+    }
+
+    fn clearDeviceKeyRefreshFailure(self: *MatrixDaemon) void {
+        self.store.clearDeviceKeyRefreshFailure() catch |err| {
+            log.warn("failed to clear device key refresh failure marker: {}", .{err});
+        };
+    }
+
     fn refreshSharedHealthRegistry(self: *MatrixDaemon) void {
         const component_name = self.ensureHealthComponentName() catch |err| {
             log.warn("failed to derive matrix runtime health component name: {}", .{err});
@@ -741,6 +782,13 @@ pub const MatrixDaemon = struct {
     }
 
     pub fn syncOnce(self: *MatrixDaemon, allocator: std.mem.Allocator) !void {
+        self.device_key_refresh_cycle_attempted = false;
+        self.device_key_refresh_cycle_failed = false;
+        defer {
+            self.device_key_refresh_cycle_attempted = false;
+            self.device_key_refresh_cycle_failed = false;
+        }
+
         var pending_dispatches: std.ArrayListUnmanaged(PendingDispatch) = .empty;
         defer {
             for (pending_dispatches.items) |pending| pending.deinit(allocator);
@@ -771,8 +819,12 @@ pub const MatrixDaemon = struct {
                         try self.allocator.dupe(u8, user_id),
                     );
                 }
+                self.device_key_refresh_cycle_attempted = true;
                 self.key_manager.refreshDeviceKeysForUser(allocator, user_id) catch |err| {
                     log.warn("device key refresh failed for {s}: {}", .{ user_id, err });
+                    self.device_key_refresh_cycle_failed = true;
+                    self.recordDeviceKeyRefreshFailure(user_id, err);
+                    continue;
                 };
             }
         }
@@ -784,6 +836,9 @@ pub const MatrixDaemon = struct {
             try self.persistOtkCounts(counts);
         }
         try self.key_manager.persistToStore();
+        if (self.device_key_refresh_cycle_attempted and !self.device_key_refresh_cycle_failed) {
+            self.clearDeviceKeyRefreshFailure();
+        }
         try self.dispatchPendingEvents(allocator, pending_dispatches.items);
         try self.store.setSyncToken(sync_result.next_batch);
     }
@@ -2699,4 +2754,108 @@ test "MatrixDaemon syncOnce drops ephemeral task.progress from durable inbox" {
         @as(u32, 0),
         try countRows(&test_store.store, "SELECT COUNT(*) FROM to_device_events WHERE sync_batch = 's-progress'"),
     );
+}
+
+fn syncTransportWithRoomKeyActivityAndDeviceListChange(
+    allocator: std.mem.Allocator,
+    req: client_mod.HttpRequest,
+) !client_mod.HttpResponse {
+    if (!std.mem.eql(u8, req.method, "GET")) return error.UnexpectedMethod;
+    if (!std.mem.startsWith(u8, req.url, "https://hs.example/_matrix/client/v3/sync")) {
+        return error.UnexpectedUrl;
+    }
+
+    return .{
+        .status = 200,
+        .body = try allocator.dupe(u8,
+            \\{"next_batch":"s-operator","to_device":{"events":[
+            \\  {"type":"m.room_key_request","sender":"@alice:hs","content":{"requesting_device_id":"ALICEDEV","request_id":"req-1","body":{"room_id":"!room:hs","session_id":"sess-1","algorithm":"m.megolm.v1.aes-sha2"}}},
+            \\  {"type":"m.room_key.withheld","sender":"@alice:hs","content":{"room_id":"!room:hs","session_id":"sess-1","algorithm":"m.megolm.v1.aes-sha2","code":"m.blacklisted"}}
+            \\]},"rooms":{"join":{}},"device_lists":{"changed":["@bob:hs"]}}
+        ),
+    };
+}
+
+fn syncTransportWithMixedDeviceKeyRefreshResults(
+    allocator: std.mem.Allocator,
+    req: client_mod.HttpRequest,
+) !client_mod.HttpResponse {
+    if (!std.mem.eql(u8, req.method, "GET")) return error.UnexpectedMethod;
+    if (!std.mem.startsWith(u8, req.url, "https://hs.example/_matrix/client/v3/sync")) {
+        return error.UnexpectedUrl;
+    }
+
+    return .{
+        .status = 200,
+        .body = try allocator.dupe(u8,
+            \\{"next_batch":"s-mixed","to_device":{"events":[]},"rooms":{"join":{}},"device_lists":{"changed":["@bad:hs","@good:hs"]}}
+        ),
+    };
+}
+
+test "MatrixDaemon syncOnce clears device key refresh failure on success and records event-type room-key activity" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+    try test_store.store.recordProfileScope("https://hs.example", "@alice:hs", "DEVICE");
+    try test_store.store.recordDeviceKeyRefreshFailure("@bob:hs", "TestRefreshFailure", "refreshDeviceKeysForUser failed");
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransportWithRoomKeyActivityAndDeviceListChange,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    try daemon.syncOnce(std.testing.allocator);
+
+    // Regression: a successful device-key refresh must clear the sticky failure marker.
+    const failure = try test_store.store.loadDeviceKeyRefreshFailure(std.testing.allocator);
+    defer failure.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?i64, null), failure.last_failed_at_ms);
+    try std.testing.expect(failure.user_id == null);
+    try std.testing.expect(failure.error_name == null);
+    try std.testing.expect(failure.error_message == null);
+
+    // Regression: event_type-only room-key request/withheld inbox events still update activity markers.
+    const activity = try test_store.store.loadRoomKeyActivityMarkers();
+    try std.testing.expect(activity.last_import_at_ms == null);
+    try std.testing.expect(activity.last_request_at_ms != null);
+    try std.testing.expect(activity.last_withheld_at_ms != null);
+}
+
+test "MatrixDaemon syncOnce preserves failure marker when one refresh fails and another succeeds in the same cycle" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+    try test_store.store.recordProfileScope("https://hs.example", "@alice:hs", "DEVICE");
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransportWithMixedDeviceKeyRefreshResults,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{ .refresh_device_keys_fail_users = &.{ "@bad:hs" } };
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    try daemon.syncOnce(std.testing.allocator);
+
+    const failure = try test_store.store.loadDeviceKeyRefreshFailure(std.testing.allocator);
+    defer failure.deinit(std.testing.allocator);
+    try std.testing.expect(failure.last_failed_at_ms != null);
+    try std.testing.expectEqualStrings("@bad:hs", failure.user_id.?);
+    try std.testing.expectEqualStrings("TestRefreshDeviceKeysForUserFailed", failure.error_name.?);
 }

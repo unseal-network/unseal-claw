@@ -615,6 +615,21 @@ pub const DeviceVerification = struct {
         return self.matrix_daemon orelse error.MissingMatrixDaemon;
     }
 
+    fn persistVerificationSuccess(
+        self: *DeviceVerification,
+        method: []const u8,
+        ssss_default_key_present: bool,
+        recovery_key_path_available: bool,
+    ) !void {
+        const daemon = try self.requireMatrixDaemon();
+        try daemon.store.recordVerificationSuccess(self.user_id, self.device_id, .{
+            .last_verified_method = method,
+            .last_verified_at_ms = std.time.milliTimestamp(),
+            .ssss_default_key_present = ssss_default_key_present,
+            .recovery_key_path_available = recovery_key_path_available,
+        });
+    }
+
     const WaitResult = struct { event_type: []const u8, content: []u8 };
 
     fn effectiveToDeviceEventType(row: *const matrix_store_mod.ToDeviceInboxRow) []const u8 {
@@ -1178,6 +1193,7 @@ pub const DeviceVerification = struct {
         }
         try session.noteDone(session_txn_id);
 
+        try self.persistVerificationSuccess("emoji", false, false);
         try w.print("Verification complete!\n", .{});
         try w.flush();
         self.state = .complete;
@@ -1379,6 +1395,7 @@ pub const DeviceVerification = struct {
         }
         try session.noteDone(session_txn_id);
 
+        try self.persistVerificationSuccess("emoji", false, false);
         try w.print("Verification complete!\n", .{});
         try w.flush();
         self.state = .complete;
@@ -2933,6 +2950,7 @@ pub const DeviceVerification = struct {
         var stdout_buf: [256]u8 = undefined;
         var bw = std.fs.File.stdout().writer(&stdout_buf);
         const w = &bw.interface;
+        try self.persistVerificationSuccess("recovery_key", true, true);
         try w.print("Device cross-signed successfully using recovery key.\n", .{});
         try w.flush();
 
@@ -3655,6 +3673,12 @@ test "responder path uses initiator transaction id across accept key mac and don
 
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(?VerificationMethod, .emoji), result.method_used);
+    const markers = try harness.store.loadVerificationMarkers(allocator);
+    defer markers.deinit(allocator);
+    try std.testing.expectEqualStrings("emoji", markers.last_verified_method.?);
+    try std.testing.expect(markers.last_verified_at_ms != null);
+    try std.testing.expect(!markers.ssss_default_key_present);
+    try std.testing.expect(!markers.recovery_key_path_available);
     try std.testing.expectEqual(@as(usize, 4), transport_state.sends.items.len);
 
     for (transport_state.sends.items) |send| {
@@ -4212,4 +4236,30 @@ test "checkStatus refreshes access token after 401" {
     try std.testing.expect(!verified);
     try std.testing.expectEqual(@as(usize, 2), state.keys_query_calls);
     try std.testing.expectEqual(@as(usize, 1), state.refresh_calls);
+}
+
+test "recovery-key verification persistence records local markers" {
+    const allocator = std.testing.allocator;
+    var harness = try VerificationDaemonHarness.init(allocator);
+    defer harness.deinit();
+
+    var dv = DeviceVerification.init(
+        allocator,
+        "https://example.com",
+        "token",
+        "OUR_DEV",
+        "@user:example.com",
+        false,
+    );
+    defer dv.deinit();
+    dv.setMatrixDaemon(&harness.daemon);
+
+    try dv.persistVerificationSuccess("recovery_key", true, true);
+
+    const markers = try harness.store.loadVerificationMarkers(allocator);
+    defer markers.deinit(allocator);
+    try std.testing.expectEqualStrings("recovery_key", markers.last_verified_method.?);
+    try std.testing.expect(markers.last_verified_at_ms != null);
+    try std.testing.expect(markers.ssss_default_key_present);
+    try std.testing.expect(markers.recovery_key_path_available);
 }

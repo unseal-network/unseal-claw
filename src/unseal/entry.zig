@@ -93,6 +93,35 @@ fn printVersion() void {
     bw.interface.flush() catch {};
 }
 
+fn repairArgsWantJson(args: []const []const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--json")) return true;
+    }
+    return false;
+}
+
+fn shouldSuppressRepairOpsError(args: []const []const u8, err: anyerror) bool {
+    if (!(err == error.InvalidArguments or err == error.UnknownCommand or err == error.NotSupported)) return false;
+    if (args.len == 0 or !std.mem.eql(u8, args[0], "repair")) return false;
+    return repairArgsWantJson(args);
+}
+
+fn flushIfSupported(writer: anytype) void {
+    const writer_type = @TypeOf(writer);
+    switch (@typeInfo(writer_type)) {
+        .pointer => {
+            if (@hasDecl(@TypeOf(writer.*), "flush")) {
+                writer.flush() catch {};
+            }
+        },
+        else => {
+            if (@hasDecl(writer_type, "flush")) {
+                writer.flush() catch {};
+            }
+        },
+    }
+}
+
 fn ensureLoggedIn(
     allocator: std.mem.Allocator,
     homeserver: []const u8,
@@ -251,8 +280,16 @@ fn runWithArgs(
             if (std.mem.eql(u8, arg, "--unseal-verify-debug")) continue;
             if (std.mem.eql(u8, arg, "ops")) break;
         }
+        const ops_args = if (ops_index + 1 < args.len) args[ops_index + 1 ..] else &.{};
         ops.run(allocator, if (ops_index + 1 < args.len) args[ops_index + 1 ..] else &.{}, stdout, stderr) catch |err| {
+            flushIfSupported(stdout);
+            flushIfSupported(stderr);
+            if (shouldSuppressRepairOpsError(ops_args, err)) {
+                std.process.exit(1);
+            }
             try stderr.print("error: {s}\n", .{@errorName(err)});
+            flushIfSupported(stdout);
+            flushIfSupported(stderr);
             std.process.exit(1);
         };
     } else if (std.mem.eql(u8, subcmd, "help") or
@@ -498,6 +535,14 @@ test "runWithArgs routes ops history explicit limit through entry wiring" {
 
     try std.testing.expectEqualStrings("200\t$newer\t@bob:hs\tnewer\n", stdout_buf.items);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "repair json failures suppress the entry error wrapper" {
+    try std.testing.expect(shouldSuppressRepairOpsError(&.{ "repair", "request-room-key", "--json" }, error.NotSupported));
+    try std.testing.expect(shouldSuppressRepairOpsError(&.{ "repair", "no-such-command", "--json" }, error.UnknownCommand));
+    try std.testing.expect(shouldSuppressRepairOpsError(&.{ "repair", "reset-olm-session", "--json" }, error.InvalidArguments));
+    try std.testing.expect(!shouldSuppressRepairOpsError(&.{ "repair", "request-room-key" }, error.NotSupported));
+    try std.testing.expect(!shouldSuppressRepairOpsError(&.{ "rooms", "--json" }, error.NotSupported));
 }
 
 test "runWithArgs routes ops runtime-status json through entry wiring" {
