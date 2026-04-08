@@ -222,6 +222,28 @@ test "runtime manager isolates sender users with identical specs" {
     try testing.expect(std.mem.containsAtLeast(u8, result_b.assistant_output, 1, "previous_prompt=none"));
 }
 
+test "runtime manager key derivation rejects legacy delimiter collisions" {
+    const testing = std.testing;
+
+    const key_a = try RuntimeManager.makeRuntimeKey(
+        testing.allocator,
+        "alice\x1fbob",
+        "device-a",
+        "agent-a",
+    );
+    defer testing.allocator.free(key_a);
+
+    const key_b = try RuntimeManager.makeRuntimeKey(
+        testing.allocator,
+        "alice",
+        "bob\x1fdevice-a",
+        "agent-a",
+    );
+    defer testing.allocator.free(key_b);
+
+    try testing.expect(!std.mem.eql(u8, key_a, key_b));
+}
+
 test "runtime manager isolates same sender across distinct agent ids" {
     const testing = std.testing;
 
@@ -443,4 +465,130 @@ test "runtime manager evicts oldest sender runtime when cache limit is exceeded"
 
     try testing.expectEqual(@as(usize, 1), first_result_again.session_turn_index);
     try testing.expect(std.mem.containsAtLeast(u8, first_result_again.assistant_output, 1, "previous_prompt=none"));
+}
+
+test "runtime manager touch keeps reused runtime from being evicted next" {
+    const testing = std.testing;
+
+    var spec = runtime_spec_mod.RuntimeSpec{
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+    };
+    defer spec.deinit(testing.allocator);
+
+    var manager = RuntimeManager.init(testing.allocator);
+    defer manager.deinit();
+
+    var sender_index: usize = 0;
+    while (sender_index < MAX_CACHED_RUNTIMES) : (sender_index += 1) {
+        const sender_user_id = try std.fmt.allocPrint(testing.allocator, "@user{d:0>2}:example.com", .{sender_index});
+        defer testing.allocator.free(sender_user_id);
+        const sender_device_id = try std.fmt.allocPrint(testing.allocator, "device-{d:0>2}", .{sender_index});
+        defer testing.allocator.free(sender_device_id);
+        const prompt = try std.fmt.allocPrint(testing.allocator, "prompt-{d}", .{sender_index});
+        defer testing.allocator.free(prompt);
+
+        var request = execution_request_mod.ExecutionRequest{
+            .sender_user_id = try testing.allocator.dupe(u8, sender_user_id),
+            .sender_device_id = try testing.allocator.dupe(u8, sender_device_id),
+            .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+            .mode = .conversational_turn,
+            .room_id = try testing.allocator.dupe(u8, "!room:a"),
+            .thread_id = null,
+            .payload = .{
+                .conversational_turn = .{
+                    .task_id = null,
+                    .prompt = try testing.allocator.dupe(u8, prompt),
+                },
+            },
+        };
+        defer request.deinit(testing.allocator);
+
+        var result = try manager.executeConversationTurn(spec, request);
+        defer result.deinit();
+        try testing.expectEqual(@as(usize, 1), result.session_turn_index);
+    }
+
+    var touched_request = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@user00:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-00"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .conversational_turn,
+        .room_id = try testing.allocator.dupe(u8, "!room:a"),
+        .thread_id = null,
+        .payload = .{
+            .conversational_turn = .{
+                .task_id = null,
+                .prompt = try testing.allocator.dupe(u8, "touch-runtime"),
+            },
+        },
+    };
+    defer touched_request.deinit(testing.allocator);
+
+    var touched_result = try manager.executeConversationTurn(spec, touched_request);
+    defer touched_result.deinit();
+    try testing.expectEqual(@as(usize, 2), touched_result.session_turn_index);
+
+    var overflow_request = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@user16:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-16"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .conversational_turn,
+        .room_id = try testing.allocator.dupe(u8, "!room:a"),
+        .thread_id = null,
+        .payload = .{
+            .conversational_turn = .{
+                .task_id = null,
+                .prompt = try testing.allocator.dupe(u8, "overflow-runtime"),
+            },
+        },
+    };
+    defer overflow_request.deinit(testing.allocator);
+
+    var overflow_result = try manager.executeConversationTurn(spec, overflow_request);
+    defer overflow_result.deinit();
+    try testing.expectEqual(@as(usize, 1), overflow_result.session_turn_index);
+
+    var touched_request_again = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@user00:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-00"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .conversational_turn,
+        .room_id = try testing.allocator.dupe(u8, "!room:a"),
+        .thread_id = null,
+        .payload = .{
+            .conversational_turn = .{
+                .task_id = null,
+                .prompt = try testing.allocator.dupe(u8, "touch-runtime-again"),
+            },
+        },
+    };
+    defer touched_request_again.deinit(testing.allocator);
+
+    var touched_result_again = try manager.executeConversationTurn(spec, touched_request_again);
+    defer touched_result_again.deinit();
+    try testing.expectEqual(@as(usize, 3), touched_result_again.session_turn_index);
+
+    var evicted_request = execution_request_mod.ExecutionRequest{
+        .sender_user_id = try testing.allocator.dupe(u8, "@user01:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-01"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .mode = .conversational_turn,
+        .room_id = try testing.allocator.dupe(u8, "!room:a"),
+        .thread_id = null,
+        .payload = .{
+            .conversational_turn = .{
+                .task_id = null,
+                .prompt = try testing.allocator.dupe(u8, "evicted-runtime"),
+            },
+        },
+    };
+    defer evicted_request.deinit(testing.allocator);
+
+    var evicted_result = try manager.executeConversationTurn(spec, evicted_request);
+    defer evicted_result.deinit();
+    try testing.expectEqual(@as(usize, 1), evicted_result.session_turn_index);
 }
