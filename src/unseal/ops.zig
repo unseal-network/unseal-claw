@@ -259,6 +259,63 @@ pub fn sendRoomEvent(
     );
 }
 
+pub fn sendRoomMessage(
+    allocator: std.mem.Allocator,
+    sender_user_id: []const u8,
+    key_manager: *key_manager_mod.KeyManager,
+    room_id: []const u8,
+    message: []const u8,
+    mentions: []const []const u8,
+    reply_to: ?[]const u8,
+) !ops_models_mod.SendResult {
+    return runtime_send_mod.sendRoomMessage(
+        allocator,
+        key_manager,
+        sender_user_id,
+        room_id,
+        message,
+        mentions,
+        reply_to,
+    );
+}
+
+fn writeJsonString(writer: anytype, value: []const u8) !void {
+    try writer.print("{f}", .{std.json.fmt(value, .{})});
+}
+
+fn renderSendResult(writer: anytype, result: ops_models_mod.SendResult, mode: ops_render_mod.OutputMode) !void {
+    switch (mode) {
+        .text => {
+            if (result.event_id) |event_id| {
+                try writer.print("{s}\n", .{event_id});
+            } else {
+                try writer.writeAll("<no-event-id>\n");
+            }
+        },
+        .json => {
+            try writer.writeByte('{');
+            try writer.writeAll("\"destination\":");
+            try writeJsonString(writer, result.destination);
+            try writer.writeAll(",\"event_type\":");
+            try writeJsonString(writer, result.event_type);
+            try writer.writeAll(",\"event_id\":");
+            if (result.event_id) |event_id| {
+                try writeJsonString(writer, event_id);
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"transaction_id\":");
+            if (result.transaction_id) |transaction_id| {
+                try writeJsonString(writer, transaction_id);
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeByte('}');
+            try writer.writeByte('\n');
+        },
+    }
+}
+
 pub fn requestConfigForSelectedAgent(
     allocator: std.mem.Allocator,
     client: OpsClient,
@@ -325,7 +382,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
     defer parsed.deinit(allocator);
 
     switch (parsed.command) {
-        .send, .chat => return error.NotImplemented,
+        .chat => return error.NotImplemented,
         else => {},
     }
 
@@ -369,8 +426,33 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             }
             try ops_render_mod.renderHistoryEvents(out, events, parsed.output_mode);
         },
-        .send => {
-            return error.NotImplemented;
+        .send => |send| {
+            var ops_client = try loadOpsClient(allocator, creds_path);
+            defer ops_client.deinit(allocator);
+            var store = try openStoreForCredentials(allocator, creds_path);
+            defer store.close();
+            var key_manager = try key_manager_mod.KeyManager.init(
+                allocator,
+                &store,
+                &ops_client.matrix,
+                ops_client.creds.device_id,
+                extractServerName(ops_client.creds.user_id),
+            );
+            defer key_manager.deinit();
+            try key_manager.loadFromStore();
+
+            const result = try sendRoomMessage(
+                allocator,
+                ops_client.creds.user_id,
+                &key_manager,
+                send.room_id,
+                send.message,
+                send.mentions.items,
+                send.reply_to,
+            );
+            defer result.deinit(allocator);
+
+            try renderSendResult(out, result, parsed.output_mode);
         },
         .chat => {
             return error.NotImplemented;
@@ -1369,7 +1451,7 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
     return error.UnexpectedRequest;
 }
 
-test "sendRoomEvent uses immediate Matrix send path" {
+test "sendRoomEvent uses semantic room message path" {
     var state = CaptureState{ .allocator = std.testing.allocator };
     defer state.deinit();
     capture_state = &state;
@@ -1404,20 +1486,28 @@ test "sendRoomEvent uses immediate Matrix send path" {
     defer key_manager.deinit();
     try key_manager.loadFromStore();
 
-    const event_id = try sendRoomEvent(
+    const result = try sendRoomMessage(
         std.testing.allocator,
         "@local:hs.example",
         &key_manager,
         "!ops-room:hs.example",
-        "m.room.message",
-        "{\"body\":\"hello\"}",
+        "hello",
+        &.{ "@alice:hs.example", "@bob:hs.example" },
+        "$reply-event",
     );
-    defer std.testing.allocator.free(event_id);
+    defer result.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 0), state.sync_request_count);
     try std.testing.expect(state.send_url != null);
     try std.testing.expect(std.mem.indexOf(u8, state.send_url.?, "/rooms/%21ops-room%3Ahs.example/send/m.room.message/") != null);
-    try std.testing.expect(std.mem.indexOf(u8, event_id, "$") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"msgtype\":\"m.text\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"formatted_body\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"m.mentions\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"m.relates_to\"") != null);
+    try std.testing.expectEqualStrings("!ops-room:hs.example", result.destination);
+    try std.testing.expectEqualStrings("m.room.message", result.event_type);
+    try std.testing.expect(result.event_id != null);
+    try std.testing.expect(result.transaction_id != null);
 }
 
 test "requestConfigForSelectedAgent targets selected Matrix user id" {

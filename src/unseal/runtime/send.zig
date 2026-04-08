@@ -5,6 +5,7 @@ const client_mod = @import("../matrix/client.zig");
 const events_mod = @import("../matrix/events.zig");
 const key_manager_mod = @import("../crypto/key_manager.zig");
 const olm_mod = @import("../crypto/olm.zig");
+const ops_models_mod = @import("ops_models.zig");
 const store_mod = @import("../matrix/store.zig");
 const a2d_mod = @import("../protocol/a2d.zig");
 
@@ -46,6 +47,108 @@ fn nextTxnId(allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}-{d}-{d}", .{ prefix, std.time.nanoTimestamp(), nonce });
 }
 
+fn appendJsonString(writer: anytype, value: []const u8) !void {
+    try writer.print("{f}", .{std.json.fmt(value, .{})});
+}
+
+fn appendHtmlEscaped(writer: anytype, value: []const u8) !void {
+    for (value) |c| {
+        switch (c) {
+            '&' => try writer.writeAll("&amp;"),
+            '<' => try writer.writeAll("&lt;"),
+            '>' => try writer.writeAll("&gt;"),
+            '"' => try writer.writeAll("&quot;"),
+            '\'' => try writer.writeAll("&#39;"),
+            else => try writer.writeByte(c),
+        }
+    }
+}
+
+fn buildFormattedBody(
+    allocator: std.mem.Allocator,
+    message: []const u8,
+    mentions: []const []const u8,
+) ![]u8 {
+    var body: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer body.deinit(allocator);
+    const writer = body.writer(allocator);
+
+    try appendHtmlEscaped(writer, message);
+    if (mentions.len > 0) {
+        try writer.writeAll("<br/>");
+        for (mentions, 0..) |mention, index| {
+            if (index != 0) try writer.writeByte(' ');
+            try writer.writeAll("<a href=\"https://matrix.to/#/");
+            try appendHtmlEscaped(writer, mention);
+            try writer.writeAll("\">");
+            try appendHtmlEscaped(writer, mention);
+            try writer.writeAll("</a>");
+        }
+    }
+
+    return body.toOwnedSlice(allocator);
+}
+
+fn buildRoomMessageContentJson(
+    allocator: std.mem.Allocator,
+    message: []const u8,
+    mentions: []const []const u8,
+    reply_to: ?[]const u8,
+) ![]u8 {
+    var content: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer content.deinit(allocator);
+    const writer = content.writer(allocator);
+
+    try writer.writeAll("{\"msgtype\":\"m.text\",\"body\":");
+    try appendJsonString(writer, message);
+
+    if (mentions.len > 0) {
+        const formatted_body = try buildFormattedBody(allocator, message, mentions);
+        defer allocator.free(formatted_body);
+
+        try writer.writeAll(",\"format\":\"org.matrix.custom.html\",\"formatted_body\":");
+        try appendJsonString(writer, formatted_body);
+        try writer.writeAll(",\"m.mentions\":{\"user_ids\":[");
+        for (mentions, 0..) |mention, index| {
+            if (index != 0) try writer.writeByte(',');
+            try appendJsonString(writer, mention);
+        }
+        try writer.writeAll("]}");
+    }
+
+    if (reply_to) |event_id| {
+        try writer.writeAll(",\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":");
+        try appendJsonString(writer, event_id);
+        try writer.writeAll("}}");
+    }
+
+    try writer.writeByte('}');
+    return content.toOwnedSlice(allocator);
+}
+
+fn buildSendResult(
+    allocator: std.mem.Allocator,
+    destination: []const u8,
+    event_type: []const u8,
+    event_id: []u8,
+    transaction_id: []u8,
+) !ops_models_mod.SendResult {
+    errdefer allocator.free(event_id);
+    errdefer allocator.free(transaction_id);
+
+    const destination_owned = try allocator.dupe(u8, destination);
+    errdefer allocator.free(destination_owned);
+    const event_type_owned = try allocator.dupe(u8, event_type);
+    errdefer allocator.free(event_type_owned);
+
+    return .{
+        .destination = destination_owned,
+        .event_type = event_type_owned,
+        .event_id = event_id,
+        .transaction_id = transaction_id,
+    };
+}
+
 pub fn sendRoomEvent(
     allocator: std.mem.Allocator,
     key_manager: *key_manager_mod.KeyManager,
@@ -65,6 +168,33 @@ pub fn sendRoomEvent(
         content_json,
         txn_id,
     );
+}
+
+pub fn sendRoomMessage(
+    allocator: std.mem.Allocator,
+    key_manager: *key_manager_mod.KeyManager,
+    sender_user_id: []const u8,
+    room_id: []const u8,
+    message: []const u8,
+    mentions: []const []const u8,
+    reply_to: ?[]const u8,
+) !ops_models_mod.SendResult {
+    const content_json = try buildRoomMessageContentJson(allocator, message, mentions, reply_to);
+    defer allocator.free(content_json);
+
+    const txn_id = try nextTxnId(allocator, "ops-room");
+    errdefer allocator.free(txn_id);
+
+    const event_id = try key_manager.sendRoomEvent(
+        allocator,
+        sender_user_id,
+        room_id,
+        "m.room.message",
+        content_json,
+        txn_id,
+    );
+
+    return buildSendResult(allocator, room_id, "m.room.message", event_id, txn_id);
 }
 
 pub fn sendEncryptedToDevice(
@@ -187,6 +317,240 @@ test "sendRoomEvent does not require the sync loop" {
     try std.testing.expect(state.last_url != null);
     try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/rooms/%21room%3Ahs.example/send/m.room.message/") != null);
     try std.testing.expect(std.mem.indexOf(u8, event_id, "$") != null);
+}
+
+test "sendRoomEvent builds message-only room content" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const result = try sendRoomMessage(
+        allocator,
+        &key_manager,
+        "@local:hs.example",
+        "!room:hs.example",
+        "hello",
+        &.{},
+        null,
+    );
+    defer result.deinit(allocator);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, state.send_body.?, .{});
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("m.text", object.get("msgtype").?.string);
+    try std.testing.expectEqualStrings("hello", object.get("body").?.string);
+    try std.testing.expect(object.get("format") == null);
+    try std.testing.expect(object.get("formatted_body") == null);
+    try std.testing.expect(object.get("m.mentions") == null);
+    try std.testing.expect(object.get("m.relates_to") == null);
+}
+
+test "sendRoomEvent adds mention metadata" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const result = try sendRoomMessage(
+        allocator,
+        &key_manager,
+        "@local:hs.example",
+        "!room:hs.example",
+        "hello",
+        &.{ "@alice:hs.example", "@bob:hs.example" },
+        null,
+    );
+    defer result.deinit(allocator);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, state.send_body.?, .{});
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("m.text", object.get("msgtype").?.string);
+    try std.testing.expectEqualStrings("hello", object.get("body").?.string);
+    try std.testing.expectEqualStrings("org.matrix.custom.html", object.get("format").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, object.get("formatted_body").?.string, "@alice:hs.example") != null);
+    const mentions = switch (object.get("m.mentions").?) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    const user_ids = switch (mentions.get("user_ids").?) {
+        .array => |value| value,
+        else => return error.ExpectedJsonArray,
+    };
+    try std.testing.expectEqual(@as(usize, 2), user_ids.items.len);
+    try std.testing.expectEqualStrings("@alice:hs.example", user_ids.items[0].string);
+    try std.testing.expectEqualStrings("@bob:hs.example", user_ids.items[1].string);
+}
+
+test "sendRoomEvent adds reply target metadata" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const result = try sendRoomMessage(
+        allocator,
+        &key_manager,
+        "@local:hs.example",
+        "!room:hs.example",
+        "hello",
+        &.{},
+        "$reply-event",
+    );
+    defer result.deinit(allocator);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, state.send_body.?, .{});
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    const relates_to = switch (object.get("m.relates_to").?) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    const in_reply_to = switch (relates_to.get("m.in_reply_to").?) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("$reply-event", in_reply_to.get("event_id").?.string);
+}
+
+test "sendRoomEvent returns normalized send result DTO" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const result = try sendRoomMessage(
+        allocator,
+        &key_manager,
+        "@local:hs.example",
+        "!room:hs.example",
+        "hello",
+        &.{},
+        null,
+    );
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqualStrings("!room:hs.example", result.destination);
+    try std.testing.expectEqualStrings("m.room.message", result.event_type);
+    try std.testing.expect(result.event_id != null);
+    try std.testing.expect(result.transaction_id != null);
+    try std.testing.expect(std.mem.startsWith(u8, result.transaction_id.?, "ops-room-"));
+    try std.testing.expect(std.mem.startsWith(u8, result.event_id.?, "$"));
 }
 
 test "sendEncryptedToDevice does not require the sync loop" {
