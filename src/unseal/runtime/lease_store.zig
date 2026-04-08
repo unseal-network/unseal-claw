@@ -362,6 +362,57 @@ pub const LeaseStore = struct {
         return newest;
     }
 
+    pub fn loadActiveForSelector(
+        self: *LeaseStore,
+        allocator: std.mem.Allocator,
+        selector: []const u8,
+        now_ms: i64,
+    ) !?lease_mod.RuntimeLease {
+        var dir = std.fs.openDirAbsolute(self.lease_dir, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer dir.close();
+
+        var newest: ?lease_mod.RuntimeLease = null;
+        errdefer if (newest) |*value| value.deinit(allocator);
+
+        var iterator = dir.iterate();
+        while (try iterator.next()) |entry| {
+            if (entry.kind != .file) continue;
+            if (!isLeaseOwnedFileName(entry.name)) continue;
+
+            const path = try std.fs.path.join(allocator, &.{ self.lease_dir, entry.name });
+            defer allocator.free(path);
+
+            const file = std.fs.openFileAbsolute(path, .{}) catch continue;
+            defer file.close();
+
+            var lease = (try loadLeaseValidated(allocator, path, file, null, now_ms)) orelse continue;
+            errdefer lease.deinit(allocator);
+
+            if (!std.mem.eql(u8, lease.agent_id, selector) and
+                !std.mem.eql(u8, lease.sender_user_id, selector))
+            {
+                lease.deinit(allocator);
+                continue;
+            }
+
+            if (newest) |*existing| {
+                if (lease.assigned_at_ms <= existing.assigned_at_ms) {
+                    lease.deinit(allocator);
+                    continue;
+                }
+                existing.deinit(allocator);
+                existing.* = lease;
+            } else {
+                newest = lease;
+            }
+        }
+
+        return newest;
+    }
+
     pub fn pruneExpired(self: *LeaseStore, now_ms: i64) !u64 {
         var dir = std.fs.openDirAbsolute(self.lease_dir, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return 0,
@@ -449,6 +500,62 @@ test "LeaseStore round trips lease storage" {
     try testing.expectEqualStrings("gpt-4.1", loaded.?.model);
     try testing.expectEqualStrings("test-key", loaded.?.api_key);
     try testing.expectEqualStrings(expected_hash, loaded.?.content_hash);
+}
+
+test "LeaseStore.loadActiveForSelector returns freshest lease for agent or sender selector" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var older = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@agent:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "DEVICE-A"),
+        .agent_id = try testing.allocator.dupe(u8, "Cloud Agent"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+        .sts = try testing.allocator.dupe(u8, "{\"role\":\"device\"}"),
+        .assigned_at_ms = 100,
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer older.deinit(testing.allocator);
+    _ = try store.save(older);
+
+    var newer = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@agent:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "DEVICE-B"),
+        .agent_id = try testing.allocator.dupe(u8, "Cloud Agent"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+        .sts = try testing.allocator.dupe(u8, "{\"role\":\"device\"}"),
+        .assigned_at_ms = 200,
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer newer.deinit(testing.allocator);
+    _ = try store.save(newer);
+
+    var by_agent = try store.loadActiveForSelector(testing.allocator, "Cloud Agent", std.time.milliTimestamp());
+    try testing.expect(by_agent != null);
+    defer if (by_agent) |*value| value.deinit(testing.allocator);
+    try testing.expectEqualStrings("DEVICE-B", by_agent.?.sender_device_id);
+
+    var by_user = try store.loadActiveForSelector(testing.allocator, "@agent:example.com", std.time.milliTimestamp());
+    try testing.expect(by_user != null);
+    defer if (by_user) |*value| value.deinit(testing.allocator);
+    try testing.expectEqualStrings("DEVICE-B", by_user.?.sender_device_id);
 }
 
 test "LeaseStore init rejects relative lease directories" {

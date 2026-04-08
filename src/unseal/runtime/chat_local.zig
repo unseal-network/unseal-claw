@@ -40,17 +40,12 @@ pub const LocalChatExecutor = struct {
         defer lease_store.deinit();
 
         const now_ms = std.time.milliTimestamp();
-        var lease = (try lease_store.loadActiveForSender(
+        var lease = (try lease_store.loadActiveForSelector(
             self.allocator,
-            creds.user_id,
-            creds.device_id,
+            agent_selector,
             now_ms,
         )) orelse return error.NoActiveRuntimeLease;
         defer lease.deinit(self.allocator);
-
-        if (!std.mem.eql(u8, lease.agent_id, agent_selector)) {
-            return error.ActiveRuntimeLeaseAgentMismatch;
-        }
 
         var runtime_spec = try runtime_spec_mod.RuntimeSpec.fromLease(self.allocator, lease);
         defer runtime_spec.deinit(self.allocator);
@@ -130,8 +125,8 @@ test "local chat executes against an active runtime lease" {
     defer lease_store.deinit();
 
     var lease = lease_mod.RuntimeLease{
-        .sender_user_id = try testing.allocator.dupe(u8, creds.user_id),
-        .sender_device_id = try testing.allocator.dupe(u8, creds.device_id),
+        .sender_user_id = try testing.allocator.dupe(u8, "@agent:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "AGENTDEV"),
         .agent_id = try testing.allocator.dupe(u8, "agent-a"),
         .provider = try testing.allocator.dupe(u8, "openai"),
         .model = try testing.allocator.dupe(u8, "gpt-4.1"),
