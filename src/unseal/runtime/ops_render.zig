@@ -300,10 +300,13 @@ pub fn renderHistoryEvents(writer: anytype, events: []const ops_models_mod.Histo
     switch (mode) {
         .text => for (events) |event| try renderHistoryEventText(writer, event),
         .json => {
-            for (events) |event| {
+            try writer.writeByte('[');
+            for (events, 0..) |event, index| {
+                if (index != 0) try writer.writeByte(',');
                 try renderHistoryEventJson(writer, event);
-                try writer.writeByte('\n');
             }
+            try writer.writeByte(']');
+            try writer.writeByte('\n');
         },
     }
 }

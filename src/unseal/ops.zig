@@ -756,7 +756,7 @@ test "ops rooms json renders normalized room summaries" {
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
-test "ops history json renders decrypted-first event content" {
+test "ops history json renders multi-event history array" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -813,6 +813,15 @@ test "ops history json renders decrypted-first event content" {
         "{\"body\":\"hello\",\"msgtype\":\"m.text\"}",
         100,
     );
+    try store.insertRoomEvent(
+        "$ev2",
+        "!alpha:hs",
+        "@bob:hs",
+        "m.room.message",
+        "{\"body\":\"raw-2\"}",
+        null,
+        200,
+    );
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
@@ -834,10 +843,36 @@ test "ops history json renders decrypted-first event content" {
 
     try run(std.testing.allocator, &.{ "history", "!alpha:hs", "--json" }, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
 
-    try std.testing.expectEqualStrings(
-        "{\"room_id\":\"!alpha:hs\",\"event_id\":\"$ev1\",\"sender\":\"@alice:hs\",\"event_type\":\"m.room.encrypted\",\"origin_server_ts\":100,\"body\":\"hello\",\"message_type\":\"m.text\",\"is_encrypted\":true,\"is_decrypted\":true,\"raw_content_json\":\"{\\\"ciphertext\\\":\\\"encrypted\\\"}\",\"normalized_content_json\":\"{\\\"body\\\":\\\"hello\\\",\\\"msgtype\\\":\\\"m.text\\\"}\"}\n",
-        stdout_buf.items,
-    );
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
+    defer parsed.deinit();
+    const array = switch (parsed.value) {
+        .array => |value| value,
+        else => return error.ExpectedJsonArray,
+    };
+    try std.testing.expectEqual(@as(usize, 2), array.items.len);
+
+    var saw_ev1 = false;
+    var saw_ev2 = false;
+    for (array.items) |item| {
+        const object = switch (item) {
+            .object => |value| value,
+            else => return error.ExpectedJsonObject,
+        };
+        const event_id = object.get("event_id").?.string;
+        if (std.mem.eql(u8, event_id, "$ev1")) {
+            saw_ev1 = true;
+            try std.testing.expectEqualStrings("hello", object.get("body").?.string);
+            try std.testing.expectEqualStrings("m.text", object.get("message_type").?.string);
+            try std.testing.expectEqualStrings("m.room.encrypted", object.get("event_type").?.string);
+        } else if (std.mem.eql(u8, event_id, "$ev2")) {
+            saw_ev2 = true;
+            try std.testing.expectEqualStrings("raw-2", object.get("body").?.string);
+            try std.testing.expect(object.get("message_type").? == .null);
+            try std.testing.expectEqualStrings("m.room.message", object.get("event_type").?.string);
+        }
+    }
+    try std.testing.expect(saw_ev1);
+    try std.testing.expect(saw_ev2);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 

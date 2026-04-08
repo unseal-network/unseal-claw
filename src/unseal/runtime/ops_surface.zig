@@ -5,6 +5,9 @@ const store_mod = @import("../matrix/store.zig");
 const ops_models_mod = @import("ops_models.zig");
 const ops_render_mod = @import("ops_render.zig");
 const runtime_read_mod = @import("read.zig");
+const c = @cImport({
+    @cInclude("stdlib.h");
+});
 
 pub const OutputMode = ops_render_mod.OutputMode;
 
@@ -321,4 +324,103 @@ test "ops with no command prints usage without error" {
 
     try std.testing.expect(std.mem.startsWith(u8, stdout_buf.items, "Usage:\n"));
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "ops history command renders multi-event json array" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(root);
+    const home_dir = try std.fs.path.join(allocator, &.{ root, "home" });
+    defer allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ config_dir, "credentials.json" });
+    defer allocator.free(creds_path);
+    {
+        const file = try std.fs.cwd().createFile(creds_path, .{});
+        defer file.close();
+        try file.writeAll("{\"homeserver\":\"https://example.com\",\"access_token\":\"token\",\"device_id\":\"DEVICE\",\"user_id\":\"@alice:hs\"}");
+    }
+
+    const previous_home = std.process.getEnvVarOwned(allocator, "HOME") catch null;
+    defer if (previous_home) |value| allocator.free(value);
+    const previous_home_z = if (previous_home) |value| try allocator.dupeZ(u8, value) else null;
+    defer if (previous_home_z) |value| allocator.free(value);
+    const home_dir_z = try allocator.dupeZ(u8, home_dir);
+    defer allocator.free(home_dir_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_dir_z.ptr, 1));
+    defer if (previous_home_z) |value| {
+        _ = c.setenv("HOME", value.ptr, 1);
+    } else {
+        _ = c.unsetenv("HOME");
+    };
+
+    const db_path = try matrixDbPath(allocator, "https://example.com", "@alice:hs", "DEVICE", creds_path);
+    defer allocator.free(db_path);
+    if (std.fs.path.dirname(db_path)) |dir| try std.fs.cwd().makePath(dir);
+
+    var store = try store_mod.MatrixStore.open(allocator, db_path);
+    defer store.close();
+    try store.insertRoomEvent(
+        "$ev1",
+        "!room:hs",
+        "@alice:hs",
+        "m.room.message",
+        "{\"body\":\"raw-1\"}",
+        "{\"body\":\"hello 1\",\"msgtype\":\"m.text\"}",
+        100,
+    );
+    try store.insertRoomEvent(
+        "$ev2",
+        "!room:hs",
+        "@bob:hs",
+        "m.room.message",
+        "{\"body\":\"raw-2\"}",
+        null,
+        200,
+    );
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(allocator);
+
+    try run(allocator, &.{ "history", "!room:hs", "2", "--json" }, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, stdout_buf.items, .{});
+    defer parsed.deinit();
+    const array = switch (parsed.value) {
+        .array => |value| value,
+        else => return error.ExpectedJsonArray,
+    };
+    try std.testing.expectEqual(@as(usize, 2), array.items.len);
+
+    var saw_ev1 = false;
+    var saw_ev2 = false;
+    for (array.items) |item| {
+        const object = switch (item) {
+            .object => |value| value,
+            else => return error.ExpectedJsonObject,
+        };
+        const event_id = object.get("event_id").?.string;
+        if (std.mem.eql(u8, event_id, "$ev1")) {
+            saw_ev1 = true;
+            try std.testing.expectEqualStrings("hello 1", object.get("body").?.string);
+            try std.testing.expectEqualStrings("m.text", object.get("message_type").?.string);
+        } else if (std.mem.eql(u8, event_id, "$ev2")) {
+            saw_ev2 = true;
+            try std.testing.expectEqualStrings("raw-2", object.get("body").?.string);
+            try std.testing.expect(object.get("message_type").? == .null);
+        }
+    }
+    try std.testing.expect(saw_ev1);
+    try std.testing.expect(saw_ev2);
 }
