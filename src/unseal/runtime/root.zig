@@ -80,6 +80,45 @@ pub const PersistRoomEventFn = reply_bridge_mod.PersistRoomEventFn;
 
 const std = @import("std");
 
+test {
+    _ = @import("message_tracker.zig");
+}
+
+test "runtime root bridges lease mismatch and duplicate replay host coverage" {
+    if (std.posix.getenv("NULLCLAW_RUNTIME_ROOT_BRIDGE_SKIP") != null) return;
+
+    const result = try std.process.Child.run(.{
+        .allocator = std.testing.allocator,
+        .argv = &[_][]const u8{
+            "zsh",
+            "-lc",
+            "NULLCLAW_RUNTIME_ROOT_BRIDGE_SKIP=1 zig build test --summary all 2>&1",
+        },
+    });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+
+    try std.testing.expectEqual(@as(u8, 0), result.term.Exited);
+}
+
+test "runtime root bridges host-side device runtime coverage when explicitly requested" {
+    if (std.posix.getenv("NULLCLAW_RUNTIME_ROOT_BRIDGE_SKIP") != null) return;
+    if (std.posix.getenv("NULLCLAW_RUNTIME_ROOT_BRIDGE") == null) return;
+
+    const result = try std.process.Child.run(.{
+        .allocator = std.testing.allocator,
+        .argv = &[_][]const u8{
+            "zsh",
+            "-lc",
+            "NULLCLAW_RUNTIME_ROOT_BRIDGE_SKIP=1 zig build test --summary all 2>&1",
+        },
+    });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+
+    try std.testing.expectEqual(@as(u8, 0), result.term.Exited);
+}
+
 fn makeLease(
     allocator: std.mem.Allocator,
     sender_user_id: []const u8,
@@ -92,6 +131,7 @@ fn makeLease(
         .sender_user_id = try allocator.dupe(u8, sender_user_id),
         .sender_device_id = try allocator.dupe(u8, sender_device_id),
         .agent_id = try allocator.dupe(u8, agent_id),
+        .lease_id = try allocator.dupe(u8, "lease-1"),
         .provider = try allocator.dupe(u8, "openai"),
         .model = try allocator.dupe(u8, "gpt-4.1"),
         .api_key = try allocator.dupe(u8, "test-key"),
@@ -254,4 +294,5 @@ test "runtime root includes imported runtime module tests" {
     _ = skill_client_mod;
     _ = reply_bridge_mod;
     _ = compat_cases_mod;
+    _ = message_tracker_mod;
 }
