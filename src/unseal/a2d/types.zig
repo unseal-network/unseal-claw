@@ -55,7 +55,7 @@ pub const CapabilityKind = enum {
 };
 
 pub const CommandMeta = struct {
-    id: []u8,
+    message_id: []u8,
     agent_id: []u8,
     lease_id: ?[]u8 = null,
     reply_to: ?[]u8 = null,
@@ -65,7 +65,7 @@ pub const CommandMeta = struct {
     deadline_ms: ?i64 = null,
 
     pub fn deinit(self: *CommandMeta, allocator: std.mem.Allocator) void {
-        allocator.free(self.id);
+        allocator.free(self.message_id);
         allocator.free(self.agent_id);
         freeOptional(allocator, self.lease_id);
         freeOptional(allocator, self.reply_to);
@@ -75,7 +75,7 @@ pub const CommandMeta = struct {
 };
 
 pub const EventMeta = struct {
-    id: []u8,
+    message_id: []u8,
     agent_id: []u8,
     lease_id: ?[]u8 = null,
     reply_to: ?[]u8 = null,
@@ -85,7 +85,7 @@ pub const EventMeta = struct {
     deadline_ms: ?i64 = null,
 
     pub fn deinit(self: *EventMeta, allocator: std.mem.Allocator) void {
-        allocator.free(self.id);
+        allocator.free(self.message_id);
         allocator.free(self.agent_id);
         freeOptional(allocator, self.lease_id);
         freeOptional(allocator, self.reply_to);
@@ -278,13 +278,17 @@ pub const TaskProgressEvent = struct {
 pub const TaskResultEvent = struct {
     task_id: []u8,
     status: TaskResultStatus,
-    message: ?[]u8 = null,
-    err: ?[]u8 = null,
+    output_text: ?[]u8 = null,
+    structured_output: ?[]u8 = null,
+    error_code: ?[]u8 = null,
+    error_message: ?[]u8 = null,
 
     pub fn deinit(self: *TaskResultEvent, allocator: std.mem.Allocator) void {
         allocator.free(self.task_id);
-        freeOptional(allocator, self.message);
-        freeOptional(allocator, self.err);
+        freeOptional(allocator, self.output_text);
+        freeOptional(allocator, self.structured_output);
+        freeOptional(allocator, self.error_code);
+        freeOptional(allocator, self.error_message);
         self.* = undefined;
     }
 };
@@ -410,6 +414,37 @@ pub const A2DCommand = struct {
         self.meta.deinit(allocator);
         self.* = undefined;
     }
+
+    pub fn initTaskExecute(
+        allocator: std.mem.Allocator,
+        message_id: []const u8,
+        agent_id: []const u8,
+        task_id: []const u8,
+        prompt: []const u8,
+    ) !A2DCommand {
+        var meta = CommandMeta{
+            .message_id = try allocator.dupe(u8, message_id),
+            .agent_id = try allocator.dupe(u8, agent_id),
+            .lease_id = null,
+            .reply_to = null,
+            .causation_id = null,
+            .ts = 1,
+            .attempt = 1,
+            .deadline_ms = null,
+        };
+        errdefer meta.deinit(allocator);
+
+        var payload = TaskExecuteCommand{
+            .task_id = try allocator.dupe(u8, task_id),
+            .prompt = try allocator.dupe(u8, prompt),
+        };
+        errdefer payload.deinit(allocator);
+
+        return .{
+            .meta = meta,
+            .payload = .{ .task_execute = payload },
+        };
+    }
 };
 
 pub const BusinessEventPayload = union(EventKind) {
@@ -449,81 +484,53 @@ pub const BusinessEvent = struct {
         self.meta.deinit(allocator);
         self.* = undefined;
     }
+    pub fn initTaskResult(
+        allocator: std.mem.Allocator,
+        message_id: []const u8,
+        agent_id: []const u8,
+        task_id: []const u8,
+        status: TaskResultStatus,
+        output_text: ?[]const u8,
+        structured_output: ?[]const u8,
+        error_code: ?[]const u8,
+        error_message: ?[]const u8,
+    ) !BusinessEvent {
+        var meta = EventMeta{
+            .message_id = try allocator.dupe(u8, message_id),
+            .agent_id = try allocator.dupe(u8, agent_id),
+            .lease_id = null,
+            .reply_to = null,
+            .causation_id = null,
+            .ts = 1,
+            .attempt = 1,
+            .deadline_ms = null,
+        };
+        errdefer meta.deinit(allocator);
+
+        var payload = TaskResultEvent{
+            .task_id = try allocator.dupe(u8, task_id),
+            .status = status,
+            .output_text = try dupeOptional(allocator, output_text),
+            .structured_output = try dupeOptional(allocator, structured_output),
+            .error_code = try dupeOptional(allocator, error_code),
+            .error_message = try dupeOptional(allocator, error_message),
+        };
+        errdefer payload.deinit(allocator);
+
+        return .{
+            .meta = meta,
+            .payload = .{ .task_result = payload },
+        };
+    }
 };
-
-pub fn makeTaskExecuteCommand(
-    allocator: std.mem.Allocator,
-    request_id: []const u8,
-    agent_id: []const u8,
-    task_id: []const u8,
-    prompt: []const u8,
-) !A2DCommand {
-    var meta = CommandMeta{
-        .id = try allocator.dupe(u8, request_id),
-        .agent_id = try allocator.dupe(u8, agent_id),
-        .lease_id = null,
-        .reply_to = null,
-        .causation_id = null,
-        .ts = 1,
-        .attempt = 1,
-        .deadline_ms = null,
-    };
-    errdefer meta.deinit(allocator);
-
-    var payload = TaskExecuteCommand{
-        .task_id = try allocator.dupe(u8, task_id),
-        .prompt = try allocator.dupe(u8, prompt),
-    };
-    errdefer payload.deinit(allocator);
-
-    return .{
-        .meta = meta,
-        .payload = .{ .task_execute = payload },
-    };
-}
-
-pub fn makeTaskResultEvent(
-    allocator: std.mem.Allocator,
-    event_id: []const u8,
-    agent_id: []const u8,
-    task_id: []const u8,
-    status: TaskResultStatus,
-    message: ?[]const u8,
-    err: ?[]const u8,
-) !BusinessEvent {
-    var meta = EventMeta{
-        .id = try allocator.dupe(u8, event_id),
-        .agent_id = try allocator.dupe(u8, agent_id),
-        .lease_id = null,
-        .reply_to = null,
-        .causation_id = null,
-        .ts = 1,
-        .attempt = 1,
-        .deadline_ms = null,
-    };
-    errdefer meta.deinit(allocator);
-
-    var payload = TaskResultEvent{
-        .task_id = try allocator.dupe(u8, task_id),
-        .status = status,
-        .message = try dupeOptional(allocator, message),
-        .err = try dupeOptional(allocator, err),
-    };
-    errdefer payload.deinit(allocator);
-
-    return .{
-        .meta = meta,
-        .payload = .{ .task_result = payload },
-    };
-}
 
 test "task execute command owns prompt and task id" {
     const testing = std.testing;
 
-    var command = try makeTaskExecuteCommand(testing.allocator, "cmd-1", "agent-a", "task-1", "do the thing");
+    var command = try A2DCommand.initTaskExecute(testing.allocator, "cmd-1", "agent-a", "task-1", "do the thing");
     defer command.deinit(testing.allocator);
 
-    try testing.expectEqualStrings("cmd-1", command.meta.id);
+    try testing.expectEqualStrings("cmd-1", command.meta.message_id);
     try testing.expectEqualStrings("agent-a", command.meta.agent_id);
 
     switch (command.payload) {
@@ -535,21 +542,33 @@ test "task execute command owns prompt and task id" {
     }
 }
 
-test "task result event owns message and error text" {
+test "task result event owns output text and error details" {
     const testing = std.testing;
 
-    var event = try makeTaskResultEvent(testing.allocator, "evt-1", "agent-a", "task-1", .failed, "still working", "boom");
+    var event = try BusinessEvent.initTaskResult(
+        testing.allocator,
+        "evt-1",
+        "agent-a",
+        "task-1",
+        .failed,
+        "still working",
+        "{\"step\":1}",
+        "E_TASK",
+        "boom",
+    );
     defer event.deinit(testing.allocator);
 
-    try testing.expectEqualStrings("evt-1", event.meta.id);
+    try testing.expectEqualStrings("evt-1", event.meta.message_id);
     try testing.expectEqualStrings("agent-a", event.meta.agent_id);
 
     switch (event.payload) {
         .task_result => |payload| {
             try testing.expectEqual(TaskResultStatus.failed, payload.status);
             try testing.expectEqualStrings("task-1", payload.task_id);
-            try testing.expectEqualStrings("still working", payload.message.?);
-            try testing.expectEqualStrings("boom", payload.err.?);
+            try testing.expectEqualStrings("still working", payload.output_text.?);
+            try testing.expectEqualStrings("{\"step\":1}", payload.structured_output.?);
+            try testing.expectEqualStrings("E_TASK", payload.error_code.?);
+            try testing.expectEqualStrings("boom", payload.error_message.?);
         },
         else => unreachable,
     }
