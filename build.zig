@@ -698,6 +698,18 @@ pub fn build(b: *std.Build) void {
             unseal_runtime_read_tests_mod.linkLibrary(lib);
             const unseal_runtime_read_tests = b.addTest(.{ .root_module = unseal_runtime_read_tests_mod });
             test_step.dependOn(&b.addRunArtifact(unseal_runtime_read_tests).step);
+
+            const unseal_ops_surface_tests_mod = b.createModule(.{
+                .root_source_file = b.path("tests/unseal_ops_surface_integration.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "unseal_test_exports", .module = unseal_test_exports_mod },
+                },
+            });
+            unseal_ops_surface_tests_mod.linkLibrary(lib);
+            const unseal_ops_surface_tests = b.addTest(.{ .root_module = unseal_ops_surface_tests_mod });
+            test_step.dependOn(&b.addRunArtifact(unseal_ops_surface_tests).step);
         }
     }
 }

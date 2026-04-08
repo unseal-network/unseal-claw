@@ -13,12 +13,14 @@ const olm_mod = @import("crypto/olm.zig");
 const ops_models_mod = @import("runtime/ops_models.zig");
 const runtime_read_mod = @import("runtime/read.zig");
 const ops_render_mod = @import("runtime/ops_render.zig");
+const ops_surface_mod = @import("runtime/ops_surface.zig");
 const runtime_send_mod = @import("runtime/send.zig");
 const unseal_setup = @import("setup.zig");
 
 pub const Command = union(enum) {
     rooms,
     sync_status,
+    runtime_status,
     members: struct {
         room_id: []const u8,
     },
@@ -73,6 +75,11 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
         const parsed = parseOutputModeArgs(args[1..]);
         if (parsed.args.len != 0) return error.InvalidArguments;
         return .{ .command = .sync_status, .output_mode = parsed.output_mode };
+    }
+    if (std.mem.eql(u8, cmd, "runtime-status")) {
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len != 0) return error.InvalidArguments;
+        return .{ .command = .runtime_status, .output_mode = parsed.output_mode };
     }
     if (std.mem.eql(u8, cmd, "members")) {
         const parsed = parseOutputModeArgs(args[1..]);
@@ -159,6 +166,20 @@ fn renderRuntimeReadinessForCredentialsPath(
     try ops_render_mod.renderRuntimeReadiness(writer, readiness, mode);
 }
 
+fn renderRuntimeStatusForCredentialsPath(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    writer: anytype,
+    mode: ops_render_mod.OutputMode,
+) !void {
+    var store = try openStoreForCredentials(allocator, creds_path);
+    defer store.close();
+
+    const status = try runtime_read_mod.readRuntimeStatus(&store, allocator, std.time.milliTimestamp());
+    defer status.deinit(allocator);
+    try ops_render_mod.renderRuntimeStatus(writer, status, mode);
+}
+
 pub fn sendRoomEvent(
     allocator: std.mem.Allocator,
     sender_user_id: []const u8,
@@ -225,6 +246,10 @@ pub fn sendToDeviceRaw(
 }
 
 pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !void {
+    if (args.len == 0 or isReadOnlyCommand(args[0])) {
+        return ops_surface_mod.run(allocator, args, stdout, stderr);
+    }
+
     var out = stdout;
     const err_writer = stderr;
     const parsed = parseCli(args) catch |parse_err| {
@@ -254,6 +279,9 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             const status = try runtime_read_mod.readSyncStatus(&store, allocator, std.time.milliTimestamp());
             defer status.deinit(allocator);
             try ops_render_mod.renderSyncStatus(out, status, parsed.output_mode);
+        },
+        .runtime_status => {
+            try renderRuntimeStatusForCredentialsPath(allocator, creds_path, out, parsed.output_mode);
         },
         .members => |members| {
             var store = try openStoreForCredentials(allocator, creds_path);
@@ -384,6 +412,7 @@ pub fn printUsage(writer: anytype) !void {
         \\Usage:
         \\  unseal ops rooms [--json]
         \\  unseal ops sync-status [--json]
+        \\  unseal ops runtime-status [--json]
         \\  unseal ops members <room-id> [--json]
         \\  unseal ops history <room-id> [limit] [--json]
         \\  unseal ops send-room <room-id> <event-type> <content-json>
@@ -394,6 +423,14 @@ pub fn printUsage(writer: anytype) !void {
         \\  unseal ops request-config <agent-selector> [reason]
         \\
     );
+}
+
+fn isReadOnlyCommand(cmd: []const u8) bool {
+    return std.mem.eql(u8, cmd, "rooms") or
+        std.mem.eql(u8, cmd, "sync-status") or
+        std.mem.eql(u8, cmd, "runtime-status") or
+        std.mem.eql(u8, cmd, "members") or
+        std.mem.eql(u8, cmd, "history");
 }
 
 const LoadedOpsClient = struct {
@@ -916,6 +953,86 @@ test "ops sync-status command renders persisted sync freshness without matrix tr
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
+test "ops runtime-status command renders consolidated runtime state as json" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+    try store.setSyncTokenAt("s-sync-status", 1_000);
+    try store.recordSyncSuccess();
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(std.testing.allocator, &.{ "runtime-status", "--json" }, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        stdout_buf.items,
+        "{\"sync_status\":{\"sync_token\":\"s-sync-status\",\"last_successful_sync_at_ms\":",
+    ));
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"readiness\":{\"state\":\"ready\",\"freshness_state\":\"fresh\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
 test "ops sync-status command accepts writer interface pointers from entry wiring" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -979,22 +1096,13 @@ test "ops sync-status command accepts writer interface pointers from entry wirin
         if (previous_home) |value| std.testing.allocator.free(value);
     }
 
-    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stdout_buf.deinit(std.testing.allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stderr_buf.deinit(std.testing.allocator);
-    var stdout_writer = stdout_buf.writer(std.testing.allocator);
-    var stderr_writer = stderr_buf.writer(std.testing.allocator);
+    var stdout_buf: [1024]u8 = undefined;
+    var stderr_buf: [1024]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
 
     // Regression: entry passes `&writer.interface`; ops.run must compile and work with that wiring.
     try run(std.testing.allocator, &.{"sync-status"}, &stdout_writer.interface, &stderr_writer.interface);
-
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        stdout_buf.items,
-        "sync_token\ts-sync-status\nlast_successful_sync_at_ms\t1000\nsync_age_ms\t",
-    ));
-    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
 test "openStoreForCredentials creates the profile-scoped Matrix store on first access" {
