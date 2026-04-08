@@ -8,6 +8,11 @@ const lease_store_mod = @import("lease_store.zig");
 const runtime_spec_mod = @import("runtime_spec.zig");
 const setup_mod = @import("../setup.zig");
 
+const REFRESH_POLL_ATTEMPTS: usize = 20;
+const REFRESH_POLL_INTERVAL_MS: u64 = 250;
+
+pub const ContextRequesterFn = *const fn (*LocalChatExecutor, []const u8, []const u8, setup_mod.Credentials) anyerror!void;
+
 pub const LocalChatExecutor = struct {
     allocator: std.mem.Allocator,
     executor: executor_mod.Executor,
@@ -24,27 +29,60 @@ pub const LocalChatExecutor = struct {
         self.* = undefined;
     }
 
-    pub fn executeSingleTurn(
+    fn loadActiveLease(
         self: *LocalChatExecutor,
         credentials_path: []const u8,
         agent_selector: []const u8,
-        prompt: []const u8,
-    ) !chat_models_mod.SingleTurnResult {
-        var creds = (try setup_mod.loadCredentials(self.allocator, credentials_path)) orelse return error.MissingCredentials;
-        defer creds.deinit(self.allocator);
-
+        now_ms: i64,
+    ) !?lease_mod.RuntimeLease {
         const lease_dir = try leaseDirForCredentialsPath(self.allocator, credentials_path);
         defer self.allocator.free(lease_dir);
 
         var lease_store = try lease_store_mod.LeaseStore.init(self.allocator, lease_dir);
         defer lease_store.deinit();
+        return lease_store.loadActiveForSelector(self.allocator, agent_selector, now_ms);
+    }
 
-        const now_ms = std.time.milliTimestamp();
-        var lease = (try lease_store.loadActiveForSelector(
-            self.allocator,
+    fn loadOrRefreshActiveLease(
+        self: *LocalChatExecutor,
+        credentials_path: []const u8,
+        agent_selector: []const u8,
+        creds: setup_mod.Credentials,
+        requester: ContextRequesterFn,
+    ) !lease_mod.RuntimeLease {
+        if (try self.loadActiveLease(credentials_path, agent_selector, std.time.milliTimestamp())) |lease| {
+            return lease;
+        }
+
+        try requester(self, agent_selector, credentials_path, creds);
+
+        var attempt: usize = 0;
+        while (attempt < REFRESH_POLL_ATTEMPTS) : (attempt += 1) {
+            if (try self.loadActiveLease(credentials_path, agent_selector, std.time.milliTimestamp())) |lease| {
+                return lease;
+            }
+            std.Thread.sleep(REFRESH_POLL_INTERVAL_MS * std.time.ns_per_ms);
+        }
+
+        return error.NoActiveRuntimeLease;
+    }
+
+    fn executeSingleTurnWithRequester(
+        self: *LocalChatExecutor,
+        credentials_path: []const u8,
+        agent_selector: []const u8,
+        prompt: []const u8,
+        requester: ContextRequesterFn,
+    ) !chat_models_mod.SingleTurnResult {
+        var creds = (try setup_mod.loadCredentials(self.allocator, credentials_path)) orelse return error.MissingCredentials;
+        defer creds.deinit(self.allocator);
+
+        var lease = try self.loadOrRefreshActiveLease(
+            credentials_path,
             agent_selector,
-            now_ms,
-        )) orelse return error.NoActiveRuntimeLease;
+            creds,
+            requester,
+        );
         defer lease.deinit(self.allocator);
 
         var runtime_spec = try runtime_spec_mod.RuntimeSpec.fromLease(self.allocator, lease);
@@ -82,6 +120,16 @@ pub const LocalChatExecutor = struct {
             .room_history_count = result.room_history_count,
         };
     }
+
+    pub fn executeSingleTurn(
+        self: *LocalChatExecutor,
+        credentials_path: []const u8,
+        agent_selector: []const u8,
+        prompt: []const u8,
+        requester: ContextRequesterFn,
+    ) !chat_models_mod.SingleTurnResult {
+        return self.executeSingleTurnWithRequester(credentials_path, agent_selector, prompt, requester);
+    }
 };
 
 pub fn leaseDirForCredentialsPath(allocator: std.mem.Allocator, credentials_path: []const u8) ![]u8 {
@@ -91,6 +139,44 @@ pub fn leaseDirForCredentialsPath(allocator: std.mem.Allocator, credentials_path
 
 fn buildSyntheticRoomId(allocator: std.mem.Allocator, agent_id: []const u8) ![]u8 {
     return try std.fmt.allocPrint(allocator, "local:chat:{s}", .{agent_id});
+}
+
+fn testNoopRequester(
+    _: *LocalChatExecutor,
+    _: []const u8,
+    _: []const u8,
+    _: setup_mod.Credentials,
+) !void {}
+
+fn testLeaseRequester(
+    self: *LocalChatExecutor,
+    agent_selector: []const u8,
+    credentials_path: []const u8,
+    _: setup_mod.Credentials,
+) !void {
+    const lease_dir = try leaseDirForCredentialsPath(self.allocator, credentials_path);
+    defer self.allocator.free(lease_dir);
+    try std.fs.cwd().makePath(lease_dir);
+
+    var lease_store = try lease_store_mod.LeaseStore.init(self.allocator, lease_dir);
+    defer lease_store.deinit();
+
+    var lease = lease_mod.RuntimeLease{
+        .sender_user_id = try self.allocator.dupe(u8, "@agent:example.com"),
+        .sender_device_id = try self.allocator.dupe(u8, "AGENTDEV"),
+        .agent_id = try self.allocator.dupe(u8, agent_selector),
+        .provider = try self.allocator.dupe(u8, "openai"),
+        .model = try self.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try self.allocator.dupe(u8, "test-key"),
+        .base_url = try self.allocator.dupe(u8, "https://api.example.com"),
+        .soul = try self.allocator.dupe(u8, "helpful"),
+        .sts = try self.allocator.dupe(u8, "{\"role\":\"device\"}"),
+        .assigned_at_ms = std.time.milliTimestamp(),
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .content_hash = try self.allocator.dupe(u8, "placeholder"),
+    };
+    defer lease.deinit(self.allocator);
+    _ = try lease_store.save(lease);
 }
 
 test "local chat executes against an active runtime lease" {
@@ -144,7 +230,12 @@ test "local chat executes against an active runtime lease" {
     var runner = LocalChatExecutor.init(testing.allocator);
     defer runner.deinit();
 
-    var result = try runner.executeSingleTurn(creds_path, "agent-a", "hello local runtime");
+    var result = try runner.executeSingleTurn(
+        creds_path,
+        "agent-a",
+        "hello local runtime",
+        testNoopRequester,
+    );
     defer result.deinit(testing.allocator);
 
     try testing.expectEqual(chat_models_mod.ChatMode.local, result.mode);
@@ -183,6 +274,50 @@ test "local chat rejects missing runtime lease" {
 
     try testing.expectError(
         error.NoActiveRuntimeLease,
-        runner.executeSingleTurn(creds_path, "agent-a", "hello local runtime"),
+        runner.executeSingleTurnWithRequester(
+            creds_path,
+            "agent-a",
+            "hello local runtime",
+            testNoopRequester,
+        ),
     );
+}
+
+test "local chat refreshes a missing runtime lease through the requester path" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(root_dir);
+
+    const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
+    defer testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
+    defer testing.allocator.free(creds_path);
+
+    var creds = setup_mod.Credentials{
+        .homeserver = try testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer creds.deinit(testing.allocator);
+    try setup_mod.saveCredentials(testing.allocator, creds_path, creds);
+
+    var runner = LocalChatExecutor.init(testing.allocator);
+    defer runner.deinit();
+
+    var result = try runner.executeSingleTurnWithRequester(
+        creds_path,
+        "agent-refresh",
+        "refresh me",
+        testLeaseRequester,
+    );
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("agent-refresh", result.resolved_agent_id);
+    try testing.expect(std.mem.containsAtLeast(u8, result.assistant_output, 1, "refresh me"));
 }

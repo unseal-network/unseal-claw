@@ -129,6 +129,11 @@ pub const IngressRuntime = struct {
             };
         }
     }
+
+    pub fn requestContextFromSelectedAgent(self: *IngressRuntime, selector: []const u8, reason: ?[]const u8) !void {
+        var api = api_unseal_mod.UnsealApiClient.init(self.allocator, self.session.client());
+        try self.channel.requestContextFromSelectedAgent(&api, selector, reason);
+    }
 };
 
 const TestTransportState = struct {

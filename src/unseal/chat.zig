@@ -1,14 +1,52 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @cImport({
     @cInclude("stdlib.h");
 });
 
 const runtime_root = @import("runtime/root.zig");
 const setup_mod = @import("setup.zig");
+const requester_impl = if (builtin.is_test)
+    struct {
+        fn requestContextViaIngress(
+            _: *LocalChatExecutor,
+            _: []const u8,
+            _: []const u8,
+            _: setup_mod.Credentials,
+        ) !void {
+            return error.UnsupportedOperation;
+        }
+    }
+else
+    struct {
+        const ingress_mod = @import("runtime/ingress.zig");
+
+        fn requestContextViaIngress(
+            runner: *LocalChatExecutor,
+            agent_selector: []const u8,
+            credentials_path: []const u8,
+            creds: setup_mod.Credentials,
+        ) !void {
+            var runtime = try ingress_mod.IngressRuntime.initFromLogin(
+                runner.allocator,
+                creds.homeserver,
+                credentials_path,
+                setup_mod.stdTransport,
+                creds.access_token,
+                creds.device_id,
+                creds.user_id,
+            );
+            defer runtime.deinit();
+
+            try runtime.start();
+            try runtime.requestContextFromSelectedAgent(agent_selector, "chat-local-refresh");
+        }
+    };
 
 pub const ChatMode = runtime_root.ChatMode;
 pub const OutputMode = runtime_root.ChatOutputMode;
 pub const SingleTurnResult = runtime_root.ChatSingleTurnResult;
+pub const ContextRequesterFn = runtime_root.ChatContextRequesterFn;
 pub const LocalChatExecutor = runtime_root.LocalChatExecutor;
 
 pub const ParsedCli = struct {
@@ -150,7 +188,12 @@ fn renderSingleTurn(
     var runner = LocalChatExecutor.init(allocator);
     defer runner.deinit();
 
-    var result = try runner.executeSingleTurn(creds_path, parsed.agent_selector, parsed.message.?);
+    var result = try runner.executeSingleTurn(
+        creds_path,
+        parsed.agent_selector,
+        parsed.message.?,
+        requester_impl.requestContextViaIngress,
+    );
     defer result.deinit(allocator);
 
     switch (parsed.output_mode) {
@@ -284,7 +327,12 @@ test "run local chat text prints assistant output only" {
 
     var expected_runner = LocalChatExecutor.init(testing.allocator);
     defer expected_runner.deinit();
-    var expected_result = try expected_runner.executeSingleTurn(creds_path, "agent-a", "hello local runtime");
+    var expected_result = try expected_runner.executeSingleTurn(
+        creds_path,
+        "agent-a",
+        "hello local runtime",
+        requester_impl.requestContextViaIngress,
+    );
     defer expected_result.deinit(testing.allocator);
     const expected = try std.fmt.allocPrint(testing.allocator, "{s}\n", .{expected_result.assistant_output});
     defer testing.allocator.free(expected);
@@ -339,7 +387,12 @@ test "run local chat json includes assistant output and metadata" {
 
     var expected_runner = LocalChatExecutor.init(testing.allocator);
     defer expected_runner.deinit();
-    var expected_result = try expected_runner.executeSingleTurn(creds_path, "agent-a", "hello json runtime");
+    var expected_result = try expected_runner.executeSingleTurn(
+        creds_path,
+        "agent-a",
+        "hello json runtime",
+        requester_impl.requestContextViaIngress,
+    );
     defer expected_result.deinit(testing.allocator);
 
     const expected_json = try std.fmt.allocPrint(

@@ -80,6 +80,7 @@ pub const PersistRoomEventFn = reply_bridge_mod.PersistRoomEventFn;
 pub const ChatMode = chat_models_mod.ChatMode;
 pub const ChatOutputMode = chat_models_mod.OutputMode;
 pub const ChatSingleTurnResult = chat_models_mod.SingleTurnResult;
+pub const ChatContextRequesterFn = chat_local_mod.ContextRequesterFn;
 pub const LocalChatExecutor = chat_local_mod.LocalChatExecutor;
 pub const leaseDirForCredentialsPath = chat_local_mod.leaseDirForCredentialsPath;
 
