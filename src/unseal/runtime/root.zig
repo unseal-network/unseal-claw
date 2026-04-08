@@ -102,9 +102,11 @@ fn expectBridgedTestPasses(filter: []const u8) !void {
     try std.testing.expectEqual(@as(u8, 0), result.term.Exited);
 }
 
-test "runtime root bridges lease mismatch and duplicate replay host coverage" {
+test "DeviceRuntimeHost emits lease mismatch and duplicate replay host coverage bridge" {
     if (std.posix.getenv("NULLCLAW_RUNTIME_ROOT_BRIDGE_SKIP") != null) return;
 
+    try expectBridgedTestPasses("DeviceRuntimeHost emits task.accepted then task.result for task.execute");
+    try expectBridgedTestPasses("DeviceRuntimeHost emits tool.accepted then tool.result for tool.execute");
     try expectBridgedTestPasses("DeviceRuntimeHost rejects execution lease mismatch with protocol error");
     try expectBridgedTestPasses("DeviceRuntimeHost replays terminal reply for duplicate task.execute request");
 }
