@@ -84,16 +84,17 @@ test {
     _ = @import("message_tracker.zig");
 }
 
-test "runtime root bridges lease mismatch and duplicate replay host coverage" {
-    if (std.posix.getenv("NULLCLAW_RUNTIME_ROOT_BRIDGE_SKIP") != null) return;
+fn expectBridgedTestPasses(filter: []const u8) !void {
+    const command = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "NULLCLAW_RUNTIME_ROOT_BRIDGE_SKIP=1 zig build test --summary all -- --test-filter {f}",
+        .{std.json.fmt(filter, .{})},
+    );
+    defer std.testing.allocator.free(command);
 
     const result = try std.process.Child.run(.{
         .allocator = std.testing.allocator,
-        .argv = &[_][]const u8{
-            "zsh",
-            "-lc",
-            "NULLCLAW_RUNTIME_ROOT_BRIDGE_SKIP=1 zig build test --summary all 2>&1",
-        },
+        .argv = &[_][]const u8{ "zsh", "-lc", command },
     });
     defer std.testing.allocator.free(result.stdout);
     defer std.testing.allocator.free(result.stderr);
@@ -101,22 +102,11 @@ test "runtime root bridges lease mismatch and duplicate replay host coverage" {
     try std.testing.expectEqual(@as(u8, 0), result.term.Exited);
 }
 
-test "runtime root bridges host-side device runtime coverage when explicitly requested" {
+test "runtime root bridges lease mismatch and duplicate replay host coverage" {
     if (std.posix.getenv("NULLCLAW_RUNTIME_ROOT_BRIDGE_SKIP") != null) return;
-    if (std.posix.getenv("NULLCLAW_RUNTIME_ROOT_BRIDGE") == null) return;
 
-    const result = try std.process.Child.run(.{
-        .allocator = std.testing.allocator,
-        .argv = &[_][]const u8{
-            "zsh",
-            "-lc",
-            "NULLCLAW_RUNTIME_ROOT_BRIDGE_SKIP=1 zig build test --summary all 2>&1",
-        },
-    });
-    defer std.testing.allocator.free(result.stdout);
-    defer std.testing.allocator.free(result.stderr);
-
-    try std.testing.expectEqual(@as(u8, 0), result.term.Exited);
+    try expectBridgedTestPasses("DeviceRuntimeHost rejects execution lease mismatch with protocol error");
+    try expectBridgedTestPasses("DeviceRuntimeHost replays terminal reply for duplicate task.execute request");
 }
 
 fn makeLease(

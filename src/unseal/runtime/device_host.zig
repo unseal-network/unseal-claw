@@ -613,7 +613,13 @@ pub const DeviceRuntimeHost = struct {
             if (tracker_message_id) |message_id| {
                 const reply_json = try a2d_protocol_mod.serializeTaskResult(self.allocator, reply_content);
                 defer self.allocator.free(reply_json);
-                try self.message_tracker.recordTerminalReply(agent_id, message_id, reply_json);
+                try self.message_tracker.recordTerminalReply(
+                    execution.execution_request.sender_user_id,
+                    execution.execution_request.sender_device_id,
+                    agent_id,
+                    message_id,
+                    reply_json,
+                );
             }
         }
     }
@@ -661,7 +667,13 @@ pub const DeviceRuntimeHost = struct {
             if (tracker_message_id) |message_id| {
                 const reply_json = try a2d_protocol_mod.serializeTaskResult(self.allocator, reply_content);
                 defer self.allocator.free(reply_json);
-                try self.message_tracker.recordTerminalReply(agent_id, message_id, reply_json);
+                try self.message_tracker.recordTerminalReply(
+                    execution.execution_request.sender_user_id,
+                    execution.execution_request.sender_device_id,
+                    agent_id,
+                    message_id,
+                    reply_json,
+                );
             }
         }
 
@@ -750,7 +762,13 @@ pub const DeviceRuntimeHost = struct {
             else => return,
         };
         defer self.allocator.free(accepted_json);
-        try self.message_tracker.recordAcceptedReply(agent_id, message_id, accepted_json);
+        try self.message_tracker.recordAcceptedReply(
+            sender_user_id,
+            sender_device_id,
+            agent_id,
+            message_id,
+            accepted_json,
+        );
     }
 
     pub fn handleVerifiedA2D(
@@ -769,7 +787,7 @@ pub const DeviceRuntimeHost = struct {
                 const tracker_message_id = envelope.id;
                 if (tracker_agent_id) |agent_id| {
                     if (tracker_message_id) |message_id| {
-                        if (self.message_tracker.lookup(agent_id, message_id)) |replay| {
+                        if (self.message_tracker.lookup(sender_user_id, sender_device_id, agent_id, message_id)) |replay| {
                             switch (replay.state) {
                                 .terminal_reply, .accepted => {
                                     try self.sendToDevice(.{
@@ -816,19 +834,25 @@ pub const DeviceRuntimeHost = struct {
                             }, error_content);
                             if (tracker_agent_id) |agent_id| {
                                 if (tracker_message_id) |message_id| {
-                                    try self.message_tracker.recordTerminalReply(agent_id, message_id, reply_json);
+                                    try self.message_tracker.recordTerminalReply(
+                                        sender_user_id,
+                                        sender_device_id,
+                                        agent_id,
+                                        message_id,
+                                        reply_json,
+                                    );
                                 }
                             }
                             return;
                         }
                     }
 
+                    try self.sendAcceptedReply(&envelope, sender_user_id, sender_device_id);
                     if (tracker_agent_id) |agent_id| {
                         if (tracker_message_id) |message_id| {
-                            try self.message_tracker.recordAccepted(agent_id, message_id);
+                            errdefer self.message_tracker.clearAccepted(sender_user_id, sender_device_id, agent_id, message_id);
                         }
                     }
-                    try self.sendAcceptedReply(&envelope, sender_user_id, sender_device_id);
                 }
             },
             else => {},
@@ -1404,4 +1428,21 @@ test "DeviceRuntimeHost replays terminal reply for duplicate task.execute reques
 
     try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_count);
     try testing.expectEqualStrings(first_body, fixture.state.send_to_device_request.body.?);
+}
+
+test "DeviceRuntimeHost clears accepted replay when execution fails before terminal reply" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+
+    const malformed_task_execute_json =
+        \\{"v":1,"msgtype":"task.execute","id":"req-bad","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"taskId":"task-1"}}
+    ;
+    try testing.expectError(
+        error.MissingRequiredField,
+        fixture.host.handleVerifiedA2D("@alice:example.com", "device-a", malformed_task_execute_json, 1_700_000_000_001),
+    );
+
+    try testing.expect(fixture.host.message_tracker.lookup("@alice:example.com", "device-a", "agent-a", "req-bad") == null);
 }
