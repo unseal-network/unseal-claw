@@ -14,6 +14,54 @@ fn freeCapabilityDescriptors(allocator: std.mem.Allocator, capabilities: []Capab
     allocator.free(capabilities);
 }
 
+fn initCommandMeta(
+    allocator: std.mem.Allocator,
+    message_id: []const u8,
+    agent_id: []const u8,
+) !CommandMeta {
+    var meta = CommandMeta{
+        .message_id = try allocator.dupe(u8, message_id),
+        .agent_id = try allocator.dupe(u8, agent_id),
+        .lease_id = null,
+        .reply_to = null,
+        .causation_id = null,
+        .ts = 1,
+        .attempt = 1,
+        .deadline_ms = null,
+    };
+    errdefer meta.deinit(allocator);
+    return meta;
+}
+
+fn initEventMeta(
+    allocator: std.mem.Allocator,
+    message_id: []const u8,
+    agent_id: []const u8,
+) !EventMeta {
+    var meta = EventMeta{
+        .message_id = try allocator.dupe(u8, message_id),
+        .agent_id = try allocator.dupe(u8, agent_id),
+        .lease_id = null,
+        .reply_to = null,
+        .causation_id = null,
+        .ts = 1,
+        .attempt = 1,
+        .deadline_ms = null,
+    };
+    errdefer meta.deinit(allocator);
+    return meta;
+}
+
+fn cloneD2DPayload(allocator: std.mem.Allocator, payload: D2DPayload) !D2DPayload {
+    var owned = D2DPayload{
+        .room_id = try allocator.dupe(u8, payload.room_id),
+        .event_type = try allocator.dupe(u8, payload.event_type),
+        .content_json = try allocator.dupe(u8, payload.content_json),
+    };
+    errdefer owned.deinit(allocator);
+    return owned;
+}
+
 pub const CommandKind = enum {
     context_request,
     context_assign,
@@ -442,33 +490,25 @@ pub const A2DCommand = struct {
         prompt: []const u8,
         d2d_payload: ?D2DPayload,
     ) !A2DCommand {
-        var meta = CommandMeta{
-            .message_id = try allocator.dupe(u8, message_id),
-            .agent_id = try allocator.dupe(u8, agent_id),
-            .lease_id = null,
-            .reply_to = null,
-            .causation_id = null,
-            .ts = 1,
-            .attempt = 1,
-            .deadline_ms = null,
-        };
+        var meta = try initCommandMeta(allocator, message_id, agent_id);
         errdefer meta.deinit(allocator);
 
-        var payload = TaskExecuteCommand{
+        var task_execute = TaskExecuteCommand{
             .task_id = try allocator.dupe(u8, task_id),
             .prompt = try allocator.dupe(u8, prompt),
-            .d2d_payload = if (d2d_payload) |value| D2DPayload{
-                .room_id = try allocator.dupe(u8, value.room_id),
-                .event_type = try allocator.dupe(u8, value.event_type),
-                .content_json = try allocator.dupe(u8, value.content_json),
-            } else null,
+            .d2d_payload = null,
         };
-        errdefer payload.deinit(allocator);
+        errdefer task_execute.deinit(allocator);
 
-        return .{
+        if (d2d_payload) |value| {
+            task_execute.d2d_payload = try cloneD2DPayload(allocator, value);
+        }
+
+        const command = A2DCommand{
             .meta = meta,
-            .payload = .{ .task_execute = payload },
+            .payload = .{ .task_execute = task_execute },
         };
+        return command;
     }
 };
 
@@ -520,32 +560,37 @@ pub const BusinessEvent = struct {
         error_code: ?[]const u8,
         error_message: ?[]const u8,
     ) !BusinessEvent {
-        var meta = EventMeta{
-            .message_id = try allocator.dupe(u8, message_id),
-            .agent_id = try allocator.dupe(u8, agent_id),
-            .lease_id = null,
-            .reply_to = null,
-            .causation_id = null,
-            .ts = 1,
-            .attempt = 1,
-            .deadline_ms = null,
-        };
+        var meta = try initEventMeta(allocator, message_id, agent_id);
         errdefer meta.deinit(allocator);
 
-        var payload = TaskResultEvent{
+        var task_result = TaskResultEvent{
             .task_id = try allocator.dupe(u8, task_id),
             .status = status,
-            .output_text = try dupeOptional(allocator, output_text),
-            .structured_output = try dupeOptional(allocator, structured_output),
-            .error_code = try dupeOptional(allocator, error_code),
-            .error_message = try dupeOptional(allocator, error_message),
+            .output_text = null,
+            .structured_output = null,
+            .error_code = null,
+            .error_message = null,
         };
-        errdefer payload.deinit(allocator);
+        errdefer task_result.deinit(allocator);
 
-        return .{
+        if (output_text) |value| {
+            task_result.output_text = try allocator.dupe(u8, value);
+        }
+        if (structured_output) |value| {
+            task_result.structured_output = try allocator.dupe(u8, value);
+        }
+        if (error_code) |value| {
+            task_result.error_code = try allocator.dupe(u8, value);
+        }
+        if (error_message) |value| {
+            task_result.error_message = try allocator.dupe(u8, value);
+        }
+
+        const event = BusinessEvent{
             .meta = meta,
-            .payload = .{ .task_result = payload },
+            .payload = .{ .task_result = task_result },
         };
+        return event;
     }
 };
 
