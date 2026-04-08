@@ -1711,12 +1711,16 @@ pub const MatrixStore = struct {
         target_user_id: []const u8,
     ) !?[]u8 {
         const sql =
-            "SELECT room_id FROM room_members " ++
-            "GROUP BY room_id " ++
-            "HAVING SUM(CASE WHEN user_id = ?1 AND membership IN ('join', 'invite') THEN 1 ELSE 0 END) = 1 " ++
+            "SELECT room_members.room_id FROM room_members " ++
+            "LEFT JOIN rooms ON rooms.room_id = room_members.room_id " ++
+            "GROUP BY room_members.room_id " ++
+            "HAVING SUM(CASE WHEN user_id = ?1 AND membership = 'join' THEN 1 ELSE 0 END) = 1 " ++
             "AND SUM(CASE WHEN user_id = ?2 AND membership IN ('join', 'invite') THEN 1 ELSE 0 END) = 1 " ++
             "AND SUM(CASE WHEN membership IN ('join', 'invite') THEN 1 ELSE 0 END) = 2 " ++
-            "ORDER BY room_id LIMIT 1";
+            "ORDER BY " ++
+            "MAX(CASE WHEN user_id = ?2 AND membership = 'join' THEN 1 ELSE 0 END) DESC, " ++
+            "COALESCE(MAX(rooms.joined_at), 0) DESC " ++
+            "LIMIT 1";
         var stmt: ?*c.sqlite3_stmt = null;
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
@@ -1925,7 +1929,7 @@ test "MatrixStore: room members round-trip" {
     try std.testing.expect(members[1].display_name == null);
 }
 
-test "MatrixStore: findDirectMessageRoom returns deterministic candidate by target user id" {
+test "MatrixStore: findDirectMessageRoom prefers joined current room over invite-only candidate" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -1946,7 +1950,26 @@ test "MatrixStore: findDirectMessageRoom returns deterministic candidate by targ
     const room_id = (try store.findDirectMessageRoom(std.testing.allocator, "@local:hs", "@target:hs")) orelse return error.ExpectedRoomId;
     defer std.testing.allocator.free(room_id);
 
-    try std.testing.expectEqualStrings("!dm-a:hs", room_id);
+    try std.testing.expectEqualStrings("!dm-z:hs", room_id);
+}
+
+test "MatrixStore: findDirectMessageRoom does not reuse sender invited-only room" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.upsertRoomMember("!invited-local:hs", "@local:hs", "invite", null);
+    try store.upsertRoomMember("!invited-local:hs", "@target:hs", "join", null);
+
+    const room_id = try store.findDirectMessageRoom(std.testing.allocator, "@local:hs", "@target:hs");
+    defer if (room_id) |value| std.testing.allocator.free(value);
+
+    try std.testing.expect(room_id == null);
 }
 
 test "MatrixStore: room state round-trip and upsert" {
