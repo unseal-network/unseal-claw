@@ -14,6 +14,7 @@ const skill_client_mod = @import("skill_client.zig");
 const reply_bridge_mod = @import("reply_bridge.zig");
 const compat_cases_mod = @import("compat_cases.zig");
 const chat_models_mod = @import("chat_models.zig");
+const chat_local_mod = @import("chat_local.zig");
 
 // When `zig test src/unseal/runtime/root.zig` is run directly, this file
 // becomes the root module. Export a local `tools` module so runtime-local test
@@ -78,6 +79,9 @@ pub const SendReplyFn = reply_bridge_mod.SendReplyFn;
 pub const PersistRoomEventFn = reply_bridge_mod.PersistRoomEventFn;
 pub const ChatMode = chat_models_mod.ChatMode;
 pub const ChatOutputMode = chat_models_mod.OutputMode;
+pub const ChatSingleTurnResult = chat_models_mod.SingleTurnResult;
+pub const LocalChatExecutor = chat_local_mod.LocalChatExecutor;
+pub const leaseDirForCredentialsPath = chat_local_mod.leaseDirForCredentialsPath;
 
 const std = @import("std");
 
