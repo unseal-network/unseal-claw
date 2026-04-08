@@ -1,0 +1,349 @@
+const std = @import("std");
+
+const ops_models_mod = @import("ops_models.zig");
+
+pub const OutputMode = enum {
+    text,
+    json,
+};
+
+fn writeJsonString(writer: anytype, value: []const u8) !void {
+    try writer.print("{f}", .{std.json.fmt(value, .{})});
+}
+
+fn writeJsonOptionalString(writer: anytype, value: ?[]const u8) !void {
+    if (value) |string| {
+        try writeJsonString(writer, string);
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
+fn writeJsonOptionalI64(writer: anytype, value: ?i64) !void {
+    if (value) |number| {
+        try writer.print("{d}", .{number});
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
+fn renderRoomSummaryText(writer: anytype, room: ops_models_mod.RoomSummary) !void {
+    try writer.print("{s}", .{room.room_id});
+    if (room.name) |value| try writer.print("\t{s}", .{value});
+    if (room.encryption_algorithm) |value| try writer.print("\t{s}", .{value});
+    try writer.writeByte('\n');
+}
+
+fn renderMemberSummaryText(writer: anytype, member: ops_models_mod.MemberSummary) !void {
+    try writer.print("{s}\t{s}", .{ member.user_id, member.membership });
+    if (member.display_name) |value| try writer.print("\t{s}", .{value});
+    try writer.writeByte('\n');
+}
+
+fn renderHistoryEventText(writer: anytype, event: ops_models_mod.HistoryEvent) !void {
+    const payload = event.body orelse event.normalized_content_json;
+    try writer.print("{d}\t{s}\t{s}\t{s}\n", .{
+        event.origin_server_ts,
+        event.event_id,
+        event.sender,
+        payload,
+    });
+}
+
+fn renderSyncStatusText(writer: anytype, status: ops_models_mod.SyncStatus) !void {
+    if (status.sync_token) |value| {
+        try writer.print("sync_token\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("sync_token\t<none>\n");
+    }
+
+    if (status.last_successful_sync_at_ms) |value| {
+        try writer.print("last_successful_sync_at_ms\t{d}\n", .{value});
+    } else {
+        try writer.writeAll("last_successful_sync_at_ms\t<never>\n");
+    }
+
+    if (status.freshness_age_ms) |value| {
+        try writer.print("sync_age_ms\t{d}\n", .{value});
+    } else {
+        try writer.writeAll("sync_age_ms\t<unknown>\n");
+    }
+}
+
+fn renderMatrixRuntimeHealthStateText(
+    writer: anytype,
+    state: ops_models_mod.MatrixRuntimeHealthState,
+) !void {
+    try writer.print("{s}", .{switch (state) {
+        .unknown => "unknown",
+        .healthy => "healthy",
+        .degraded => "degraded",
+    }});
+}
+
+fn renderMatrixRuntimeFreshnessStateText(
+    writer: anytype,
+    state: ops_models_mod.MatrixRuntimeFreshnessState,
+) !void {
+    try writer.print("{s}", .{switch (state) {
+        .unknown => "unknown",
+        .fresh => "fresh",
+        .stale => "stale",
+    }});
+}
+
+fn renderMatrixRuntimeReadinessStateText(
+    writer: anytype,
+    state: ops_models_mod.MatrixRuntimeReadinessState,
+) !void {
+    try writer.print("{s}", .{switch (state) {
+        .not_ready => "not-ready",
+        .stale => "stale",
+        .degraded => "degraded",
+        .ready => "ready",
+    }});
+}
+
+fn renderRuntimeHealthText(writer: anytype, health: ops_models_mod.MatrixRuntimeHealth) !void {
+    try writer.print("status: ", .{});
+    try renderMatrixRuntimeHealthStateText(writer, health.state);
+    try writer.writeByte('\n');
+
+    if (health.last_sync_success_at) |value| {
+        try writer.print("last_sync_success_at: {d}\n", .{value});
+    }
+    if (health.last_sync_failure_at) |value| {
+        try writer.print("last_sync_failure_at: {d}\n", .{value});
+    }
+    if (health.failure_error_name) |value| {
+        try writer.print("last_sync_failure_error_name: {s}\n", .{value});
+    }
+    if (health.failure_error_message) |value| {
+        try writer.print("last_sync_failure_error_message: {s}\n", .{value});
+    }
+    try writer.print("consecutive_sync_failures: {d}\n", .{health.consecutive_sync_failures});
+}
+
+fn renderRuntimeReadinessText(writer: anytype, readiness: ops_models_mod.MatrixRuntimeReadiness) !void {
+    try writer.print("readiness: ", .{});
+    try renderMatrixRuntimeReadinessStateText(writer, readiness.state);
+    try writer.writeByte('\n');
+
+    try writer.print("rollout_gate: {s}\n", .{if (readiness.state == .ready) "pass" else "block"});
+    try writer.print("sync_health: ", .{});
+    try renderMatrixRuntimeHealthStateText(writer, readiness.health.state);
+    try writer.writeByte('\n');
+    try writer.print("sync_freshness: ", .{});
+    try renderMatrixRuntimeFreshnessStateText(writer, readiness.freshness_state);
+    try writer.writeByte('\n');
+    if (readiness.health.last_sync_success_at) |value| {
+        try writer.print("last_sync_success_at: {d}\n", .{value});
+    }
+    if (readiness.health.last_sync_failure_at) |value| {
+        try writer.print("last_sync_failure_at: {d}\n", .{value});
+    }
+    if (readiness.health.failure_error_name) |value| {
+        try writer.print("last_sync_failure_error_name: {s}\n", .{value});
+    }
+    if (readiness.health.failure_error_message) |value| {
+        try writer.print("last_sync_failure_error_message: {s}\n", .{value});
+    }
+    try writer.print("consecutive_sync_failures: {d}\n", .{readiness.health.consecutive_sync_failures});
+}
+
+fn renderRuntimeStatusText(writer: anytype, status: ops_models_mod.RuntimeStatus) !void {
+    try renderSyncStatusText(writer, status.sync_status);
+    try renderRuntimeReadinessText(writer, status.readiness);
+}
+
+fn renderRoomSummaryJson(writer: anytype, room: ops_models_mod.RoomSummary) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"room_id\":");
+    try writeJsonString(writer, room.room_id);
+    try writer.writeAll(",\"name\":");
+    try writeJsonOptionalString(writer, room.name);
+    try writer.writeAll(",\"encryption_algorithm\":");
+    try writeJsonOptionalString(writer, room.encryption_algorithm);
+    try writer.writeByte('}');
+}
+
+fn renderMemberSummaryJson(writer: anytype, member: ops_models_mod.MemberSummary) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"user_id\":");
+    try writeJsonString(writer, member.user_id);
+    try writer.writeAll(",\"membership\":");
+    try writeJsonString(writer, member.membership);
+    try writer.writeAll(",\"display_name\":");
+    try writeJsonOptionalString(writer, member.display_name);
+    try writer.writeByte('}');
+}
+
+fn renderHistoryEventJson(writer: anytype, event: ops_models_mod.HistoryEvent) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"room_id\":");
+    try writeJsonString(writer, event.room_id);
+    try writer.writeAll(",\"event_id\":");
+    try writeJsonString(writer, event.event_id);
+    try writer.writeAll(",\"sender\":");
+    try writeJsonString(writer, event.sender);
+    try writer.writeAll(",\"event_type\":");
+    try writeJsonString(writer, event.event_type);
+    try writer.writeAll(",\"origin_server_ts\":");
+    try writer.print("{d}", .{event.origin_server_ts});
+    try writer.writeAll(",\"body\":");
+    try writeJsonOptionalString(writer, event.body);
+    try writer.writeAll(",\"message_type\":");
+    try writeJsonOptionalString(writer, event.message_type);
+    try writer.writeAll(",\"is_encrypted\":");
+    try writer.print("{}", .{event.is_encrypted});
+    try writer.writeAll(",\"is_decrypted\":");
+    try writer.print("{}", .{event.is_decrypted});
+    try writer.writeAll(",\"raw_content_json\":");
+    try writeJsonString(writer, event.raw_content_json);
+    try writer.writeAll(",\"normalized_content_json\":");
+    try writeJsonString(writer, event.normalized_content_json);
+    try writer.writeByte('}');
+}
+
+fn renderSyncStatusJson(writer: anytype, status: ops_models_mod.SyncStatus) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"sync_token\":");
+    try writeJsonOptionalString(writer, status.sync_token);
+    try writer.writeAll(",\"last_successful_sync_at_ms\":");
+    try writeJsonOptionalI64(writer, status.last_successful_sync_at_ms);
+    try writer.writeAll(",\"freshness_age_ms\":");
+    try writeJsonOptionalI64(writer, status.freshness_age_ms);
+    try writer.writeByte('}');
+}
+
+fn renderRuntimeHealthJson(writer: anytype, health: ops_models_mod.MatrixRuntimeHealth) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"state\":");
+    try writeJsonString(writer, switch (health.state) {
+        .unknown => "unknown",
+        .healthy => "healthy",
+        .degraded => "degraded",
+    });
+    try writer.writeAll(",\"last_sync_success_at\":");
+    try writeJsonOptionalI64(writer, health.last_sync_success_at);
+    try writer.writeAll(",\"last_sync_failure_at\":");
+    try writeJsonOptionalI64(writer, health.last_sync_failure_at);
+    try writer.writeAll(",\"consecutive_sync_failures\":");
+    try writer.print("{d}", .{health.consecutive_sync_failures});
+    try writer.writeAll(",\"failure_error_name\":");
+    try writeJsonOptionalString(writer, health.failure_error_name);
+    try writer.writeAll(",\"failure_error_message\":");
+    try writeJsonOptionalString(writer, health.failure_error_message);
+    try writer.writeByte('}');
+}
+
+fn renderRuntimeReadinessJson(writer: anytype, readiness: ops_models_mod.MatrixRuntimeReadiness) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"state\":");
+    try writeJsonString(writer, switch (readiness.state) {
+        .not_ready => "not-ready",
+        .stale => "stale",
+        .degraded => "degraded",
+        .ready => "ready",
+    });
+    try writer.writeAll(",\"freshness_state\":");
+    try writeJsonString(writer, switch (readiness.freshness_state) {
+        .unknown => "unknown",
+        .fresh => "fresh",
+        .stale => "stale",
+    });
+    try writer.writeAll(",\"health\":");
+    try renderRuntimeHealthJson(writer, readiness.health);
+    try writer.writeByte('}');
+}
+
+fn renderRuntimeStatusJson(writer: anytype, status: ops_models_mod.RuntimeStatus) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"sync_status\":");
+    try renderSyncStatusJson(writer, status.sync_status);
+    try writer.writeAll(",\"readiness\":");
+    try renderRuntimeReadinessJson(writer, status.readiness);
+    try writer.writeByte('}');
+}
+
+pub fn renderRoomSummaries(writer: anytype, rooms: []const ops_models_mod.RoomSummary, mode: OutputMode) !void {
+    switch (mode) {
+        .text => for (rooms) |room| try renderRoomSummaryText(writer, room),
+        .json => {
+            try writer.writeByte('[');
+            for (rooms, 0..) |room, index| {
+                if (index != 0) try writer.writeByte(',');
+                try renderRoomSummaryJson(writer, room);
+            }
+            try writer.writeByte(']');
+            try writer.writeByte('\n');
+        },
+    }
+}
+
+pub fn renderMemberSummaries(writer: anytype, members: []const ops_models_mod.MemberSummary, mode: OutputMode) !void {
+    switch (mode) {
+        .text => for (members) |member| try renderMemberSummaryText(writer, member),
+        .json => {
+            try writer.writeByte('[');
+            for (members, 0..) |member, index| {
+                if (index != 0) try writer.writeByte(',');
+                try renderMemberSummaryJson(writer, member);
+            }
+            try writer.writeByte(']');
+            try writer.writeByte('\n');
+        },
+    }
+}
+
+pub fn renderHistoryEvents(writer: anytype, events: []const ops_models_mod.HistoryEvent, mode: OutputMode) !void {
+    switch (mode) {
+        .text => for (events) |event| try renderHistoryEventText(writer, event),
+        .json => {
+            for (events) |event| {
+                try renderHistoryEventJson(writer, event);
+                try writer.writeByte('\n');
+            }
+        },
+    }
+}
+
+pub fn renderSyncStatus(writer: anytype, status: ops_models_mod.SyncStatus, mode: OutputMode) !void {
+    switch (mode) {
+        .text => try renderSyncStatusText(writer, status),
+        .json => {
+            try renderSyncStatusJson(writer, status);
+            try writer.writeByte('\n');
+        },
+    }
+}
+
+pub fn renderRuntimeHealth(writer: anytype, health: ops_models_mod.MatrixRuntimeHealth, mode: OutputMode) !void {
+    switch (mode) {
+        .text => try renderRuntimeHealthText(writer, health),
+        .json => {
+            try renderRuntimeHealthJson(writer, health);
+            try writer.writeByte('\n');
+        },
+    }
+}
+
+pub fn renderRuntimeReadiness(writer: anytype, readiness: ops_models_mod.MatrixRuntimeReadiness, mode: OutputMode) !void {
+    switch (mode) {
+        .text => try renderRuntimeReadinessText(writer, readiness),
+        .json => {
+            try renderRuntimeReadinessJson(writer, readiness);
+            try writer.writeByte('\n');
+        },
+    }
+}
+
+pub fn renderRuntimeStatus(writer: anytype, status: ops_models_mod.RuntimeStatus, mode: OutputMode) !void {
+    switch (mode) {
+        .text => try renderRuntimeStatusText(writer, status),
+        .json => {
+            try renderRuntimeStatusJson(writer, status);
+            try writer.writeByte('\n');
+        },
+    }
+}

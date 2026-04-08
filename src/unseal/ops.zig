@@ -12,6 +12,7 @@ const key_manager_mod = @import("crypto/key_manager.zig");
 const olm_mod = @import("crypto/olm.zig");
 const ops_models_mod = @import("runtime/ops_models.zig");
 const runtime_read_mod = @import("runtime/read.zig");
+const ops_render_mod = @import("runtime/ops_render.zig");
 const runtime_send_mod = @import("runtime/send.zig");
 const unseal_setup = @import("setup.zig");
 
@@ -51,6 +52,7 @@ pub const Command = union(enum) {
 
 pub const ParsedCli = struct {
     command: Command,
+    output_mode: ops_render_mod.OutputMode = .text,
 };
 
 pub const OpsClient = struct {
@@ -63,21 +65,25 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
 
     const cmd = args[0];
     if (std.mem.eql(u8, cmd, "rooms")) {
-        if (args.len != 1) return error.InvalidArguments;
-        return .{ .command = .rooms };
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len != 0) return error.InvalidArguments;
+        return .{ .command = .rooms, .output_mode = parsed.output_mode };
     }
     if (std.mem.eql(u8, cmd, "sync-status")) {
-        if (args.len != 1) return error.InvalidArguments;
-        return .{ .command = .sync_status };
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len != 0) return error.InvalidArguments;
+        return .{ .command = .sync_status, .output_mode = parsed.output_mode };
     }
     if (std.mem.eql(u8, cmd, "members")) {
-        if (args.len != 2) return error.InvalidArguments;
-        return .{ .command = .{ .members = .{ .room_id = args[1] } } };
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len != 1) return error.InvalidArguments;
+        return .{ .command = .{ .members = .{ .room_id = parsed.args[0] } }, .output_mode = parsed.output_mode };
     }
     if (std.mem.eql(u8, cmd, "history")) {
-        if (args.len < 2 or args.len > 3) return error.InvalidArguments;
-        const limit = if (args.len == 3) try std.fmt.parseInt(u32, args[2], 10) else 20;
-        return .{ .command = .{ .history = .{ .room_id = args[1], .limit = limit } } };
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len < 1 or parsed.args.len > 2) return error.InvalidArguments;
+        const limit = if (parsed.args.len == 2) try std.fmt.parseInt(u32, parsed.args[1], 10) else 20;
+        return .{ .command = .{ .history = .{ .room_id = parsed.args[0], .limit = limit } }, .output_mode = parsed.output_mode };
     }
     if (std.mem.eql(u8, cmd, "send-room")) {
         if (args.len != 4) return error.InvalidArguments;
@@ -105,12 +111,14 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
         } } };
     }
     if (std.mem.eql(u8, cmd, "runtime-health")) {
-        if (args.len != 1) return error.InvalidArguments;
-        return .{ .command = .runtime_health };
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len != 0) return error.InvalidArguments;
+        return .{ .command = .runtime_health, .output_mode = parsed.output_mode };
     }
     if (std.mem.eql(u8, cmd, "runtime-readiness")) {
-        if (args.len != 1) return error.InvalidArguments;
-        return .{ .command = .runtime_readiness };
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len != 0) return error.InvalidArguments;
+        return .{ .command = .runtime_readiness, .output_mode = parsed.output_mode };
     }
     if (std.mem.eql(u8, cmd, "request-config")) {
         if (args.len < 2 or args.len > 3) return error.InvalidArguments;
@@ -123,146 +131,32 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
     return error.UnknownCommand;
 }
 
-fn writeJoinedRooms(writer: anytype, rooms: []const ops_models_mod.RoomSummary) !void {
-    for (rooms) |room| {
-        try writer.print("{s}", .{room.room_id});
-        if (room.name) |value| try writer.print("\t{s}", .{value});
-        if (room.encryption_algorithm) |value| try writer.print("\t{s}", .{value});
-        try writer.writeByte('\n');
-    }
-}
-
-fn writeRoomMembers(writer: anytype, rows: []const ops_models_mod.MemberSummary) !void {
-    for (rows) |row| {
-        try writer.print("{s}\t{s}", .{ row.user_id, row.membership });
-        if (row.display_name) |value| try writer.print("\t{s}", .{value});
-        try writer.writeByte('\n');
-    }
-}
-
-fn writeRoomHistory(writer: anytype, events: []const store_mod.StoredEvent) !void {
-    for (events) |event| {
-        const payload = event.decrypted_json orelse event.content_json;
-        try writer.print("{d}\t{s}\t{s}\t{s}\n", .{
-            event.origin_server_ts,
-            event.event_id,
-            event.sender,
-            payload,
-        });
-    }
-}
-
-fn writeSyncStatus(writer: anytype, status: runtime_read_mod.SyncStatus) !void {
-    if (status.sync_token) |value| {
-        try writer.print("sync_token\t{s}\n", .{value});
-    } else {
-        try writer.writeAll("sync_token\t<none>\n");
-    }
-
-    if (status.last_successful_sync_at_ms) |value| {
-        try writer.print("last_successful_sync_at_ms\t{d}\n", .{value});
-    } else {
-        try writer.writeAll("last_successful_sync_at_ms\t<never>\n");
-    }
-
-    if (status.freshness_age_ms) |value| {
-        try writer.print("sync_age_ms\t{d}\n", .{value});
-    } else {
-        try writer.writeAll("sync_age_ms\t<unknown>\n");
-    }
-}
-
-fn writeRuntimeHealth(writer: anytype, health: runtime_read_mod.MatrixRuntimeHealth) !void {
-    const status = switch (health.state) {
-        .unknown => "unknown",
-        .healthy => "healthy",
-        .degraded => "degraded",
-    };
-    try writer.print("status: {s}\n", .{status});
-    if (health.last_sync_success_at) |value| {
-        try writer.print("last_sync_success_at: {d}\n", .{value});
-    }
-    if (health.last_sync_failure_at) |value| {
-        try writer.print("last_sync_failure_at: {d}\n", .{value});
-    }
-    if (health.failure_error_name) |value| {
-        try writer.print("last_sync_failure_error_name: {s}\n", .{value});
-    }
-    if (health.failure_error_message) |value| {
-        try writer.print("last_sync_failure_error_message: {s}\n", .{value});
-    }
-    try writer.print("consecutive_sync_failures: {d}\n", .{health.consecutive_sync_failures});
-}
-
-fn writeMatrixRuntimeHealthState(state: runtime_read_mod.MatrixRuntimeHealthState) []const u8 {
-    return switch (state) {
-        .unknown => "unknown",
-        .healthy => "healthy",
-        .degraded => "degraded",
-    };
-}
-
-fn writeMatrixRuntimeFreshnessState(state: runtime_read_mod.MatrixRuntimeFreshnessState) []const u8 {
-    return switch (state) {
-        .unknown => "unknown",
-        .fresh => "fresh",
-        .stale => "stale",
-    };
-}
-
-fn writeMatrixRuntimeReadinessState(state: runtime_read_mod.MatrixRuntimeReadinessState) []const u8 {
-    return switch (state) {
-        .not_ready => "not-ready",
-        .stale => "stale",
-        .degraded => "degraded",
-        .ready => "ready",
-    };
-}
-
-fn writeRuntimeReadiness(writer: anytype, readiness: runtime_read_mod.MatrixRuntimeReadiness) !void {
-    try writer.print("readiness: {s}\n", .{writeMatrixRuntimeReadinessState(readiness.state)});
-    try writer.print("rollout_gate: {s}\n", .{if (readiness.state == .ready) "pass" else "block"});
-    try writer.print("sync_health: {s}\n", .{writeMatrixRuntimeHealthState(readiness.health.state)});
-    try writer.print("sync_freshness: {s}\n", .{writeMatrixRuntimeFreshnessState(readiness.freshness_state)});
-    if (readiness.health.last_sync_success_at) |value| {
-        try writer.print("last_sync_success_at: {d}\n", .{value});
-    }
-    if (readiness.health.last_sync_failure_at) |value| {
-        try writer.print("last_sync_failure_at: {d}\n", .{value});
-    }
-    if (readiness.health.failure_error_name) |value| {
-        try writer.print("last_sync_failure_error_name: {s}\n", .{value});
-    }
-    if (readiness.health.failure_error_message) |value| {
-        try writer.print("last_sync_failure_error_message: {s}\n", .{value});
-    }
-    try writer.print("consecutive_sync_failures: {d}\n", .{readiness.health.consecutive_sync_failures});
-}
-
 fn renderRuntimeHealthForCredentialsPath(
     allocator: std.mem.Allocator,
     creds_path: []const u8,
     writer: anytype,
+    mode: ops_render_mod.OutputMode,
 ) !void {
     var store = try openStoreForCredentials(allocator, creds_path);
     defer store.close();
 
     const health = try runtime_read_mod.readMatrixRuntimeHealth(&store, allocator);
     defer health.deinit(allocator);
-    try writeRuntimeHealth(writer, health);
+    try ops_render_mod.renderRuntimeHealth(writer, health, mode);
 }
 
 fn renderRuntimeReadinessForCredentialsPath(
     allocator: std.mem.Allocator,
     creds_path: []const u8,
     writer: anytype,
+    mode: ops_render_mod.OutputMode,
 ) !void {
     var store = try openStoreForCredentials(allocator, creds_path);
     defer store.close();
 
     const readiness = try runtime_read_mod.readMatrixRuntimeReadiness(&store, allocator);
     defer readiness.deinit(allocator);
-    try writeRuntimeReadiness(writer, readiness);
+    try ops_render_mod.renderRuntimeReadiness(writer, readiness, mode);
 }
 
 pub fn sendRoomEvent(
@@ -351,7 +245,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
                 for (rooms) |*room| room.deinit(allocator);
                 allocator.free(rooms);
             }
-            try writeJoinedRooms(out, rooms);
+            try ops_render_mod.renderRoomSummaries(out, rooms, parsed.output_mode);
         },
         .sync_status => {
             var store = try openStoreForCredentials(allocator, creds_path);
@@ -359,7 +253,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
 
             const status = try runtime_read_mod.readSyncStatus(&store, allocator, std.time.milliTimestamp());
             defer status.deinit(allocator);
-            try writeSyncStatus(out, status);
+            try ops_render_mod.renderSyncStatus(out, status, parsed.output_mode);
         },
         .members => |members| {
             var store = try openStoreForCredentials(allocator, creds_path);
@@ -370,24 +264,24 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
                 for (rows) |*row| row.deinit(allocator);
                 allocator.free(rows);
             }
-            try writeRoomMembers(out, rows);
+            try ops_render_mod.renderMemberSummaries(out, rows, parsed.output_mode);
         },
         .history => |history| {
             var store = try openStoreForCredentials(allocator, creds_path);
             defer store.close();
 
-            const events = try runtime_read_mod.readRecentRoomHistory(&store, allocator, history.room_id, history.limit);
+            const events = try runtime_read_mod.readNormalizedRoomHistory(&store, allocator, history.room_id, history.limit);
             defer {
                 for (events) |*event| event.deinit(allocator);
                 allocator.free(events);
             }
-            try writeRoomHistory(out, events);
+            try ops_render_mod.renderHistoryEvents(out, events, parsed.output_mode);
         },
         .runtime_health => {
-            try renderRuntimeHealthForCredentialsPath(allocator, creds_path, out);
+            try renderRuntimeHealthForCredentialsPath(allocator, creds_path, out, parsed.output_mode);
         },
         .runtime_readiness => {
-            try renderRuntimeReadinessForCredentialsPath(allocator, creds_path, out);
+            try renderRuntimeReadinessForCredentialsPath(allocator, creds_path, out, parsed.output_mode);
         },
         .send_room => |send_room| {
             var ops_client = try loadOpsClient(allocator, creds_path);
@@ -488,15 +382,15 @@ pub fn printUsage(writer: anytype) !void {
     var out = writer;
     try out.writeAll(
         \\Usage:
-        \\  unseal ops rooms
-        \\  unseal ops sync-status
-        \\  unseal ops members <room-id>
-        \\  unseal ops history <room-id> [limit]
+        \\  unseal ops rooms [--json]
+        \\  unseal ops sync-status [--json]
+        \\  unseal ops members <room-id> [--json]
+        \\  unseal ops history <room-id> [limit] [--json]
         \\  unseal ops send-room <room-id> <event-type> <content-json>
         \\  unseal ops send-to-device <target-user-id> <target-device-id|*> <event-type> <content-json>
         \\  unseal ops send-to-device-raw <event-type> <txn-id> <messages-json>
-        \\  unseal ops runtime-health
-        \\  unseal ops runtime-readiness
+        \\  unseal ops runtime-health [--json]
+        \\  unseal ops runtime-readiness [--json]
         \\  unseal ops request-config <agent-selector> [reason]
         \\
     );
@@ -581,6 +475,23 @@ fn extractServerName(user_id: []const u8) []const u8 {
     const colon = std.mem.indexOfScalar(u8, user_id, ':') orelse return user_id;
     if (colon + 1 >= user_id.len) return user_id;
     return user_id[colon + 1 ..];
+}
+
+fn parseOutputModeArgs(args: []const []const u8) struct {
+    args: []const []const u8,
+    output_mode: ops_render_mod.OutputMode,
+} {
+    if (args.len > 0 and std.mem.eql(u8, args[args.len - 1], "--json")) {
+        return .{
+            .args = args[0 .. args.len - 1],
+            .output_mode = .json,
+        };
+    }
+
+    return .{
+        .args = args,
+        .output_mode = .text,
+    };
 }
 
 test "parseCli parses history with explicit limit" {
@@ -707,7 +618,7 @@ test "ops read commands render persisted state through runtime read surface" {
         std.testing.allocator.free(members);
     }
 
-    const events = try runtime_read_mod.readRecentRoomHistory(&store, std.testing.allocator, "!alpha:hs", 10);
+    const events = try runtime_read_mod.readNormalizedRoomHistory(&store, std.testing.allocator, "!alpha:hs", 10);
     defer {
         for (events) |*event| event.deinit(std.testing.allocator);
         std.testing.allocator.free(events);
@@ -717,17 +628,213 @@ test "ops read commands render persisted state through runtime read surface" {
     defer buffer.deinit(std.testing.allocator);
     {
         const writer = buffer.writer(std.testing.allocator);
-        try writeJoinedRooms(writer, rooms);
-        try writeRoomMembers(writer, members);
-        try writeRoomHistory(writer, events);
+        try ops_render_mod.renderRoomSummaries(writer, rooms, .text);
+        try ops_render_mod.renderMemberSummaries(writer, members, .text);
+        try ops_render_mod.renderHistoryEvents(writer, events, .text);
     }
 
     const expected =
         "!alpha:hs\tAlpha\tm.megolm.v1.aes-sha2\n" ++
         "!beta:hs\n" ++
         "@alice:hs\tjoin\tAlice\n" ++
-        "100\t$ev1\t@alice:hs\t{\"body\":\"hello\"}\n";
+        "100\t$ev1\t@alice:hs\thello\n";
     try std.testing.expectEqualStrings(expected, buffer.items);
+}
+
+test "ops rooms json renders normalized room summaries" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+    try store.upsertRoom("!alpha:hs", "Alpha", "m.megolm.v1.aes-sha2");
+    try store.upsertRoom("!beta:hs", null, null);
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(std.testing.allocator, &.{ "rooms", "--json" }, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+
+    try std.testing.expectEqualStrings(
+        "[{\"room_id\":\"!alpha:hs\",\"name\":\"Alpha\",\"encryption_algorithm\":\"m.megolm.v1.aes-sha2\"},{\"room_id\":\"!beta:hs\",\"name\":null,\"encryption_algorithm\":null}]\n",
+        stdout_buf.items,
+    );
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "ops history json renders decrypted-first event content" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+    try store.insertRoomEvent(
+        "$ev1",
+        "!alpha:hs",
+        "@alice:hs",
+        "m.room.encrypted",
+        "{\"ciphertext\":\"encrypted\"}",
+        "{\"body\":\"hello\",\"msgtype\":\"m.text\"}",
+        100,
+    );
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(std.testing.allocator, &.{ "history", "!alpha:hs", "--json" }, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+
+    try std.testing.expectEqualStrings(
+        "{\"room_id\":\"!alpha:hs\",\"event_id\":\"$ev1\",\"sender\":\"@alice:hs\",\"event_type\":\"m.room.encrypted\",\"origin_server_ts\":100,\"body\":\"hello\",\"message_type\":\"m.text\",\"is_encrypted\":true,\"is_decrypted\":true,\"raw_content_json\":\"{\\\"ciphertext\\\":\\\"encrypted\\\"}\",\"normalized_content_json\":\"{\\\"body\\\":\\\"hello\\\",\\\"msgtype\\\":\\\"m.text\\\"}\"}\n",
+        stdout_buf.items,
+    );
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "ops runtime status json renders consolidated runtime state" {
+    const status = ops_models_mod.buildRuntimeStatus(
+        .{
+            .sync_token = try std.testing.allocator.dupe(u8, "s-sync-status"),
+            .last_successful_sync_at_ms = 1_000,
+            .freshness_age_ms = 500,
+        },
+        .{
+            .state = .ready,
+            .freshness_state = .fresh,
+            .health = .{
+                .state = .healthy,
+                .last_sync_success_at = 1_000,
+                .last_sync_failure_at = null,
+                .consecutive_sync_failures = 0,
+                .failure_error_name = null,
+                .failure_error_message = null,
+            },
+        },
+    );
+    defer status.deinit(std.testing.allocator);
+
+    var buffer: std.ArrayListUnmanaged(u8) = .empty;
+    defer buffer.deinit(std.testing.allocator);
+    const writer = buffer.writer(std.testing.allocator);
+    try ops_render_mod.renderRuntimeStatus(writer, status, .json);
+
+    try std.testing.expectEqualStrings(
+        "{\"sync_status\":{\"sync_token\":\"s-sync-status\",\"last_successful_sync_at_ms\":1000,\"freshness_age_ms\":500},\"readiness\":{\"state\":\"ready\",\"freshness_state\":\"fresh\",\"health\":{\"state\":\"healthy\",\"last_sync_success_at\":1000,\"last_sync_failure_at\":null,\"consecutive_sync_failures\":0,\"failure_error_name\":null,\"failure_error_message\":null}}}\n",
+        buffer.items,
+    );
 }
 
 test "ops sync-status command renders persisted sync freshness without matrix transport" {
