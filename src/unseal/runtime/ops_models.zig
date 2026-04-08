@@ -132,6 +132,267 @@ pub fn buildMemberSummary(
     };
 }
 
+pub const DeviceSummary = struct {
+    user_id: []u8,
+    device_id: []u8,
+    identity_key: []u8,
+    signing_key: []u8,
+    verified: bool,
+    is_current_device: bool,
+
+    pub fn deinit(self: DeviceSummary, allocator: std.mem.Allocator) void {
+        allocator.free(self.user_id);
+        allocator.free(self.device_id);
+        allocator.free(self.identity_key);
+        allocator.free(self.signing_key);
+    }
+};
+
+pub const DeviceSummaryInput = struct {
+    user_id: []const u8,
+    device_id: []const u8,
+    identity_key: []const u8,
+    signing_key: []const u8,
+    verified: bool,
+    is_current_device: bool,
+};
+
+pub fn buildDeviceSummary(
+    allocator: std.mem.Allocator,
+    input: DeviceSummaryInput,
+) !DeviceSummary {
+    const user_id = try allocator.dupe(u8, input.user_id);
+    errdefer allocator.free(user_id);
+    const device_id = try allocator.dupe(u8, input.device_id);
+    errdefer allocator.free(device_id);
+    const identity_key = try allocator.dupe(u8, input.identity_key);
+    errdefer allocator.free(identity_key);
+    const signing_key = try allocator.dupe(u8, input.signing_key);
+    errdefer allocator.free(signing_key);
+    return .{
+        .user_id = user_id,
+        .device_id = device_id,
+        .identity_key = identity_key,
+        .signing_key = signing_key,
+        .verified = input.verified,
+        .is_current_device = input.is_current_device,
+    };
+}
+
+pub const ToDeviceSummary = struct {
+    event_type: []u8,
+    inner_type: ?[]u8,
+    sender: []u8,
+    has_decrypted_payload: bool,
+    sync_batch: ?[]u8,
+    transaction_id: ?[]u8,
+
+    pub fn deinit(self: ToDeviceSummary, allocator: std.mem.Allocator) void {
+        allocator.free(self.event_type);
+        if (self.inner_type) |value| allocator.free(value);
+        allocator.free(self.sender);
+        if (self.sync_batch) |value| allocator.free(value);
+        if (self.transaction_id) |value| allocator.free(value);
+    }
+};
+
+pub const ToDeviceSummaryInput = struct {
+    event_type: []const u8,
+    inner_type: ?[]const u8,
+    sender: []const u8,
+    has_decrypted_payload: bool,
+    sync_batch: ?[]const u8,
+    transaction_id: ?[]const u8,
+};
+
+pub fn buildToDeviceSummary(
+    allocator: std.mem.Allocator,
+    input: ToDeviceSummaryInput,
+) !ToDeviceSummary {
+    const event_type = try allocator.dupe(u8, input.event_type);
+    errdefer allocator.free(event_type);
+    const inner_type = if (input.inner_type) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (inner_type) |value| allocator.free(value);
+    const sender = try allocator.dupe(u8, input.sender);
+    errdefer allocator.free(sender);
+    const sync_batch = if (input.sync_batch) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (sync_batch) |value| allocator.free(value);
+    const transaction_id = if (input.transaction_id) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (transaction_id) |value| allocator.free(value);
+
+    return .{
+        .event_type = event_type,
+        .inner_type = inner_type,
+        .sender = sender,
+        .has_decrypted_payload = input.has_decrypted_payload,
+        .sync_batch = sync_batch,
+        .transaction_id = transaction_id,
+    };
+}
+
+pub const RoomStateSummary = struct {
+    room_id: []u8,
+    event_type: []u8,
+    state_key: []u8,
+    content_json: []u8,
+
+    pub fn deinit(self: RoomStateSummary, allocator: std.mem.Allocator) void {
+        allocator.free(self.room_id);
+        allocator.free(self.event_type);
+        allocator.free(self.state_key);
+        allocator.free(self.content_json);
+    }
+};
+
+pub const RoomStateSummaryInput = struct {
+    room_id: []const u8,
+    event_type: []const u8,
+    state_key: []const u8,
+    content_json: []const u8,
+};
+
+pub fn buildRoomStateSummary(
+    allocator: std.mem.Allocator,
+    input: RoomStateSummaryInput,
+) !RoomStateSummary {
+    const room_id = try allocator.dupe(u8, input.room_id);
+    errdefer allocator.free(room_id);
+    const event_type = try allocator.dupe(u8, input.event_type);
+    errdefer allocator.free(event_type);
+    const state_key = try allocator.dupe(u8, input.state_key);
+    errdefer allocator.free(state_key);
+    const content_json = try allocator.dupe(u8, input.content_json);
+    errdefer allocator.free(content_json);
+
+    return .{
+        .room_id = room_id,
+        .event_type = event_type,
+        .state_key = state_key,
+        .content_json = content_json,
+    };
+}
+
+pub const VerificationStatus = struct {
+    current_device_is_cross_signed: bool,
+    ssss_default_key_present: bool,
+    recovery_key_path_available: bool,
+    last_verification_method: ?[]u8,
+    last_verified_at_ms: ?i64,
+
+    pub fn deinit(self: VerificationStatus, allocator: std.mem.Allocator) void {
+        if (self.last_verification_method) |value| allocator.free(value);
+    }
+};
+
+pub const VerificationStatusInput = struct {
+    current_device_is_cross_signed: bool,
+    ssss_default_key_present: bool,
+    recovery_key_path_available: bool,
+    last_verification_method: ?[]const u8,
+    last_verified_at_ms: ?i64,
+};
+
+pub fn buildVerificationStatus(
+    allocator: std.mem.Allocator,
+    input: VerificationStatusInput,
+) !VerificationStatus {
+    const last_verification_method = if (input.last_verification_method) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (last_verification_method) |value| allocator.free(value);
+
+    return .{
+        .current_device_is_cross_signed = input.current_device_is_cross_signed,
+        .ssss_default_key_present = input.ssss_default_key_present,
+        .recovery_key_path_available = input.recovery_key_path_available,
+        .last_verification_method = last_verification_method,
+        .last_verified_at_ms = input.last_verified_at_ms,
+    };
+}
+
+pub const MatrixRuntimeDeviceKeyRefreshFailureStatus = struct {
+    last_failed_at_ms: ?i64,
+    user_id: ?[]u8,
+    error_name: ?[]u8,
+    error_message: ?[]u8,
+
+    pub fn deinit(self: MatrixRuntimeDeviceKeyRefreshFailureStatus, allocator: std.mem.Allocator) void {
+        if (self.user_id) |value| allocator.free(value);
+        if (self.error_name) |value| allocator.free(value);
+        if (self.error_message) |value| allocator.free(value);
+    }
+};
+
+pub const MatrixRuntimeDeviceKeyRefreshFailureStatusInput = struct {
+    last_failed_at_ms: ?i64,
+    user_id: ?[]const u8,
+    error_name: ?[]const u8,
+    error_message: ?[]const u8,
+};
+
+pub fn buildMatrixRuntimeDeviceKeyRefreshFailureStatus(
+    allocator: std.mem.Allocator,
+    input: MatrixRuntimeDeviceKeyRefreshFailureStatusInput,
+) !MatrixRuntimeDeviceKeyRefreshFailureStatus {
+    const user_id = if (input.user_id) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (user_id) |value| allocator.free(value);
+    const error_name = if (input.error_name) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (error_name) |value| allocator.free(value);
+    const error_message = if (input.error_message) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (error_message) |value| allocator.free(value);
+
+    return .{
+        .last_failed_at_ms = input.last_failed_at_ms,
+        .user_id = user_id,
+        .error_name = error_name,
+        .error_message = error_message,
+    };
+}
+
+pub const MatrixRuntimeRoomKeyActivityStatus = struct {
+    last_import_at_ms: ?i64,
+    last_request_at_ms: ?i64,
+    last_withheld_at_ms: ?i64,
+
+    pub fn deinit(self: MatrixRuntimeRoomKeyActivityStatus, allocator: std.mem.Allocator) void {
+        _ = self;
+        _ = allocator;
+    }
+};
+
+pub const MatrixRuntimeOperatorStatus = struct {
+    verification_status: VerificationStatus,
+    pending_undecryptable_room_events: u32,
+    pending_to_device_key_events: u32,
+    device_key_refresh_failure: MatrixRuntimeDeviceKeyRefreshFailureStatus,
+    room_key_activity: MatrixRuntimeRoomKeyActivityStatus,
+
+    pub fn deinit(self: MatrixRuntimeOperatorStatus, allocator: std.mem.Allocator) void {
+        self.verification_status.deinit(allocator);
+        self.device_key_refresh_failure.deinit(allocator);
+        self.room_key_activity.deinit(allocator);
+    }
+};
+
 pub const HistoryEvent = struct {
     event_order: i64 = 0,
     room_id: []u8,
@@ -219,20 +480,24 @@ pub fn buildHistoryEvent(
 pub const RuntimeStatus = struct {
     sync_status: SyncStatus,
     readiness: MatrixRuntimeReadiness,
+    operator_status: MatrixRuntimeOperatorStatus,
 
     pub fn deinit(self: RuntimeStatus, allocator: std.mem.Allocator) void {
         self.sync_status.deinit(allocator);
         self.readiness.deinit(allocator);
+        self.operator_status.deinit(allocator);
     }
 };
 
 pub fn buildRuntimeStatus(
     sync_status: SyncStatus,
     readiness: MatrixRuntimeReadiness,
+    operator_status: MatrixRuntimeOperatorStatus,
 ) RuntimeStatus {
     return .{
         .sync_status = sync_status,
         .readiness = readiness,
+        .operator_status = operator_status,
     };
 }
 

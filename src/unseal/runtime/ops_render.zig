@@ -40,6 +40,58 @@ fn renderMemberSummaryText(writer: anytype, member: ops_models_mod.MemberSummary
     try writer.writeByte('\n');
 }
 
+fn renderDeviceSummaryText(writer: anytype, device: ops_models_mod.DeviceSummary) !void {
+    try writer.print("{s}\t{s}\t{s}\t{s}\t{}\t{}\n", .{
+        device.user_id,
+        device.device_id,
+        device.identity_key,
+        device.signing_key,
+        device.verified,
+        device.is_current_device,
+    });
+}
+
+fn renderVerificationStatusText(writer: anytype, status: ops_models_mod.VerificationStatus) !void {
+    try writer.print("current_device_is_cross_signed\t{}\n", .{status.current_device_is_cross_signed});
+    try writer.print("ssss_default_key_present\t{}\n", .{status.ssss_default_key_present});
+    try writer.print("recovery_key_path_available\t{}\n", .{status.recovery_key_path_available});
+    if (status.last_verification_method) |value| {
+        try writer.print("last_verification_method\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("last_verification_method\t<none>\n");
+    }
+    if (status.last_verified_at_ms) |value| {
+        try writer.print("last_verified_at_ms\t{d}\n", .{value});
+    } else {
+        try writer.writeAll("last_verified_at_ms\t<never>\n");
+    }
+}
+
+fn renderToDeviceSummaryText(writer: anytype, row: ops_models_mod.ToDeviceSummary) !void {
+    try writer.print("{s}\t", .{row.event_type});
+    if (row.inner_type) |value| {
+        try writer.print("{s}\t", .{value});
+    } else {
+        try writer.writeAll("<none>\t");
+    }
+    try writer.print("{s}\t{}\t", .{ row.sender, row.has_decrypted_payload });
+    if (row.sync_batch) |value| {
+        try writer.print("{s}\t", .{value});
+    } else {
+        try writer.writeAll("<none>\t");
+    }
+    if (row.transaction_id) |value| {
+        try writer.print("{s}", .{value});
+    } else {
+        try writer.writeAll("<none>");
+    }
+    try writer.writeByte('\n');
+}
+
+fn renderRoomStateSummaryText(writer: anytype, row: ops_models_mod.RoomStateSummary) !void {
+    try writer.print("{s}\t{s}\t{s}\t{s}\n", .{ row.room_id, row.event_type, row.state_key, row.content_json });
+}
+
 fn historyEventTextPayload(event: ops_models_mod.HistoryEvent) []const u8 {
     if (event.body) |body| return body;
     if (event.is_encrypted and !event.is_decrypted) return "encrypted message (not decrypted)";
@@ -157,9 +209,77 @@ fn renderRuntimeReadinessText(writer: anytype, readiness: ops_models_mod.MatrixR
     try writer.print("consecutive_sync_failures: {d}\n", .{readiness.health.consecutive_sync_failures});
 }
 
+fn renderMatrixRuntimeDeviceKeyRefreshFailureText(
+    writer: anytype,
+    failure: ops_models_mod.MatrixRuntimeDeviceKeyRefreshFailureStatus,
+) !void {
+    if (failure.last_failed_at_ms) |value| {
+        try writer.print("device_key_refresh_failure.last_failed_at_ms\t{d}\n", .{value});
+    } else {
+        try writer.writeAll("device_key_refresh_failure.last_failed_at_ms\t<never>\n");
+    }
+    if (failure.user_id) |value| {
+        try writer.print("device_key_refresh_failure.user_id\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("device_key_refresh_failure.user_id\t<none>\n");
+    }
+    if (failure.error_name) |value| {
+        try writer.print("device_key_refresh_failure.error_name\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("device_key_refresh_failure.error_name\t<none>\n");
+    }
+    if (failure.error_message) |value| {
+        try writer.print("device_key_refresh_failure.error_message\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("device_key_refresh_failure.error_message\t<none>\n");
+    }
+}
+
+fn renderMatrixRuntimeRoomKeyActivityText(
+    writer: anytype,
+    activity: ops_models_mod.MatrixRuntimeRoomKeyActivityStatus,
+) !void {
+    if (activity.last_import_at_ms) |value| {
+        try writer.print("room_key_activity.last_import_at_ms\t{d}\n", .{value});
+    } else {
+        try writer.writeAll("room_key_activity.last_import_at_ms\t<never>\n");
+    }
+    if (activity.last_request_at_ms) |value| {
+        try writer.print("room_key_activity.last_request_at_ms\t{d}\n", .{value});
+    } else {
+        try writer.writeAll("room_key_activity.last_request_at_ms\t<never>\n");
+    }
+    if (activity.last_withheld_at_ms) |value| {
+        try writer.print("room_key_activity.last_withheld_at_ms\t{d}\n", .{value});
+    } else {
+        try writer.writeAll("room_key_activity.last_withheld_at_ms\t<never>\n");
+    }
+}
+
+fn renderRuntimeOperatorStatusText(writer: anytype, status: ops_models_mod.MatrixRuntimeOperatorStatus) !void {
+    try writer.print("verification_status.current_device_is_cross_signed\t{}\n", .{status.verification_status.current_device_is_cross_signed});
+    try writer.print("verification_status.ssss_default_key_present\t{}\n", .{status.verification_status.ssss_default_key_present});
+    try writer.print("verification_status.recovery_key_path_available\t{}\n", .{status.verification_status.recovery_key_path_available});
+    if (status.verification_status.last_verification_method) |value| {
+        try writer.print("verification_status.last_verification_method\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("verification_status.last_verification_method\t<none>\n");
+    }
+    if (status.verification_status.last_verified_at_ms) |value| {
+        try writer.print("verification_status.last_verified_at_ms\t{d}\n", .{value});
+    } else {
+        try writer.writeAll("verification_status.last_verified_at_ms\t<never>\n");
+    }
+    try writer.print("pending_undecryptable_room_events\t{d}\n", .{status.pending_undecryptable_room_events});
+    try writer.print("pending_to_device_key_events\t{d}\n", .{status.pending_to_device_key_events});
+    try renderMatrixRuntimeDeviceKeyRefreshFailureText(writer, status.device_key_refresh_failure);
+    try renderMatrixRuntimeRoomKeyActivityText(writer, status.room_key_activity);
+}
+
 fn renderRuntimeStatusText(writer: anytype, status: ops_models_mod.RuntimeStatus) !void {
     try renderSyncStatusText(writer, status.sync_status);
     try renderRuntimeReadinessText(writer, status.readiness);
+    try renderRuntimeOperatorStatusText(writer, status.operator_status);
 }
 
 fn renderRoomSummaryJson(writer: anytype, room: ops_models_mod.RoomSummary) !void {
@@ -181,6 +301,68 @@ fn renderMemberSummaryJson(writer: anytype, member: ops_models_mod.MemberSummary
     try writeJsonString(writer, member.membership);
     try writer.writeAll(",\"display_name\":");
     try writeJsonOptionalString(writer, member.display_name);
+    try writer.writeByte('}');
+}
+
+fn renderDeviceSummaryJson(writer: anytype, device: ops_models_mod.DeviceSummary) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"user_id\":");
+    try writeJsonString(writer, device.user_id);
+    try writer.writeAll(",\"device_id\":");
+    try writeJsonString(writer, device.device_id);
+    try writer.writeAll(",\"identity_key\":");
+    try writeJsonString(writer, device.identity_key);
+    try writer.writeAll(",\"signing_key\":");
+    try writeJsonString(writer, device.signing_key);
+    try writer.writeAll(",\"verified\":");
+    try writer.print("{}", .{device.verified});
+    try writer.writeAll(",\"is_current_device\":");
+    try writer.print("{}", .{device.is_current_device});
+    try writer.writeByte('}');
+}
+
+fn renderVerificationStatusJson(writer: anytype, status: ops_models_mod.VerificationStatus) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"current_device_is_cross_signed\":");
+    try writer.print("{}", .{status.current_device_is_cross_signed});
+    try writer.writeAll(",\"ssss_default_key_present\":");
+    try writer.print("{}", .{status.ssss_default_key_present});
+    try writer.writeAll(",\"recovery_key_path_available\":");
+    try writer.print("{}", .{status.recovery_key_path_available});
+    try writer.writeAll(",\"last_verification_method\":");
+    try writeJsonOptionalString(writer, status.last_verification_method);
+    try writer.writeAll(",\"last_verified_at_ms\":");
+    try writeJsonOptionalI64(writer, status.last_verified_at_ms);
+    try writer.writeByte('}');
+}
+
+fn renderToDeviceSummaryJson(writer: anytype, row: ops_models_mod.ToDeviceSummary) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"event_type\":");
+    try writeJsonString(writer, row.event_type);
+    try writer.writeAll(",\"inner_type\":");
+    try writeJsonOptionalString(writer, row.inner_type);
+    try writer.writeAll(",\"sender\":");
+    try writeJsonString(writer, row.sender);
+    try writer.writeAll(",\"has_decrypted_payload\":");
+    try writer.print("{}", .{row.has_decrypted_payload});
+    try writer.writeAll(",\"sync_batch\":");
+    try writeJsonOptionalString(writer, row.sync_batch);
+    try writer.writeAll(",\"transaction_id\":");
+    try writeJsonOptionalString(writer, row.transaction_id);
+    try writer.writeByte('}');
+}
+
+fn renderRoomStateSummaryJson(writer: anytype, row: ops_models_mod.RoomStateSummary) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"room_id\":");
+    try writeJsonString(writer, row.room_id);
+    try writer.writeAll(",\"event_type\":");
+    try writeJsonString(writer, row.event_type);
+    try writer.writeAll(",\"state_key\":");
+    try writeJsonString(writer, row.state_key);
+    try writer.writeAll(",\"content_json\":");
+    try writeJsonString(writer, row.content_json);
     try writer.writeByte('}');
 }
 
@@ -263,12 +445,59 @@ fn renderRuntimeReadinessJson(writer: anytype, readiness: ops_models_mod.MatrixR
     try writer.writeByte('}');
 }
 
+fn renderMatrixRuntimeDeviceKeyRefreshFailureJson(
+    writer: anytype,
+    failure: ops_models_mod.MatrixRuntimeDeviceKeyRefreshFailureStatus,
+) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"last_failed_at_ms\":");
+    try writeJsonOptionalI64(writer, failure.last_failed_at_ms);
+    try writer.writeAll(",\"user_id\":");
+    try writeJsonOptionalString(writer, failure.user_id);
+    try writer.writeAll(",\"error_name\":");
+    try writeJsonOptionalString(writer, failure.error_name);
+    try writer.writeAll(",\"error_message\":");
+    try writeJsonOptionalString(writer, failure.error_message);
+    try writer.writeByte('}');
+}
+
+fn renderMatrixRuntimeRoomKeyActivityJson(
+    writer: anytype,
+    activity: ops_models_mod.MatrixRuntimeRoomKeyActivityStatus,
+) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"last_import_at_ms\":");
+    try writeJsonOptionalI64(writer, activity.last_import_at_ms);
+    try writer.writeAll(",\"last_request_at_ms\":");
+    try writeJsonOptionalI64(writer, activity.last_request_at_ms);
+    try writer.writeAll(",\"last_withheld_at_ms\":");
+    try writeJsonOptionalI64(writer, activity.last_withheld_at_ms);
+    try writer.writeByte('}');
+}
+
+fn renderRuntimeOperatorStatusJson(writer: anytype, status: ops_models_mod.MatrixRuntimeOperatorStatus) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"verification_status\":");
+    try renderVerificationStatusJson(writer, status.verification_status);
+    try writer.writeAll(",\"pending_undecryptable_room_events\":");
+    try writer.print("{d}", .{status.pending_undecryptable_room_events});
+    try writer.writeAll(",\"pending_to_device_key_events\":");
+    try writer.print("{d}", .{status.pending_to_device_key_events});
+    try writer.writeAll(",\"device_key_refresh_failure\":");
+    try renderMatrixRuntimeDeviceKeyRefreshFailureJson(writer, status.device_key_refresh_failure);
+    try writer.writeAll(",\"room_key_activity\":");
+    try renderMatrixRuntimeRoomKeyActivityJson(writer, status.room_key_activity);
+    try writer.writeByte('}');
+}
+
 fn renderRuntimeStatusJson(writer: anytype, status: ops_models_mod.RuntimeStatus) !void {
     try writer.writeByte('{');
     try writer.writeAll("\"sync_status\":");
     try renderSyncStatusJson(writer, status.sync_status);
     try writer.writeAll(",\"readiness\":");
     try renderRuntimeReadinessJson(writer, status.readiness);
+    try writer.writeAll(",\"operator_status\":");
+    try renderRuntimeOperatorStatusJson(writer, status.operator_status);
     try writer.writeByte('}');
 }
 
@@ -295,6 +524,61 @@ pub fn renderMemberSummaries(writer: anytype, members: []const ops_models_mod.Me
             for (members, 0..) |member, index| {
                 if (index != 0) try writer.writeByte(',');
                 try renderMemberSummaryJson(writer, member);
+            }
+            try writer.writeByte(']');
+            try writer.writeByte('\n');
+        },
+    }
+}
+
+pub fn renderDeviceSummaries(writer: anytype, devices: []const ops_models_mod.DeviceSummary, mode: OutputMode) !void {
+    switch (mode) {
+        .text => for (devices) |device| try renderDeviceSummaryText(writer, device),
+        .json => {
+            try writer.writeByte('[');
+            for (devices, 0..) |device, index| {
+                if (index != 0) try writer.writeByte(',');
+                try renderDeviceSummaryJson(writer, device);
+            }
+            try writer.writeByte(']');
+            try writer.writeByte('\n');
+        },
+    }
+}
+
+pub fn renderVerificationStatus(writer: anytype, status: ops_models_mod.VerificationStatus, mode: OutputMode) !void {
+    switch (mode) {
+        .text => try renderVerificationStatusText(writer, status),
+        .json => {
+            try renderVerificationStatusJson(writer, status);
+            try writer.writeByte('\n');
+        },
+    }
+}
+
+pub fn renderToDeviceSummaries(writer: anytype, rows: []const ops_models_mod.ToDeviceSummary, mode: OutputMode) !void {
+    switch (mode) {
+        .text => for (rows) |row| try renderToDeviceSummaryText(writer, row),
+        .json => {
+            try writer.writeByte('[');
+            for (rows, 0..) |row, index| {
+                if (index != 0) try writer.writeByte(',');
+                try renderToDeviceSummaryJson(writer, row);
+            }
+            try writer.writeByte(']');
+            try writer.writeByte('\n');
+        },
+    }
+}
+
+pub fn renderRoomStateSummaries(writer: anytype, rows: []const ops_models_mod.RoomStateSummary, mode: OutputMode) !void {
+    switch (mode) {
+        .text => for (rows) |row| try renderRoomStateSummaryText(writer, row),
+        .json => {
+            try writer.writeByte('[');
+            for (rows, 0..) |row, index| {
+                if (index != 0) try writer.writeByte(',');
+                try renderRoomStateSummaryJson(writer, row);
             }
             try writer.writeByte(']');
             try writer.writeByte('\n');
@@ -381,4 +665,197 @@ test "renderHistoryEvents text hides undecrypted encrypted payloads" {
 
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "encrypted message (not decrypted)") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"ciphertext\":\"secret\"") == null);
+}
+
+test "renderDeviceSummaries text and json render normalized device rows" {
+    const device_a = try ops_models_mod.buildDeviceSummary(std.testing.allocator, .{
+        .user_id = "@alice:hs",
+        .device_id = "DEV_A",
+        .identity_key = "curve-a",
+        .signing_key = "sign-a",
+        .verified = true,
+        .is_current_device = true,
+    });
+    defer device_a.deinit(std.testing.allocator);
+
+    const device_b = try ops_models_mod.buildDeviceSummary(std.testing.allocator, .{
+        .user_id = "@alice:hs",
+        .device_id = "DEV_B",
+        .identity_key = "curve-b",
+        .signing_key = "sign-b",
+        .verified = false,
+        .is_current_device = false,
+    });
+    defer device_b.deinit(std.testing.allocator);
+
+    var text_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_buf.deinit(std.testing.allocator);
+    try renderDeviceSummaries(text_buf.writer(std.testing.allocator), &.{ device_a, device_b }, .text);
+    try std.testing.expectEqualStrings(
+        "@alice:hs\tDEV_A\tcurve-a\tsign-a\ttrue\ttrue\n" ++
+        "@alice:hs\tDEV_B\tcurve-b\tsign-b\tfalse\tfalse\n",
+        text_buf.items,
+    );
+
+    var json_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer json_buf.deinit(std.testing.allocator);
+    try renderDeviceSummaries(json_buf.writer(std.testing.allocator), &.{ device_a, device_b }, .json);
+    try std.testing.expectEqualStrings(
+        "[{\"user_id\":\"@alice:hs\",\"device_id\":\"DEV_A\",\"identity_key\":\"curve-a\",\"signing_key\":\"sign-a\",\"verified\":true,\"is_current_device\":true},{\"user_id\":\"@alice:hs\",\"device_id\":\"DEV_B\",\"identity_key\":\"curve-b\",\"signing_key\":\"sign-b\",\"verified\":false,\"is_current_device\":false}]\n",
+        json_buf.items,
+    );
+}
+
+test "renderVerificationStatus text and json render local markers" {
+    const status = try ops_models_mod.buildVerificationStatus(std.testing.allocator, .{
+        .current_device_is_cross_signed = true,
+        .ssss_default_key_present = true,
+        .recovery_key_path_available = false,
+        .last_verification_method = "recovery_key",
+        .last_verified_at_ms = 1_234_567,
+    });
+    defer status.deinit(std.testing.allocator);
+
+    var text_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_buf.deinit(std.testing.allocator);
+    try renderVerificationStatus(text_buf.writer(std.testing.allocator), status, .text);
+    try std.testing.expectEqualStrings(
+        "current_device_is_cross_signed\ttrue\n" ++
+        "ssss_default_key_present\ttrue\n" ++
+        "recovery_key_path_available\tfalse\n" ++
+        "last_verification_method\trecovery_key\n" ++
+        "last_verified_at_ms\t1234567\n",
+        text_buf.items,
+    );
+
+    var json_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer json_buf.deinit(std.testing.allocator);
+    try renderVerificationStatus(json_buf.writer(std.testing.allocator), status, .json);
+    try std.testing.expectEqualStrings(
+        "{\"current_device_is_cross_signed\":true,\"ssss_default_key_present\":true,\"recovery_key_path_available\":false,\"last_verification_method\":\"recovery_key\",\"last_verified_at_ms\":1234567}\n",
+        json_buf.items,
+    );
+}
+
+test "renderRuntimeStatus text and json render operator markers" {
+    const verification_status = try ops_models_mod.buildVerificationStatus(std.testing.allocator, .{
+        .current_device_is_cross_signed = true,
+        .ssss_default_key_present = true,
+        .recovery_key_path_available = false,
+        .last_verification_method = "recovery_key",
+        .last_verified_at_ms = 1_234_567,
+    });
+    errdefer verification_status.deinit(std.testing.allocator);
+
+    const failure_status = try ops_models_mod.buildMatrixRuntimeDeviceKeyRefreshFailureStatus(std.testing.allocator, .{
+        .last_failed_at_ms = 9_876_543,
+        .user_id = "@alice:hs",
+        .error_name = "TestRefreshFailure",
+        .error_message = "refreshDeviceKeysForUser failed",
+    });
+    errdefer failure_status.deinit(std.testing.allocator);
+
+    const sync_token = try std.testing.allocator.dupe(u8, "s-sync-status");
+    errdefer std.testing.allocator.free(sync_token);
+
+    const status = ops_models_mod.buildRuntimeStatus(
+        .{
+            .sync_token = sync_token,
+            .last_successful_sync_at_ms = 1_000,
+            .freshness_age_ms = 500,
+        },
+        .{
+            .state = .ready,
+            .freshness_state = .fresh,
+            .health = .{
+                .state = .healthy,
+                .last_sync_success_at = 1_000,
+                .last_sync_failure_at = null,
+                .consecutive_sync_failures = 0,
+                .failure_error_name = null,
+                .failure_error_message = null,
+            },
+        },
+        .{
+            .verification_status = verification_status,
+            .pending_undecryptable_room_events = 2,
+            .pending_to_device_key_events = 1,
+            .device_key_refresh_failure = failure_status,
+            .room_key_activity = .{
+                .last_import_at_ms = 111,
+                .last_request_at_ms = 222,
+                .last_withheld_at_ms = 333,
+            },
+        },
+    );
+    defer status.deinit(std.testing.allocator);
+
+    var text_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_buf.deinit(std.testing.allocator);
+    try renderRuntimeStatus(text_buf.writer(std.testing.allocator), status, .text);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "verification_status.current_device_is_cross_signed\ttrue\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "pending_undecryptable_room_events\t2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "device_key_refresh_failure.user_id\t@alice:hs\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "room_key_activity.last_withheld_at_ms\t333\n") != null);
+
+    var json_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer json_buf.deinit(std.testing.allocator);
+    try renderRuntimeStatus(json_buf.writer(std.testing.allocator), status, .json);
+    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"operator_status\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"pending_undecryptable_room_events\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"user_id\":\"@alice:hs\"") != null);
+}
+
+test "renderToDeviceSummaries text and json render normalized inbox rows" {
+    const row = try ops_models_mod.buildToDeviceSummary(std.testing.allocator, .{
+        .event_type = "m.key.verification.key",
+        .inner_type = "m.room_key",
+        .sender = "@alice:hs",
+        .has_decrypted_payload = true,
+        .sync_batch = "sync-1",
+        .transaction_id = "txn-1",
+    });
+    defer row.deinit(std.testing.allocator);
+
+    var text_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_buf.deinit(std.testing.allocator);
+    try renderToDeviceSummaries(text_buf.writer(std.testing.allocator), &.{row}, .text);
+    try std.testing.expectEqualStrings(
+        "m.key.verification.key\tm.room_key\t@alice:hs\ttrue\tsync-1\ttxn-1\n",
+        text_buf.items,
+    );
+
+    var json_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer json_buf.deinit(std.testing.allocator);
+    try renderToDeviceSummaries(json_buf.writer(std.testing.allocator), &.{row}, .json);
+    try std.testing.expectEqualStrings(
+        "[{\"event_type\":\"m.key.verification.key\",\"inner_type\":\"m.room_key\",\"sender\":\"@alice:hs\",\"has_decrypted_payload\":true,\"sync_batch\":\"sync-1\",\"transaction_id\":\"txn-1\"}]\n",
+        json_buf.items,
+    );
+}
+
+test "renderRoomStateSummaries text and json render normalized room state rows" {
+    const row = try ops_models_mod.buildRoomStateSummary(std.testing.allocator, .{
+        .room_id = "!ops:hs",
+        .event_type = "m.room.encryption",
+        .state_key = "",
+        .content_json = "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}",
+    });
+    defer row.deinit(std.testing.allocator);
+
+    var text_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_buf.deinit(std.testing.allocator);
+    try renderRoomStateSummaries(text_buf.writer(std.testing.allocator), &.{row}, .text);
+    try std.testing.expectEqualStrings(
+        "!ops:hs\tm.room.encryption\t\t{\"algorithm\":\"m.megolm.v1.aes-sha2\"}\n",
+        text_buf.items,
+    );
+
+    var json_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer json_buf.deinit(std.testing.allocator);
+    try renderRoomStateSummaries(json_buf.writer(std.testing.allocator), &.{row}, .json);
+    try std.testing.expectEqualStrings(
+        "[{\"room_id\":\"!ops:hs\",\"event_type\":\"m.room.encryption\",\"state_key\":\"\",\"content_json\":\"{\\\"algorithm\\\":\\\"m.megolm.v1.aes-sha2\\\"}\"}]\n",
+        json_buf.items,
+    );
 }

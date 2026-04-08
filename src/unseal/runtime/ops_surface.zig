@@ -14,6 +14,14 @@ pub const OutputMode = ops_render_mod.OutputMode;
 pub const Command = union(enum) {
     rooms,
     runtime_status,
+    devices,
+    verification_status,
+    to_device: struct {
+        filter: store_mod.ToDeviceInboxFilter,
+    },
+    room_state: struct {
+        room_id: []const u8,
+    },
     members: struct {
         room_id: []const u8,
     },
@@ -58,6 +66,59 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
         const parsed = parseOutputModeArgs(args[1..]);
         if (parsed.args.len != 0) return error.InvalidArguments;
         return .{ .command = .runtime_status, .output_mode = parsed.output_mode };
+    }
+    if (std.mem.eql(u8, cmd, "devices")) {
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len != 0) return error.InvalidArguments;
+        return .{ .command = .devices, .output_mode = parsed.output_mode };
+    }
+    if (std.mem.eql(u8, cmd, "verification-status")) {
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len != 0) return error.InvalidArguments;
+        return .{ .command = .verification_status, .output_mode = parsed.output_mode };
+    }
+    if (std.mem.eql(u8, cmd, "to-device")) {
+        const parsed = parseOutputModeArgs(args[1..]);
+        var filter = store_mod.ToDeviceInboxFilter{};
+        var i: usize = 0;
+        while (i < parsed.args.len) {
+            const flag = parsed.args[i];
+            i += 1;
+
+            if (std.mem.eql(u8, flag, "--event-type")) {
+                if (filter.event_type != null or i >= parsed.args.len) return error.InvalidArguments;
+                filter.event_type = parsed.args[i];
+                i += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, flag, "--inner-type")) {
+                if (filter.inner_type != null or i >= parsed.args.len) return error.InvalidArguments;
+                filter.inner_type = parsed.args[i];
+                i += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, flag, "--sender")) {
+                if (filter.sender != null or i >= parsed.args.len) return error.InvalidArguments;
+                filter.sender = parsed.args[i];
+                i += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, flag, "--transaction-id")) {
+                if (filter.transaction_id != null or i >= parsed.args.len) return error.InvalidArguments;
+                filter.transaction_id = parsed.args[i];
+                i += 1;
+                continue;
+            }
+
+            return error.InvalidArguments;
+        }
+
+        return .{ .command = .{ .to_device = .{ .filter = filter } }, .output_mode = parsed.output_mode };
+    }
+    if (std.mem.eql(u8, cmd, "room-state")) {
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len != 1) return error.InvalidArguments;
+        return .{ .command = .{ .room_state = .{ .room_id = parsed.args[0] } }, .output_mode = parsed.output_mode };
     }
     if (std.mem.eql(u8, cmd, "members")) {
         const parsed = parseOutputModeArgs(args[1..]);
@@ -246,12 +307,87 @@ pub fn renderRuntimeStatusForCredentialsPath(
     try ops_render_mod.renderRuntimeStatus(writer, status, mode);
 }
 
+pub fn renderDevicesForCredentialsPath(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    writer: anytype,
+    mode: OutputMode,
+) !void {
+    var store = try openStoreForCredentials(allocator, creds_path);
+    defer store.close();
+
+    const devices = try runtime_read_mod.listKnownDevices(&store, allocator);
+    defer {
+        for (devices) |*device| device.deinit(allocator);
+        allocator.free(devices);
+    }
+
+    try ops_render_mod.renderDeviceSummaries(writer, devices, mode);
+}
+
+pub fn renderVerificationStatusForCredentialsPath(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    writer: anytype,
+    mode: OutputMode,
+) !void {
+    var store = try openStoreForCredentials(allocator, creds_path);
+    defer store.close();
+
+    const status = try runtime_read_mod.readVerificationStatus(&store, allocator);
+    defer status.deinit(allocator);
+
+    try ops_render_mod.renderVerificationStatus(writer, status, mode);
+}
+
+pub fn renderToDeviceForCredentialsPath(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    filter: store_mod.ToDeviceInboxFilter,
+    writer: anytype,
+    mode: OutputMode,
+) !void {
+    var store = try openStoreForCredentials(allocator, creds_path);
+    defer store.close();
+
+    const rows = try runtime_read_mod.listToDeviceEvents(&store, allocator, filter);
+    defer {
+        for (rows) |*row| row.deinit(allocator);
+        allocator.free(rows);
+    }
+
+    try ops_render_mod.renderToDeviceSummaries(writer, rows, mode);
+}
+
+pub fn renderRoomStateForCredentialsPath(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    room_id: []const u8,
+    writer: anytype,
+    mode: OutputMode,
+) !void {
+    var store = try openStoreForCredentials(allocator, creds_path);
+    defer store.close();
+
+    const rows = try runtime_read_mod.readRoomState(&store, allocator, room_id);
+    defer {
+        for (rows) |*row| row.deinit(allocator);
+        allocator.free(rows);
+    }
+
+    try ops_render_mod.renderRoomStateSummaries(writer, rows, mode);
+}
+
 pub fn printUsage(writer: anytype) !void {
     const out = writer;
     try out.writeAll(
         \\Usage:
         \\  unseal ops rooms [--json]
         \\  unseal ops runtime-status [--json]
+        \\  unseal ops devices [--json]
+        \\  unseal ops verification-status [--json]
+        \\  unseal ops to-device [--event-type <type>] [--inner-type <type>] [--sender <user-id>] [--transaction-id <txn>] [--json]
+        \\  unseal ops room-state <room-id> [--json]
         \\  unseal ops members <room-id> [--json]
         \\  unseal ops history <room-id> [limit] [--json]
         \\
@@ -278,6 +414,10 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
     switch (parsed.command) {
         .rooms => try renderRoomsForCredentialsPath(allocator, creds_path, out, parsed.output_mode),
         .runtime_status => try renderRuntimeStatusForCredentialsPath(allocator, creds_path, out, parsed.output_mode),
+        .devices => try renderDevicesForCredentialsPath(allocator, creds_path, out, parsed.output_mode),
+        .verification_status => try renderVerificationStatusForCredentialsPath(allocator, creds_path, out, parsed.output_mode),
+        .to_device => |to_device| try renderToDeviceForCredentialsPath(allocator, creds_path, to_device.filter, out, parsed.output_mode),
+        .room_state => |room_state| try renderRoomStateForCredentialsPath(allocator, creds_path, room_state.room_id, out, parsed.output_mode),
         .members => |members| try renderMembersForCredentialsPath(allocator, creds_path, members.room_id, out, parsed.output_mode),
         .history => |history| try renderHistoryForCredentialsPath(allocator, creds_path, history.room_id, history.limit, out, parsed.output_mode),
     }
@@ -294,6 +434,159 @@ test "ops runtime-status parser accepts json flag" {
 
 test "ops parser rejects legacy sync-status command name" {
     try std.testing.expectError(error.UnknownCommand, parseCli(&.{"sync-status"}));
+}
+
+test "ops parser accepts devices and verification-status commands" {
+    const devices = try parseCli(&.{ "devices", "--json" });
+    switch (devices.command) {
+        .devices => {},
+        else => return error.UnexpectedCommand,
+    }
+    try std.testing.expectEqual(OutputMode.json, devices.output_mode);
+
+    const verification_status = try parseCli(&.{ "verification-status" });
+    switch (verification_status.command) {
+        .verification_status => {},
+        else => return error.UnexpectedCommand,
+    }
+    try std.testing.expectEqual(OutputMode.text, verification_status.output_mode);
+
+    const to_device = try parseCli(&.{ "to-device", "--sender", "@alice:hs", "--json" });
+    switch (to_device.command) {
+        .to_device => |value| try std.testing.expectEqualStrings("@alice:hs", value.filter.sender.?),
+        else => return error.UnexpectedCommand,
+    }
+    try std.testing.expectEqual(OutputMode.json, to_device.output_mode);
+
+    const room_state = try parseCli(&.{ "room-state", "!room:hs" });
+    switch (room_state.command) {
+        .room_state => |value| try std.testing.expectEqualStrings("!room:hs", value.room_id),
+        else => return error.UnexpectedCommand,
+    }
+    try std.testing.expectEqual(OutputMode.text, room_state.output_mode);
+}
+
+test "ops devices and verification-status commands render persisted local state" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(root);
+    const home_dir = try std.fs.path.join(allocator, &.{ root, "home" });
+    defer allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ config_dir, "credentials.json" });
+    defer allocator.free(creds_path);
+    {
+        const file = try std.fs.cwd().createFile(creds_path, .{});
+        defer file.close();
+        try file.writeAll("{\"homeserver\":\"https://example.com\",\"access_token\":\"token\",\"device_id\":\"CURRENT\",\"user_id\":\"@alice:example.com\"}");
+    }
+
+    const previous_home = std.process.getEnvVarOwned(allocator, "HOME") catch null;
+    defer if (previous_home) |value| allocator.free(value);
+    const previous_home_z = if (previous_home) |value| try allocator.dupeZ(u8, value) else null;
+    defer if (previous_home_z) |value| allocator.free(value);
+    const home_dir_z = try allocator.dupeZ(u8, home_dir);
+    defer allocator.free(home_dir_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_dir_z.ptr, 1));
+    defer if (previous_home_z) |value| {
+        _ = c.setenv("HOME", value.ptr, 1);
+    } else {
+        _ = c.unsetenv("HOME");
+    };
+
+    const db_path = try matrixDbPath(allocator, "https://example.com", "@alice:example.com", "CURRENT", creds_path);
+    defer allocator.free(db_path);
+    if (std.fs.path.dirname(db_path)) |dir| try std.fs.cwd().makePath(dir);
+
+    var store = try store_mod.MatrixStore.open(allocator, db_path);
+    defer store.close();
+    try store.recordProfileScope("https://example.com", "@alice:example.com", "CURRENT");
+    try store.saveDeviceKey("@alice:example.com", "CURRENT", "curve-current", "sign-current", "{\"device_id\":\"CURRENT\"}", true);
+    try store.saveDeviceKey("@alice:example.com", "REMOTE", "curve-remote", "sign-remote", "{\"device_id\":\"REMOTE\"}", false);
+    try store.recordVerificationSuccess("@alice:example.com", "CURRENT", .{
+        .last_verified_method = "emoji",
+        .last_verified_at_ms = 1_234_567,
+        .ssss_default_key_present = true,
+        .recovery_key_path_available = false,
+    });
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(allocator);
+
+    try run(allocator, &.{ "devices", "--json" }, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+    const devices_parsed = try std.json.parseFromSlice(std.json.Value, allocator, stdout_buf.items, .{});
+    defer devices_parsed.deinit();
+    const devices_array = switch (devices_parsed.value) {
+        .array => |value| value,
+        else => return error.ExpectedJsonArray,
+    };
+    try std.testing.expectEqual(@as(usize, 2), devices_array.items.len);
+    try std.testing.expectEqualStrings("CURRENT", devices_array.items[0].object.get("device_id").?.string);
+    try std.testing.expect(devices_array.items[0].object.get("is_current_device").?.bool);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+
+    try run(allocator, &.{ "verification-status", "--json" }, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+    const status_parsed = try std.json.parseFromSlice(std.json.Value, allocator, stdout_buf.items, .{});
+    defer status_parsed.deinit();
+    const status_object = switch (status_parsed.value) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expect(status_object.get("current_device_is_cross_signed").?.bool);
+    try std.testing.expect(status_object.get("ssss_default_key_present").?.bool);
+    try std.testing.expect(!status_object.get("recovery_key_path_available").?.bool);
+    try std.testing.expectEqualStrings("emoji", status_object.get("last_verification_method").?.string);
+    try std.testing.expectEqual(@as(i64, 1_234_567), status_object.get("last_verified_at_ms").?.integer);
+
+    try store.insertToDeviceInboxEvent(.{
+        .event_type = "m.key.verification.key",
+        .inner_type = "m.room_key",
+        .sender = "@alice:example.com",
+        .content_json = "{\"ciphertext\":\"abc\"}",
+        .decrypted_json = "{\"type\":\"m.room_key\"}",
+        .sync_batch = "sync-1",
+        .sync_batch_index = 1,
+        .transaction_id = "txn-1",
+    });
+    try store.upsertRoomState("!ops:example.com", "m.room.encryption", "", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}");
+
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+    try run(allocator, &.{ "to-device", "--inner-type", "m.room_key", "--json" }, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+    const to_device_parsed = try std.json.parseFromSlice(std.json.Value, allocator, stdout_buf.items, .{});
+    defer to_device_parsed.deinit();
+    const to_device_array = switch (to_device_parsed.value) {
+        .array => |value| value,
+        else => return error.ExpectedJsonArray,
+    };
+    try std.testing.expectEqual(@as(usize, 1), to_device_array.items.len);
+    try std.testing.expectEqualStrings("m.room_key", to_device_array.items[0].object.get("inner_type").?.string);
+    try std.testing.expect(to_device_array.items[0].object.get("has_decrypted_payload").?.bool);
+
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+    try run(allocator, &.{ "room-state", "!ops:example.com", "--json" }, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+    const room_state_parsed = try std.json.parseFromSlice(std.json.Value, allocator, stdout_buf.items, .{});
+    defer room_state_parsed.deinit();
+    const room_state_array = switch (room_state_parsed.value) {
+        .array => |value| value,
+        else => return error.ExpectedJsonArray,
+    };
+    try std.testing.expectEqual(@as(usize, 1), room_state_array.items.len);
+    try std.testing.expectEqualStrings("m.room.encryption", room_state_array.items[0].object.get("event_type").?.string);
 }
 
 test "ops with no command prints usage without error" {

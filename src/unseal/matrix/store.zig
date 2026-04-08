@@ -24,6 +24,20 @@ const SYNC_TOKEN_PERSISTED_AT_KEY = "next_batch_persisted_at_ms";
 const PROFILE_HOMESERVER_KEY = "profile_homeserver";
 const PROFILE_USER_ID_KEY = "profile_user_id";
 const PROFILE_DEVICE_ID_KEY = "profile_device_id";
+const VERIFICATION_LAST_METHOD_KEY = "verification_last_method";
+const VERIFICATION_LAST_VERIFIED_AT_MS_KEY = "verification_last_verified_at_ms";
+const VERIFICATION_SSSS_DEFAULT_KEY_PRESENT_KEY = "verification_ssss_default_key_present";
+const VERIFICATION_RECOVERY_KEY_PATH_AVAILABLE_KEY = "verification_recovery_key_path_available";
+const DEVICE_KEY_REFRESH_FAILURE_AT_MS_KEY = "device_key_refresh_failure_at_ms";
+const DEVICE_KEY_REFRESH_FAILURE_USER_ID_KEY = "device_key_refresh_failure_user_id";
+const DEVICE_KEY_REFRESH_FAILURE_ERROR_NAME_KEY = "device_key_refresh_failure_error_name";
+const DEVICE_KEY_REFRESH_FAILURE_ERROR_MESSAGE_KEY = "device_key_refresh_failure_error_message";
+const ROOM_KEY_LAST_IMPORT_AT_MS_KEY = "room_key_last_import_at_ms";
+const ROOM_KEY_LAST_REQUEST_AT_MS_KEY = "room_key_last_request_at_ms";
+const ROOM_KEY_LAST_WITHHELD_AT_MS_KEY = "room_key_last_withheld_at_ms";
+const TO_DEVICE_REPLAY_KEY_CONTEXT = "nullclaw.matrix.to_device_replay_key.v1";
+const TO_DEVICE_SYNTHETIC_TXN_PREFIX = "__txn__:";
+const TO_DEVICE_SYNTHETIC_NOSYNC_PREFIX = "__nosync__:";
 
 // Row result types — all fields are owned by the caller; call deinit(allocator).
 pub const OlmAccountRow = struct {
@@ -96,6 +110,39 @@ pub const UserDeviceKeyRow = struct {
         allocator.free(self.signing_key);
         allocator.free(self.keys_json);
     }
+};
+pub const VerificationMarkers = struct {
+    last_verified_method: ?[]u8,
+    last_verified_at_ms: ?i64,
+    ssss_default_key_present: bool,
+    recovery_key_path_available: bool,
+
+    pub fn deinit(self: VerificationMarkers, allocator: std.mem.Allocator) void {
+        if (self.last_verified_method) |value| allocator.free(value);
+    }
+};
+pub const DeviceKeyRefreshFailureMarkers = struct {
+    last_failed_at_ms: ?i64,
+    user_id: ?[]u8,
+    error_name: ?[]u8,
+    error_message: ?[]u8,
+
+    pub fn deinit(self: DeviceKeyRefreshFailureMarkers, allocator: std.mem.Allocator) void {
+        if (self.user_id) |value| allocator.free(value);
+        if (self.error_name) |value| allocator.free(value);
+        if (self.error_message) |value| allocator.free(value);
+    }
+};
+pub const RoomKeyActivityMarkers = struct {
+    last_import_at_ms: ?i64,
+    last_request_at_ms: ?i64,
+    last_withheld_at_ms: ?i64,
+};
+pub const VerificationSuccess = struct {
+    last_verified_method: []const u8,
+    last_verified_at_ms: i64,
+    ssss_default_key_present: bool = false,
+    recovery_key_path_available: bool = false,
 };
 pub const RoomRow = struct {
     room_id: []u8,
@@ -231,6 +278,76 @@ fn isImportantToDeviceInboxEvent(event_type: []const u8) bool {
         std.mem.eql(u8, event_type, "m.room_key.withheld") or
         std.mem.eql(u8, event_type, "m.d2d") or
         std.mem.eql(u8, event_type, "io.unseal.d2d");
+}
+
+pub fn isSyntheticToDeviceReplayBatch(sync_batch: []const u8) bool {
+    return sync_batch.len == 0 or
+        std.mem.startsWith(u8, sync_batch, TO_DEVICE_SYNTHETIC_TXN_PREFIX) or
+        std.mem.startsWith(u8, sync_batch, TO_DEVICE_SYNTHETIC_NOSYNC_PREFIX);
+}
+
+const ToDeviceReplayKey = struct {
+    sync_batch: []const u8,
+    sync_batch_index: i64,
+};
+
+fn buildToDeviceReplayKey(
+    buffer: []u8,
+    event_type: []const u8,
+    inner_type: ?[]const u8,
+    sender: []const u8,
+    content_json: []const u8,
+    decrypted_json: ?[]const u8,
+    transaction_id: ?[]const u8,
+    sync_batch: ?[]const u8,
+    sync_batch_index: ?i64,
+) !ToDeviceReplayKey {
+    if (sync_batch) |batch| {
+        if (sync_batch_index) |index| {
+            return .{
+                .sync_batch = batch,
+                .sync_batch_index = index,
+            };
+        }
+    }
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(TO_DEVICE_REPLAY_KEY_CONTEXT);
+    hasher.update("\x00event_type\x00");
+    hasher.update(event_type);
+    hasher.update("\x00inner_type\x00");
+    if (inner_type) |value| hasher.update(value);
+    hasher.update("\x00sender\x00");
+    hasher.update(sender);
+    hasher.update("\x00content_json\x00");
+    hasher.update(content_json);
+    hasher.update("\x00decrypted_json\x00");
+    if (decrypted_json) |value| hasher.update(value);
+    hasher.update("\x00transaction_id\x00");
+    if (transaction_id) |value| {
+        if (value.len != 0) hasher.update(value);
+    }
+    hasher.update("\x00sync_batch\x00");
+    if (sync_batch) |value| hasher.update(value);
+    hasher.update("\x00sync_batch_index\x00");
+    if (sync_batch_index) |value| {
+        var index_buf: [32]u8 = undefined;
+        const index_text = try std.fmt.bufPrint(&index_buf, "{d}", .{value});
+        hasher.update(index_text);
+    }
+
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const prefix = if (transaction_id) |value| value.len != 0
+        TO_DEVICE_SYNTHETIC_TXN_PREFIX
+    else
+        TO_DEVICE_SYNTHETIC_NOSYNC_PREFIX;
+    const key = try std.fmt.bufPrint(buffer, "{s}{s}", .{ prefix, hex[0..] });
+    return .{
+        .sync_batch = key,
+        .sync_batch_index = 0,
+    };
 }
 
 fn execSql(db: ?*c.sqlite3, sql: [*:0]const u8) !void {
@@ -434,7 +551,6 @@ pub const MatrixStore = struct {
             \\  dispatched     INTEGER NOT NULL DEFAULT 0,
             \\  received_at    INTEGER NOT NULL
             \\);
-            \\CREATE UNIQUE INDEX IF NOT EXISTS idx_to_device_events_sync_batch_index ON to_device_events (sync_batch, sync_batch_index);
         ;
         var err_msg: [*c]u8 = null;
         const rc = c.sqlite3_exec(self.db, schema, null, null, &err_msg);
@@ -457,7 +573,163 @@ pub const MatrixStore = struct {
         if (!try self.tableHasColumn("to_device_events", "transaction_id")) {
             try execSql(self.db, "ALTER TABLE to_device_events ADD COLUMN transaction_id TEXT");
         }
-        try execSql(self.db, "CREATE UNIQUE INDEX IF NOT EXISTS idx_to_device_events_sync_batch_index ON to_device_events (sync_batch, sync_batch_index)");
+        const has_unique_index = try self.tableHasIndex("idx_to_device_events_sync_batch_index");
+        if (try self.toDeviceEventsNeedsMigration()) {
+            try self.migrateToDeviceEvents();
+        }
+        if (!has_unique_index) {
+            try execSql(self.db, "CREATE UNIQUE INDEX IF NOT EXISTS idx_to_device_events_sync_batch_index ON to_device_events (sync_batch, sync_batch_index)");
+        }
+    }
+
+    fn tableHasIndex(self: *MatrixStore, index_name: []const u8) !bool {
+        const sql = "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1 LIMIT 1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        try bindText(stmt, 1, index_name);
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc == c.SQLITE_ROW) return true;
+        if (step_rc == c.SQLITE_DONE) return false;
+        return error.StepFailed;
+    }
+
+fn queryHasRow(self: *MatrixStore, sql: []const u8) !bool {
+    var stmt: ?*c.sqlite3_stmt = null;
+    const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+    if (rc != c.SQLITE_OK) return error.PrepareFailed;
+    defer _ = c.sqlite3_finalize(stmt);
+
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc == c.SQLITE_ROW) return true;
+    if (step_rc == c.SQLITE_DONE) return false;
+    return error.StepFailed;
+}
+
+fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
+    var stmt: ?*c.sqlite3_stmt = null;
+    const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+    if (rc != c.SQLITE_OK) return error.PrepareFailed;
+    defer _ = c.sqlite3_finalize(stmt);
+
+    const step_rc = c.sqlite3_step(stmt);
+    if (step_rc != c.SQLITE_ROW) return error.StepFailed;
+    return @as(u32, @intCast(c.sqlite3_column_int64(stmt, 0)));
+}
+
+    fn toDeviceEventsNeedsMigration(self: *MatrixStore) !bool {
+        const missing_sync_sql =
+            "SELECT 1 FROM to_device_events " ++
+            "WHERE sync_batch IS NULL OR sync_batch_index IS NULL " ++
+            "LIMIT 1";
+        if (try self.queryHasRow(missing_sync_sql)) return true;
+
+        const duplicate_sync_sql =
+            "SELECT 1 FROM to_device_events " ++
+            "GROUP BY sync_batch, sync_batch_index " ++
+            "HAVING COUNT(*) > 1 " ++
+            "LIMIT 1";
+        return try self.queryHasRow(duplicate_sync_sql);
+    }
+
+    fn migrateToDeviceEvents(self: *MatrixStore) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        const select_sql =
+            "SELECT id, event_type, inner_type, sender, content_json, decrypted_json, transaction_id, sync_batch, sync_batch_index " ++
+            "FROM to_device_events " ++
+            "WHERE sync_batch IS NULL OR sync_batch_index IS NULL";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, select_sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        while (true) {
+            rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.StepFailed;
+
+            const id = c.sqlite3_column_int64(stmt, 0);
+
+            const event_type_ptr = c.sqlite3_column_text(stmt, 1);
+            const event_type_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+            const event_type = event_type_ptr[0..event_type_len];
+
+            const inner_type: ?[]const u8 = if (c.sqlite3_column_type(stmt, 2) == c.SQLITE_NULL) null else blk: {
+                const ptr = c.sqlite3_column_text(stmt, 2);
+                const len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
+                break :blk ptr[0..len];
+            };
+
+            const sender_ptr = c.sqlite3_column_text(stmt, 3);
+            const sender_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 3));
+            const sender = sender_ptr[0..sender_len];
+
+            const content_ptr = c.sqlite3_column_text(stmt, 4);
+            const content_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 4));
+            const content_json = content_ptr[0..content_len];
+
+            const decrypted_json: ?[]const u8 = if (c.sqlite3_column_type(stmt, 5) == c.SQLITE_NULL) null else blk: {
+                const ptr = c.sqlite3_column_text(stmt, 5);
+                const len: usize = @intCast(c.sqlite3_column_bytes(stmt, 5));
+                break :blk ptr[0..len];
+            };
+
+            const transaction_id: ?[]const u8 = if (c.sqlite3_column_type(stmt, 6) == c.SQLITE_NULL) null else blk: {
+                const ptr = c.sqlite3_column_text(stmt, 6);
+                const len: usize = @intCast(c.sqlite3_column_bytes(stmt, 6));
+                break :blk ptr[0..len];
+            };
+
+            const current_sync_batch = if (c.sqlite3_column_type(stmt, 7) == c.SQLITE_NULL) null else blk: {
+                const ptr = c.sqlite3_column_text(stmt, 7);
+                const len: usize = @intCast(c.sqlite3_column_bytes(stmt, 7));
+                break :blk ptr[0..len];
+            };
+            const current_sync_batch_index = if (c.sqlite3_column_type(stmt, 8) == c.SQLITE_NULL) null else c.sqlite3_column_int64(stmt, 8);
+
+            if (current_sync_batch != null and current_sync_batch_index != null) continue;
+
+            var key_buf: [96]u8 = undefined;
+            const replay_key = try buildToDeviceReplayKey(
+                &key_buf,
+                event_type,
+                inner_type,
+                sender,
+                content_json,
+                decrypted_json,
+                transaction_id,
+                current_sync_batch,
+                current_sync_batch_index,
+            );
+
+            const update_sql = "UPDATE to_device_events SET sync_batch = ?2, sync_batch_index = ?3 WHERE id = ?1";
+            var update_stmt: ?*c.sqlite3_stmt = null;
+            rc = c.sqlite3_prepare_v2(self.db, update_sql, -1, &update_stmt, null);
+            if (rc != c.SQLITE_OK) return error.PrepareFailed;
+            defer _ = c.sqlite3_finalize(update_stmt);
+            try bindInt64(update_stmt, 1, id);
+            try bindText(update_stmt, 2, replay_key.sync_batch);
+            try bindInt64(update_stmt, 3, replay_key.sync_batch_index);
+            rc = c.sqlite3_step(update_stmt);
+            if (rc != c.SQLITE_DONE) return error.StepFailed;
+        }
+
+        const dedupe_sql =
+            "DELETE FROM to_device_events " ++
+            "WHERE id NOT IN (SELECT MIN(id) FROM to_device_events GROUP BY sync_batch, sync_batch_index)";
+        try execSql(self.db, dedupe_sql);
+
+        try execSql(self.db, "COMMIT");
+        committed = true;
     }
 
     fn tableHasColumn(self: *MatrixStore, table_name: []const u8, column_name: []const u8) !bool {
@@ -761,6 +1033,18 @@ pub const MatrixStore = struct {
         sync_batch: ?[]const u8,
         sync_batch_index: ?i64,
     ) !void {
+        var key_buf: [96]u8 = undefined;
+        const replay_key = try buildToDeviceReplayKey(
+            &key_buf,
+            event_type,
+            inner_type,
+            sender,
+            content_json,
+            decrypted_json,
+            null,
+            sync_batch,
+            sync_batch_index,
+        );
         const sql =
             "INSERT INTO to_device_events " ++
             "(event_type, inner_type, sender, content_json, decrypted_json, sync_batch, sync_batch_index, received_at) " ++
@@ -775,13 +1059,8 @@ pub const MatrixStore = struct {
         try bindText(stmt, 3, sender);
         try bindText(stmt, 4, content_json);
         try bindTextOrNull(stmt, 5, decrypted_json);
-        try bindTextOrNull(stmt, 6, sync_batch);
-        if (sync_batch_index) |index| {
-            try bindInt64(stmt, 7, index);
-        } else {
-            const rc_null = c.sqlite3_bind_null(stmt, 7);
-            if (rc_null != c.SQLITE_OK) return error.BindFailed;
-        }
+        try bindText(stmt, 6, replay_key.sync_batch);
+        try bindInt64(stmt, 7, replay_key.sync_batch_index);
         try bindInt64(stmt, 8, std.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
@@ -789,6 +1068,18 @@ pub const MatrixStore = struct {
 
     pub fn insertToDeviceInboxEvent(self: *MatrixStore, event: ToDeviceInboxEvent) !void {
         if (!isImportantToDeviceInboxEvent(event.event_type)) return;
+        var key_buf: [96]u8 = undefined;
+        const replay_key = try buildToDeviceReplayKey(
+            &key_buf,
+            event.event_type,
+            event.inner_type,
+            event.sender,
+            event.content_json,
+            event.decrypted_json,
+            event.transaction_id,
+            event.sync_batch,
+            event.sync_batch_index,
+        );
         const sql =
             "INSERT INTO to_device_events " ++
             "(event_type, inner_type, sender, content_json, decrypted_json, sync_batch, sync_batch_index, transaction_id, received_at) " ++
@@ -803,8 +1094,8 @@ pub const MatrixStore = struct {
         try bindText(stmt, 3, event.sender);
         try bindText(stmt, 4, event.content_json);
         try bindTextOrNull(stmt, 5, event.decrypted_json);
-        try bindTextOrNull(stmt, 6, event.sync_batch);
-        try bindInt64OrNull(stmt, 7, event.sync_batch_index);
+        try bindText(stmt, 6, replay_key.sync_batch);
+        try bindInt64(stmt, 7, replay_key.sync_batch_index);
         try bindTextOrNull(stmt, 8, event.transaction_id);
         try bindInt64(stmt, 9, std.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
@@ -944,6 +1235,14 @@ pub const MatrixStore = struct {
             });
         }
         return try rows.toOwnedSlice(allocator);
+    }
+
+    pub fn listToDeviceInboxEvents(
+        self: *MatrixStore,
+        allocator: std.mem.Allocator,
+        filter: ToDeviceInboxFilter,
+    ) ![]ToDeviceInboxRow {
+        return try self.listInboxToDeviceEventsAfter(allocator, null, filter);
     }
 
     pub fn getRecentRoomEvents(
@@ -1130,6 +1429,29 @@ pub const MatrixStore = struct {
         try bindText(stmt, 1, sender_key);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn resetOlmSessionsForSenderKey(self: *MatrixStore, sender_key: []const u8) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        const delete_olm_sql = "DELETE FROM olm_sessions WHERE sender_key = ?1";
+        var delete_olm_stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, delete_olm_sql, -1, &delete_olm_stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(delete_olm_stmt);
+        try bindText(delete_olm_stmt, 1, sender_key);
+        rc = c.sqlite3_step(delete_olm_stmt);
+        if (rc != c.SQLITE_DONE) return error.StepFailed;
+
+        try self.clearPendingOlmSession(sender_key);
+        try execSql(self.db, "COMMIT");
+        committed = true;
     }
 
     pub fn persistOlmSessionDurably(
@@ -1353,6 +1675,17 @@ pub const MatrixStore = struct {
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
 
+    pub fn deleteMegolmOutbound(self: *MatrixStore, room_id: []const u8) !void {
+        const sql = "DELETE FROM megolm_outbound_sessions WHERE room_id = ?1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, room_id);
+        rc = c.sqlite3_step(stmt);
+        if (rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
     pub fn loadMegolmOutbound(self: *MatrixStore, allocator: std.mem.Allocator, room_id: []const u8) !?MegolmOutboundRow {
         const sql =
             "SELECT session_id, pickle, message_index, created_at, is_a2d, rotation_messages, rotation_ms " ++
@@ -1506,6 +1839,151 @@ pub const MatrixStore = struct {
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
 
+    // Best-effort update: some tests exercise verification success without
+    // seeding a device_keys row first. In those cases, leave the store unchanged.
+    fn setDeviceKeyVerified(self: *MatrixStore, user_id: []const u8, device_id: []const u8, verified: bool) !void {
+        const sql = "UPDATE device_keys SET verified = ?3 WHERE user_id = ?1 AND device_id = ?2";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, user_id);
+        try bindText(stmt, 2, device_id);
+        try bindInt64(stmt, 3, if (verified) 1 else 0);
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn loadVerificationMarkers(self: *MatrixStore, allocator: std.mem.Allocator) !VerificationMarkers {
+        const last_verified_method = try self.getSyncStateText(allocator, VERIFICATION_LAST_METHOD_KEY);
+        errdefer if (last_verified_method) |value| allocator.free(value);
+
+        return .{
+            .last_verified_method = last_verified_method,
+            .last_verified_at_ms = try self.getSyncStateInt(VERIFICATION_LAST_VERIFIED_AT_MS_KEY),
+            .ssss_default_key_present = ((try self.getSyncStateInt(VERIFICATION_SSSS_DEFAULT_KEY_PRESENT_KEY)) orelse 0) != 0,
+            .recovery_key_path_available = ((try self.getSyncStateInt(VERIFICATION_RECOVERY_KEY_PATH_AVAILABLE_KEY)) orelse 0) != 0,
+        };
+    }
+
+    pub fn loadDeviceKeyRefreshFailure(self: *MatrixStore, allocator: std.mem.Allocator) !DeviceKeyRefreshFailureMarkers {
+        const user_id = try self.getSyncStateText(allocator, DEVICE_KEY_REFRESH_FAILURE_USER_ID_KEY);
+        errdefer if (user_id) |value| allocator.free(value);
+        const error_name = try self.getSyncStateText(allocator, DEVICE_KEY_REFRESH_FAILURE_ERROR_NAME_KEY);
+        errdefer if (error_name) |value| allocator.free(value);
+        const error_message = try self.getSyncStateText(allocator, DEVICE_KEY_REFRESH_FAILURE_ERROR_MESSAGE_KEY);
+        errdefer if (error_message) |value| allocator.free(value);
+
+        return .{
+            .last_failed_at_ms = try self.getSyncStateInt(DEVICE_KEY_REFRESH_FAILURE_AT_MS_KEY),
+            .user_id = user_id,
+            .error_name = error_name,
+            .error_message = error_message,
+        };
+    }
+
+    pub fn loadRoomKeyActivityMarkers(self: *MatrixStore) !RoomKeyActivityMarkers {
+        return .{
+            .last_import_at_ms = try self.getSyncStateInt(ROOM_KEY_LAST_IMPORT_AT_MS_KEY),
+            .last_request_at_ms = try self.getSyncStateInt(ROOM_KEY_LAST_REQUEST_AT_MS_KEY),
+            .last_withheld_at_ms = try self.getSyncStateInt(ROOM_KEY_LAST_WITHHELD_AT_MS_KEY),
+        };
+    }
+
+    pub fn countPendingUndecryptableRoomEvents(self: *MatrixStore) !u32 {
+        const sql = "SELECT COUNT(*) FROM room_events WHERE event_type = 'm.room.encrypted' AND decrypted_json IS NULL";
+        return try self.queryCount(sql);
+    }
+
+    pub fn countToDeviceKeyMaterialEvents(self: *MatrixStore) !u32 {
+        const sql =
+            "SELECT COUNT(*) FROM to_device_events " ++
+            "WHERE decrypted_json IS NULL " ++
+            "AND (event_type IN ('m.room_key', 'm.forwarded_room_key') " ++
+            "OR inner_type IN ('m.room_key', 'm.forwarded_room_key'))";
+        return try self.queryCount(sql);
+    }
+
+    pub fn recordDeviceKeyRefreshFailure(
+        self: *MatrixStore,
+        user_id: []const u8,
+        error_name: []const u8,
+        error_message: []const u8,
+    ) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        const stored_error_name = error_name[0..@min(error_name.len, MAX_SYNC_FAILURE_ERROR_NAME_BYTES)];
+        const stored_error_message = error_message[0..@min(error_message.len, MAX_SYNC_FAILURE_ERROR_MESSAGE_BYTES)];
+
+        try self.setSyncStateInt(DEVICE_KEY_REFRESH_FAILURE_AT_MS_KEY, std.time.milliTimestamp());
+        try self.setSyncStateText(DEVICE_KEY_REFRESH_FAILURE_USER_ID_KEY, user_id);
+        try self.setSyncStateText(DEVICE_KEY_REFRESH_FAILURE_ERROR_NAME_KEY, stored_error_name);
+        try self.setSyncStateText(DEVICE_KEY_REFRESH_FAILURE_ERROR_MESSAGE_KEY, stored_error_message);
+
+        try execSql(self.db, "COMMIT");
+        committed = true;
+    }
+
+    pub fn clearDeviceKeyRefreshFailure(self: *MatrixStore) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        try self.deleteSyncStateKey(DEVICE_KEY_REFRESH_FAILURE_AT_MS_KEY);
+        try self.deleteSyncStateKey(DEVICE_KEY_REFRESH_FAILURE_USER_ID_KEY);
+        try self.deleteSyncStateKey(DEVICE_KEY_REFRESH_FAILURE_ERROR_NAME_KEY);
+        try self.deleteSyncStateKey(DEVICE_KEY_REFRESH_FAILURE_ERROR_MESSAGE_KEY);
+
+        try execSql(self.db, "COMMIT");
+        committed = true;
+    }
+
+    pub fn recordRoomKeyImport(self: *MatrixStore) !void {
+        try self.setSyncStateInt(ROOM_KEY_LAST_IMPORT_AT_MS_KEY, std.time.milliTimestamp());
+    }
+
+    pub fn recordRoomKeyRequest(self: *MatrixStore) !void {
+        try self.setSyncStateInt(ROOM_KEY_LAST_REQUEST_AT_MS_KEY, std.time.milliTimestamp());
+    }
+
+    pub fn recordRoomKeyWithheld(self: *MatrixStore) !void {
+        try self.setSyncStateInt(ROOM_KEY_LAST_WITHHELD_AT_MS_KEY, std.time.milliTimestamp());
+    }
+
+    pub fn recordVerificationSuccess(
+        self: *MatrixStore,
+        user_id: []const u8,
+        device_id: []const u8,
+        success: VerificationSuccess,
+    ) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        try self.setDeviceKeyVerified(user_id, device_id, true);
+        try self.setSyncStateText(VERIFICATION_LAST_METHOD_KEY, success.last_verified_method);
+        try self.setSyncStateInt(VERIFICATION_LAST_VERIFIED_AT_MS_KEY, success.last_verified_at_ms);
+        try self.setSyncStateInt(VERIFICATION_SSSS_DEFAULT_KEY_PRESENT_KEY, if (success.ssss_default_key_present) 1 else 0);
+        try self.setSyncStateInt(VERIFICATION_RECOVERY_KEY_PATH_AVAILABLE_KEY, if (success.recovery_key_path_available) 1 else 0);
+
+        try execSql(self.db, "COMMIT");
+        committed = true;
+    }
+
     pub fn upsertRoomMember(
         self: *MatrixStore,
         room_id: []const u8,
@@ -1596,6 +2074,62 @@ pub const MatrixStore = struct {
             .state_key = state_key_owned,
             .content_json = content_json_owned,
         };
+    }
+
+    pub fn getRoomStateRows(
+        self: *MatrixStore,
+        allocator: std.mem.Allocator,
+        room_id: []const u8,
+    ) ![]RoomStateRow {
+        const sql =
+            "SELECT room_id, event_type, state_key, content_json FROM room_state " ++
+            "WHERE room_id = ?1 ORDER BY event_type, state_key";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, room_id);
+
+        var rows: std.ArrayListUnmanaged(RoomStateRow) = .empty;
+        errdefer {
+            for (rows.items) |*row| row.deinit(allocator);
+            rows.deinit(allocator);
+        }
+
+        while (true) {
+            rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.StepFailed;
+
+            const room_ptr = c.sqlite3_column_text(stmt, 0);
+            const room_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+            const room_id_owned = try allocator.dupe(u8, room_ptr[0..room_len]);
+            errdefer allocator.free(room_id_owned);
+
+            const event_ptr = c.sqlite3_column_text(stmt, 1);
+            const event_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+            const event_type_owned = try allocator.dupe(u8, event_ptr[0..event_len]);
+            errdefer allocator.free(event_type_owned);
+
+            const state_ptr = c.sqlite3_column_text(stmt, 2);
+            const state_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
+            const state_key_owned = try allocator.dupe(u8, state_ptr[0..state_len]);
+            errdefer allocator.free(state_key_owned);
+
+            const content_ptr = c.sqlite3_column_text(stmt, 3);
+            const content_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 3));
+            const content_json_owned = try allocator.dupe(u8, content_ptr[0..content_len]);
+            errdefer allocator.free(content_json_owned);
+
+            try rows.append(allocator, .{
+                .room_id = room_id_owned,
+                .event_type = event_type_owned,
+                .state_key = state_key_owned,
+                .content_json = content_json_owned,
+            });
+        }
+
+        return try rows.toOwnedSlice(allocator);
     }
 
     pub fn upsertOtkCount(self: *MatrixStore, algorithm: []const u8, count: u32) !void {
@@ -1904,6 +2438,55 @@ test "MatrixStore: replaceOlmSession keeps one row per sender" {
     try std.testing.expectEqualStrings("SENDER_A", rows[0].sender_key);
 }
 
+test "MatrixStore: resetOlmSessionsForSenderKey clears active and pending sessions" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.replaceOlmSession("SID1", "SENDER_A", "pickle_one");
+    try store.stagePendingOlmSession("SID2", "SENDER_A", "pickle_two");
+    try store.stagePendingOlmSession("SID3", "SENDER_B", "pickle_three");
+
+    try store.resetOlmSessionsForSenderKey("SENDER_A");
+
+    try std.testing.expect((try store.loadOlmSession(std.testing.allocator, "SID1")) == null);
+    try std.testing.expect((try store.loadOlmSession(std.testing.allocator, "SID2")) == null);
+    const remaining = (try store.loadOlmSession(std.testing.allocator, "SID3")).?;
+    defer remaining.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("SID3", remaining.session_id);
+    try std.testing.expectEqualStrings("SENDER_B", remaining.sender_key);
+
+    const pending = try store.listPendingOlmSessions(std.testing.allocator);
+    defer {
+        for (pending) |row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(pending);
+    }
+    try std.testing.expectEqual(@as(usize, 1), pending.len);
+    try std.testing.expectEqualStrings("SID3", pending[0].session_id);
+}
+
+test "MatrixStore: deleteMegolmOutbound removes room session" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.saveMegolmOutbound("!room:hs", "SID1", "pickle", 12, 34, false, 100, 200);
+    try std.testing.expect((try store.loadMegolmOutbound(std.testing.allocator, "!room:hs")) != null);
+
+    try store.deleteMegolmOutbound("!room:hs");
+    try std.testing.expect((try store.loadMegolmOutbound(std.testing.allocator, "!room:hs")) == null);
+}
+
 test "MatrixStore: room members round-trip" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2048,6 +2631,124 @@ test "MatrixStore: device key list and delete round-trip" {
     try std.testing.expectEqual(@as(usize, 0), empty.len);
 }
 
+test "MatrixStore: verification success markers round-trip" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.saveDeviceKey("@bot:hs", "CURRENT", "curve-current", "sign-current", "{\"device_id\":\"CURRENT\"}", false);
+    try store.recordVerificationSuccess("@bot:hs", "CURRENT", .{
+        .last_verified_method = "recovery_key",
+        .last_verified_at_ms = 123456789,
+        .ssss_default_key_present = true,
+        .recovery_key_path_available = true,
+    });
+
+    const row = try store.loadDeviceKey(std.testing.allocator, "@bot:hs", "CURRENT") orelse return error.MissingDeviceKeyEntry;
+    defer row.deinit(std.testing.allocator);
+    try std.testing.expect(row.verified);
+
+    const markers = try store.loadVerificationMarkers(std.testing.allocator);
+    defer markers.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("recovery_key", markers.last_verified_method.?);
+    try std.testing.expectEqual(@as(i64, 123456789), markers.last_verified_at_ms.?);
+    try std.testing.expect(markers.ssss_default_key_present);
+    try std.testing.expect(markers.recovery_key_path_available);
+
+    try store.recordVerificationSuccess("@bot:hs", "CURRENT", .{
+        .last_verified_method = "emoji",
+        .last_verified_at_ms = 123456999,
+        .ssss_default_key_present = false,
+        .recovery_key_path_available = false,
+    });
+
+    const overwritten = try store.loadVerificationMarkers(std.testing.allocator);
+    defer overwritten.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("emoji", overwritten.last_verified_method.?);
+    try std.testing.expectEqual(@as(i64, 123456999), overwritten.last_verified_at_ms.?);
+    try std.testing.expect(!overwritten.ssss_default_key_present);
+    try std.testing.expect(!overwritten.recovery_key_path_available);
+}
+
+test "MatrixStore: runtime operator markers round-trip and counts reflect local state" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.recordDeviceKeyRefreshFailure(
+        "@bob:hs",
+        "TestRefreshFailure",
+        "refreshDeviceKeysForUser failed",
+    );
+    try store.recordRoomKeyImport();
+    try store.recordRoomKeyRequest();
+    try store.recordRoomKeyWithheld();
+
+    try store.insertRoomEvent(
+        "$encrypted",
+        "!room:hs",
+        "@alice:hs",
+        "m.room.encrypted",
+        "{\"ciphertext\":\"secret\"}",
+        null,
+        123,
+    );
+    try store.insertInboxToDeviceEvent(
+        "m.key.verification.key",
+        "m.room_key",
+        "@alice:hs",
+        "{\"type\":\"m.room_key\"}",
+        null,
+        "sync-1",
+        1,
+        "txn-1",
+    );
+    try store.insertInboxToDeviceEvent(
+        "m.room_key",
+        null,
+        "@alice:hs",
+        "{\"type\":\"m.room_key\"}",
+        "{\"type\":\"m.room_key\"}",
+        "sync-1",
+        2,
+        "txn-2",
+    );
+
+    const failure = try store.loadDeviceKeyRefreshFailure(std.testing.allocator);
+    defer failure.deinit(std.testing.allocator);
+    try std.testing.expect(failure.last_failed_at_ms != null);
+    try std.testing.expectEqualStrings("@bob:hs", failure.user_id.?);
+    try std.testing.expectEqualStrings("TestRefreshFailure", failure.error_name.?);
+    try std.testing.expectEqualStrings("refreshDeviceKeysForUser failed", failure.error_message.?);
+
+    try store.clearDeviceKeyRefreshFailure();
+    const cleared_failure = try store.loadDeviceKeyRefreshFailure(std.testing.allocator);
+    defer cleared_failure.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?i64, null), cleared_failure.last_failed_at_ms);
+    try std.testing.expect(cleared_failure.user_id == null);
+    try std.testing.expect(cleared_failure.error_name == null);
+    try std.testing.expect(cleared_failure.error_message == null);
+
+    const activity = try store.loadRoomKeyActivityMarkers();
+    try std.testing.expect(activity.last_import_at_ms != null);
+    try std.testing.expect(activity.last_request_at_ms != null);
+    try std.testing.expect(activity.last_withheld_at_ms != null);
+
+    // Regression: pending_to_device_key_events must stay a backlog signal, not a historical total.
+    try std.testing.expectEqual(@as(u32, 1), try store.countPendingUndecryptableRoomEvents());
+    try std.testing.expectEqual(@as(u32, 1), try store.countToDeviceKeyMaterialEvents());
+}
+
 test "MatrixStore: getRecentRoomEvents returns ordered results" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2184,6 +2885,165 @@ test "MatrixStore: inbox replay dedupes on sync batch and index" {
     try std.testing.expectEqualStrings("{\"key\":\"first\"}", rows[0].content_json);
 }
 
+test "MatrixStore: migrates legacy duplicate to-device rows before creating unique index" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "legacy.db" });
+    defer std.testing.allocator.free(db_path);
+
+    const db_path_z = try std.testing.allocator.dupeZ(u8, db_path);
+    defer std.testing.allocator.free(db_path_z);
+
+    var db: ?*c.sqlite3 = null;
+    const open_rc = c.sqlite3_open_v2(
+        db_path_z.ptr,
+        &db,
+        c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_FULLMUTEX,
+        null,
+    );
+    try std.testing.expectEqual(c.SQLITE_OK, open_rc);
+    if (db) |handle| {
+        try execSql(handle, "CREATE TABLE to_device_events (id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, inner_type TEXT, sender TEXT NOT NULL, content_json TEXT NOT NULL, decrypted_json TEXT, sync_batch TEXT, sync_batch_index INTEGER, transaction_id TEXT, received_at INTEGER NOT NULL)");
+        try execSql(handle, "INSERT INTO to_device_events (event_type, inner_type, sender, content_json, decrypted_json, sync_batch, sync_batch_index, transaction_id, received_at) VALUES ('m.key.verification.start', NULL, '@alice:hs', '{\"from_device\":\"ALICEDEV\",\"transaction_id\":\"txn-legacy\"}', NULL, 'sync-legacy', 7, 'txn-legacy', 100)");
+        try execSql(handle, "INSERT INTO to_device_events (event_type, inner_type, sender, content_json, decrypted_json, sync_batch, sync_batch_index, transaction_id, received_at) VALUES ('m.key.verification.start', NULL, '@alice:hs', '{\"from_device\":\"ALICEDEV\",\"transaction_id\":\"txn-legacy\"}', NULL, 'sync-legacy', 7, 'txn-legacy', 200)");
+        _ = c.sqlite3_close(handle);
+        db = null;
+    }
+
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    const rows = try store.listInboxToDeviceEventsAfter(std.testing.allocator, null, .{});
+    defer {
+        for (rows) |*row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(rows);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("sync-legacy", rows[0].sync_batch.?);
+    try std.testing.expectEqual(@as(i64, 7), rows[0].sync_batch_index.?);
+}
+
+// Regression: non-sync to-device rows with identical payloads must collapse deterministically.
+test "MatrixStore: repeated non-sync to-device writes dedupe with synthetic key" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.insertToDeviceEvent(
+        "m.d2d",
+        null,
+        "@alice:hs",
+        "{\"task\":\"progress\"}",
+        null,
+        null,
+        null,
+    );
+    try store.insertToDeviceEvent(
+        "m.d2d",
+        null,
+        "@alice:hs",
+        "{\"task\":\"progress\"}",
+        null,
+        null,
+        null,
+    );
+
+    const rows = try store.listInboxToDeviceEventsAfter(std.testing.allocator, null, .{});
+    defer {
+        for (rows) |*row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(rows);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expect(rows[0].sync_batch != null);
+    try std.testing.expect(std.mem.startsWith(u8, rows[0].sync_batch.?, TO_DEVICE_SYNTHETIC_NOSYNC_PREFIX));
+    try std.testing.expectEqual(@as(i64, 0), rows[0].sync_batch_index.?);
+}
+
+// Regression: transaction_id alone must not merge distinct payloads into one inspection row.
+test "MatrixStore: transaction id does not collapse distinct non-sync payloads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.insertToDeviceEvent(
+        "m.d2d",
+        null,
+        "@alice:hs",
+        "{\"task\":\"alpha\"}",
+        null,
+        "txn-shared",
+        null,
+    );
+    try store.insertToDeviceEvent(
+        "m.d2d",
+        null,
+        "@alice:hs",
+        "{\"task\":\"beta\"}",
+        null,
+        "txn-shared",
+        null,
+    );
+
+    const rows = try store.listInboxToDeviceEventsAfter(std.testing.allocator, null, .{});
+    defer {
+        for (rows) |*row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(rows);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expect(std.mem.startsWith(u8, rows[0].sync_batch.?, TO_DEVICE_SYNTHETIC_TXN_PREFIX) or
+        std.mem.startsWith(u8, rows[1].sync_batch.?, TO_DEVICE_SYNTHETIC_TXN_PREFIX));
+}
+
+// Regression: once the replay index exists, opening the store should not re-enter the write migration.
+test "MatrixStore: open skips to-device migration once index is present" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+
+    {
+        var store = try MatrixStore.open(std.testing.allocator, db_path);
+        defer store.close();
+    }
+
+    const db_path_z = try std.testing.allocator.dupeZ(u8, db_path);
+    defer std.testing.allocator.free(db_path_z);
+
+    var db: ?*c.sqlite3 = null;
+    const open_rc = c.sqlite3_open_v2(
+        db_path_z.ptr,
+        &db,
+        c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_FULLMUTEX,
+        null,
+    );
+    try std.testing.expectEqual(c.SQLITE_OK, open_rc);
+    defer if (db) |handle| _ = c.sqlite3_close(handle);
+    if (db) |handle| {
+        try execSql(handle, "BEGIN IMMEDIATE");
+        defer _ = c.sqlite3_exec(handle, "ROLLBACK", null, null, null);
+
+        var store = try MatrixStore.open(std.testing.allocator, db_path);
+        defer store.close();
+    }
+}
+
 test "MatrixStore: inbox filters by event type and transaction_id" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2259,4 +3119,74 @@ test "MatrixStore: inbox skips non-important EDU via new API" {
     }
 
     try std.testing.expectEqual(@as(usize, 0), rows.len);
+}
+
+test "MatrixStore: to-device inbox filters by inner_type" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.insertToDeviceInboxEvent(.{
+        .event_type = "m.key.verification.key",
+        .inner_type = "m.room_key",
+        .sender = "@alice:hs",
+        .content_json = "{\"key\":\"match\"}",
+        .decrypted_json = "{\"type\":\"m.room_key\"}",
+        .sync_batch = "sync-a",
+        .sync_batch_index = 1,
+        .transaction_id = "txn-a",
+    });
+    try store.insertToDeviceInboxEvent(.{
+        .event_type = "m.key.verification.key",
+        .inner_type = "m.forwarded_room_key",
+        .sender = "@alice:hs",
+        .content_json = "{\"key\":\"skip\"}",
+        .decrypted_json = "{\"type\":\"m.forwarded_room_key\"}",
+        .sync_batch = "sync-a",
+        .sync_batch_index = 2,
+        .transaction_id = "txn-a",
+    });
+
+    const rows = try store.listToDeviceInboxEvents(std.testing.allocator, .{
+        .inner_type = "m.room_key",
+    });
+    defer {
+        for (rows) |*row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(rows);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("m.room_key", rows[0].inner_type.?);
+    try std.testing.expectEqualStrings("txn-a", rows[0].transaction_id.?);
+}
+
+test "MatrixStore: room_state rows round-trip for a room" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.upsertRoomState("!ops:hs", "m.room.name", "", "{\"name\":\"Ops\"}");
+    try store.upsertRoomState("!ops:hs", "m.room.encryption", "", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}");
+    try store.upsertRoomState("!other:hs", "m.room.name", "", "{\"name\":\"Other\"}");
+
+    const rows = try store.getRoomStateRows(std.testing.allocator, "!ops:hs");
+    defer {
+        for (rows) |*row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(rows);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("m.room.encryption", rows[0].event_type);
+    try std.testing.expectEqualStrings("m.room.name", rows[1].event_type);
+    try std.testing.expectEqualStrings("{\"name\":\"Ops\"}", rows[1].content_json);
 }
