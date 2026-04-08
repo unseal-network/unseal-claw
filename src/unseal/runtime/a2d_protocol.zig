@@ -28,6 +28,35 @@ fn dupeOptionalString(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
     return null;
 }
 
+fn hashJsonId(allocator: std.mem.Allocator, json: []const u8) ![]u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(json, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return try allocator.dupe(u8, hex[0..]);
+}
+
+fn parseOptionalI64Field(obj: std.json.ObjectMap, key: []const u8) !?i64 {
+    const value = obj.get(key) orelse return null;
+    return switch (value) {
+        .integer => |integer| integer,
+        .float => |float| @as(i64, @intFromFloat(float)),
+        .string => |string| std.fmt.parseInt(i64, string, 10) catch return error.InvalidA2DEnvelope,
+        else => return error.InvalidA2DEnvelope,
+    };
+}
+
+fn parseOptionalU32Field(obj: std.json.ObjectMap, key: []const u8) !?u32 {
+    const value = obj.get(key) orelse return null;
+    const parsed: i64 = switch (value) {
+        .integer => |integer| integer,
+        .float => |float| @as(i64, @intFromFloat(float)),
+        .string => |string| std.fmt.parseInt(i64, string, 10) catch return error.InvalidA2DEnvelope,
+        else => return error.InvalidA2DEnvelope,
+    };
+    if (parsed < 0) return error.InvalidA2DEnvelope;
+    return @intCast(parsed);
+}
+
 pub const D2DPayload = struct {
     room_id: []u8,
     event_type: []u8,
@@ -450,6 +479,94 @@ pub fn parseToolExecuteContent(allocator: std.mem.Allocator, json: []const u8) !
     };
 }
 
+pub const MessageMeta = struct {
+    id: []u8,
+    agent_id: []u8,
+    lease_id: ?[]u8,
+    ts: i64,
+    attempt: u32,
+    deadline_ms: ?i64,
+    reply_to: ?[]u8,
+    causation_id: ?[]u8,
+
+    pub fn deinit(self: *MessageMeta, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.agent_id);
+        if (self.lease_id) |value| allocator.free(value);
+        if (self.reply_to) |value| allocator.free(value);
+        if (self.causation_id) |value| allocator.free(value);
+        self.* = undefined;
+    }
+};
+
+pub const ToolResultStatus = enum {
+    completed,
+    failed,
+};
+
+pub const ToolResultContent = struct {
+    meta: MessageMeta,
+    call_id: []const u8,
+    status: ToolResultStatus,
+    output_text: ?[]const u8 = null,
+    structured_output: ?[]const u8 = null,
+    error_code: ?[]const u8 = null,
+    error_message: ?[]const u8 = null,
+};
+
+pub fn serializeToolResult(allocator: std.mem.Allocator, content: ToolResultContent) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    const writer = buf.writer(allocator);
+
+    const status_str: []const u8 = switch (content.status) {
+        .completed => "completed",
+        .failed => "failed",
+    };
+
+    try writer.print(
+        "{{\"v\":1,\"msgtype\":\"tool.result\",\"id\":{f},\"agent_id\":{f},\"ts\":{d},\"attempt\":{d}",
+        .{
+            std.json.fmt(content.meta.id, .{}),
+            std.json.fmt(content.meta.agent_id, .{}),
+            content.meta.ts,
+            content.meta.attempt,
+        },
+    );
+    if (content.meta.lease_id) |lease_id| {
+        try writer.print(",\"lease_id\":{f}", .{std.json.fmt(lease_id, .{})});
+    }
+    if (content.meta.deadline_ms) |deadline_ms| {
+        try writer.print(",\"deadline_ms\":{d}", .{deadline_ms});
+    }
+    if (content.meta.reply_to) |reply_to| {
+        try writer.print(",\"reply_to\":{f}", .{std.json.fmt(reply_to, .{})});
+    }
+    if (content.meta.causation_id) |causation_id| {
+        try writer.print(",\"causation_id\":{f}", .{std.json.fmt(causation_id, .{})});
+    }
+
+    try writer.print(",\"content\":{{\"call_id\":{f},\"status\":{f}", .{
+        std.json.fmt(content.call_id, .{}),
+        std.json.fmt(status_str, .{}),
+    });
+    if (content.output_text) |output_text| {
+        try writer.print(",\"output_text\":{f}", .{std.json.fmt(output_text, .{})});
+    }
+    if (content.structured_output) |structured_output| {
+        try writer.print(",\"structured_output\":{f}", .{std.json.fmt(structured_output, .{})});
+    }
+    if (content.error_code) |error_code| {
+        try writer.print(",\"error_code\":{f}", .{std.json.fmt(error_code, .{})});
+    }
+    if (content.error_message) |error_message| {
+        try writer.print(",\"error_message\":{f}", .{std.json.fmt(error_message, .{})});
+    }
+    try writer.writeAll("}}");
+
+    return buf.toOwnedSlice(allocator);
+}
+
 // ---------------------------------------------------------------------------
 // Outbound: task.result / task.progress (Device → Cloud Agent)
 // ---------------------------------------------------------------------------
@@ -536,36 +653,87 @@ pub fn serializeTaskProgress(allocator: std.mem.Allocator, content: TaskProgress
 }
 
 pub const A2DMsgtype = enum {
-    task_execute,
-    tool_execute,
-    task_result,
-    task_forward,
-    task_progress,
     context_request,
     context_assign,
+    context_invalidate,
+    task_execute,
+    task_accepted,
+    task_progress,
+    task_result,
+    task_cancel,
+    tool_execute,
+    tool_accepted,
+    tool_progress,
+    tool_output,
+    tool_result,
+    tool_cancel,
+    capability_list,
+    capability_list_result,
+    capability_describe,
+    capability_describe_result,
+    @"error",
+    task_forward,
     unknown,
 };
 
 fn parseMsgtypeString(value: []const u8) A2DMsgtype {
-    if (std.mem.eql(u8, value, "task.execute")) return .task_execute;
-    if (std.mem.eql(u8, value, "tool.execute")) return .tool_execute;
-    if (std.mem.eql(u8, value, "task.result")) return .task_result;
-    if (std.mem.eql(u8, value, "task.forward")) return .task_forward;
-    if (std.mem.eql(u8, value, "task.progress")) return .task_progress;
     if (std.mem.eql(u8, value, "context.request")) return .context_request;
     if (std.mem.eql(u8, value, "context.assign")) return .context_assign;
+    if (std.mem.eql(u8, value, "context.invalidate")) return .context_invalidate;
+    if (std.mem.eql(u8, value, "task.execute")) return .task_execute;
+    if (std.mem.eql(u8, value, "task.accepted")) return .task_accepted;
+    if (std.mem.eql(u8, value, "task.progress")) return .task_progress;
+    if (std.mem.eql(u8, value, "task.result")) return .task_result;
+    if (std.mem.eql(u8, value, "task.cancel")) return .task_cancel;
+    if (std.mem.eql(u8, value, "tool.execute")) return .tool_execute;
+    if (std.mem.eql(u8, value, "tool.accepted")) return .tool_accepted;
+    if (std.mem.eql(u8, value, "tool.progress")) return .tool_progress;
+    if (std.mem.eql(u8, value, "tool.output")) return .tool_output;
+    if (std.mem.eql(u8, value, "tool.result")) return .tool_result;
+    if (std.mem.eql(u8, value, "tool.cancel")) return .tool_cancel;
+    if (std.mem.eql(u8, value, "capability.list")) return .capability_list;
+    if (std.mem.eql(u8, value, "capability.list.result")) return .capability_list_result;
+    if (std.mem.eql(u8, value, "capability.describe")) return .capability_describe;
+    if (std.mem.eql(u8, value, "capability.describe.result")) return .capability_describe_result;
+    if (std.mem.eql(u8, value, "error")) return .@"error";
+    if (std.mem.eql(u8, value, "task.forward")) return .task_forward;
     return .unknown;
 }
 
 pub const ParsedEnvelope = struct {
+    version: u32,
     msgtype: A2DMsgtype,
+    id: ?[]u8,
+    agent_id: ?[]u8,
+    lease_id: ?[]u8,
+    reply_to: ?[]u8,
+    causation_id: ?[]u8,
+    ts: i64,
+    attempt: u32,
+    deadline_ms: ?i64,
     inner_content_json: []u8,
+    legacy: bool,
 
     pub fn deinit(self: *ParsedEnvelope, allocator: std.mem.Allocator) void {
+        if (self.id) |value| allocator.free(value);
+        if (self.agent_id) |value| allocator.free(value);
+        if (self.lease_id) |value| allocator.free(value);
+        if (self.reply_to) |value| allocator.free(value);
+        if (self.causation_id) |value| allocator.free(value);
         allocator.free(self.inner_content_json);
         self.* = .{
+            .version = 0,
             .msgtype = .unknown,
+            .id = null,
+            .agent_id = null,
+            .lease_id = null,
+            .reply_to = null,
+            .causation_id = null,
+            .ts = 0,
+            .attempt = 0,
+            .deadline_ms = null,
             .inner_content_json = &.{},
+            .legacy = false,
         };
     }
 };
@@ -579,26 +747,78 @@ pub fn parseEnvelope(allocator: std.mem.Allocator, content_json: []const u8) !Pa
         else => return error.InvalidA2DEnvelope,
     };
 
-    const msgtype = if (getStringField(obj, "msgtype")) |value|
-        parseMsgtypeString(value)
-    else
-        .unknown;
+    const msgtype_raw = getStringField(obj, "msgtype") orelse return error.MissingMsgtype;
+    const msgtype = parseMsgtypeString(msgtype_raw);
+    if (msgtype == .unknown) return error.UnsupportedA2DMsgtype;
 
-    const inner_content_json = if (obj.get("content")) |content_value|
-        try std.json.Stringify.valueAlloc(allocator, content_value, .{})
+    const version_value = obj.get("v") orelse obj.get("version");
+    const is_v1 = if (version_value) |value| blk: {
+        const parsed_version = switch (value) {
+            .integer => |integer| integer,
+            .float => |float| @as(i64, @intFromFloat(float)),
+            .string => |string| std.fmt.parseInt(i64, string, 10) catch return error.InvalidA2DEnvelopeVersion,
+            else => return error.InvalidA2DEnvelopeVersion,
+        };
+        if (parsed_version != 1) return error.InvalidA2DEnvelopeVersion;
+        break :blk true;
+    } else false;
+
+    const content_value = obj.get("content");
+    if (is_v1 and content_value == null) return error.MissingA2DContent;
+
+    const inner_content_json = if (content_value) |content|
+        try std.json.Stringify.valueAlloc(allocator, content, .{})
     else
-        try allocator.dupe(u8, content_json);
+        try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
     errdefer allocator.free(inner_content_json);
 
+    const id: ?[]u8 = if (getStringField(obj, "id")) |value|
+        try allocator.dupe(u8, value)
+    else if (is_v1)
+        return error.MissingA2DMessageId
+    else
+        try hashJsonId(allocator, inner_content_json);
+    errdefer if (id) |value| allocator.free(value);
+
+    const agent_id = if (getStringField(obj, "agent_id") orelse getStringField(obj, "agentId")) |value|
+        try allocator.dupe(u8, value)
+    else if (is_v1)
+        return error.MissingA2DAgentId
+    else
+        null;
+    errdefer if (agent_id) |value| allocator.free(value);
+
+    const lease_id = try dupeOptionalString(allocator, getStringField(obj, "lease_id") orelse getStringField(obj, "leaseId"));
+    errdefer if (lease_id) |value| allocator.free(value);
+    const reply_to = try dupeOptionalString(allocator, getStringField(obj, "reply_to") orelse getStringField(obj, "replyTo"));
+    errdefer if (reply_to) |value| allocator.free(value);
+    const causation_id = try dupeOptionalString(allocator, getStringField(obj, "causation_id") orelse getStringField(obj, "causationId"));
+    errdefer if (causation_id) |value| allocator.free(value);
+
+    const ts = try parseOptionalI64Field(obj, "ts") orelse if (is_v1) return error.MissingA2DTimestamp else 0;
+    const attempt = try parseOptionalU32Field(obj, "attempt") orelse if (is_v1) return error.MissingA2DAttempt else 1;
+    const deadline_ms = try parseOptionalI64Field(obj, "deadline_ms") orelse try parseOptionalI64Field(obj, "deadlineMs");
+
     return .{
+        .version = if (is_v1) 1 else 1,
         .msgtype = msgtype,
+        .id = id,
+        .agent_id = agent_id,
+        .lease_id = lease_id,
+        .reply_to = reply_to,
+        .causation_id = causation_id,
+        .ts = ts,
+        .attempt = attempt,
+        .deadline_ms = deadline_ms,
         .inner_content_json = inner_content_json,
+        .legacy = !is_v1,
     };
 }
 
 pub fn extractInnerContent(allocator: std.mem.Allocator, content_json: []const u8) ![]u8 {
-    const envelope = try parseEnvelope(allocator, content_json);
-    return envelope.inner_content_json;
+    var envelope = try parseEnvelope(allocator, content_json);
+    defer envelope.deinit(allocator);
+    return try allocator.dupe(u8, envelope.inner_content_json);
 }
 
 pub fn parseMsgtype(allocator: std.mem.Allocator, content_json: []const u8) !A2DMsgtype {
@@ -629,6 +849,61 @@ test "runtime a2d_protocol parses only the top-level envelope msgtype" {
     try testing.expectEqual(A2DMsgtype.task_execute, try parseMsgtype(testing.allocator,
         \\{"content":{"msgtype":"tool.execute","prompt":"nested"},"msgtype":"task.execute"}
     ));
+}
+
+test "runtime a2d_protocol parses v1 task.execute envelope" {
+    const testing = std.testing;
+    var parsed = try parseEnvelope(testing.allocator,
+        \\{"v":1,"msgtype":"task.execute","id":"a2d-1","agent_id":"@agent:hs","lease_id":"lease-1","ts":1,"attempt":1,"content":{"task_id":"task-1","prompt":"hello"}}
+    );
+    defer parsed.deinit(testing.allocator);
+
+    try testing.expectEqual(A2DMsgtype.task_execute, parsed.msgtype);
+    try testing.expectEqualStrings("a2d-1", parsed.id.?);
+    try testing.expectEqualStrings("@agent:hs", parsed.agent_id.?);
+    try testing.expectEqualStrings("lease-1", parsed.lease_id.?);
+}
+
+test "runtime a2d_protocol normalizes legacy task.execute payload" {
+    const testing = std.testing;
+    var parsed = try parseEnvelope(testing.allocator,
+        \\{"msgtype":"task.execute","content":{"taskId":"task-1","prompt":"hello"}}
+    );
+    defer parsed.deinit(testing.allocator);
+
+    try testing.expectEqual(A2DMsgtype.task_execute, parsed.msgtype);
+    try testing.expect(parsed.id != null);
+    try testing.expectEqual(@as(u32, 1), parsed.version);
+}
+
+test "runtime a2d_protocol serializes tool.result v1 envelope" {
+    const testing = std.testing;
+    var meta = MessageMeta{
+        .id = try testing.allocator.dupe(u8, "reply-1"),
+        .agent_id = try testing.allocator.dupe(u8, "@agent:hs"),
+        .lease_id = try testing.allocator.dupe(u8, "lease-1"),
+        .ts = 1,
+        .attempt = 1,
+        .deadline_ms = null,
+        .reply_to = try testing.allocator.dupe(u8, "req-1"),
+        .causation_id = try testing.allocator.dupe(u8, "req-1"),
+    };
+    defer meta.deinit(testing.allocator);
+
+    const json = try serializeToolResult(testing.allocator, .{
+        .meta = meta,
+        .call_id = "call-1",
+        .status = .completed,
+        .output_text = "ok",
+        .structured_output = null,
+        .error_code = null,
+        .error_message = null,
+    });
+    defer testing.allocator.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("tool.result", parsed.value.object.get("msgtype").?.string);
 }
 
 fn expectContextAssignParseError(content_json: []const u8, expected_error: anytype) !void {

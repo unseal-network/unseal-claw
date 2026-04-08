@@ -20,6 +20,19 @@ pub const A2D_MSGTYPE_TASK_PROGRESS = "task.progress";
 pub const A2D_MSGTYPE_TASK_FORWARD = "task.forward";
 pub const A2D_MSGTYPE_CONTEXT_REQUEST = "context.request";
 pub const A2D_MSGTYPE_CONTEXT_ASSIGN = "context.assign";
+pub const A2D_MSGTYPE_CONTEXT_INVALIDATE = "context.invalidate";
+pub const A2D_MSGTYPE_TASK_ACCEPTED = "task.accepted";
+pub const A2D_MSGTYPE_TASK_CANCEL = "task.cancel";
+pub const A2D_MSGTYPE_TOOL_ACCEPTED = "tool.accepted";
+pub const A2D_MSGTYPE_TOOL_PROGRESS = "tool.progress";
+pub const A2D_MSGTYPE_TOOL_OUTPUT = "tool.output";
+pub const A2D_MSGTYPE_TOOL_RESULT = "tool.result";
+pub const A2D_MSGTYPE_TOOL_CANCEL = "tool.cancel";
+pub const A2D_MSGTYPE_CAPABILITY_LIST = "capability.list";
+pub const A2D_MSGTYPE_CAPABILITY_LIST_RESULT = "capability.list.result";
+pub const A2D_MSGTYPE_CAPABILITY_DESCRIBE = "capability.describe";
+pub const A2D_MSGTYPE_CAPABILITY_DESCRIBE_RESULT = "capability.describe.result";
+pub const A2D_MSGTYPE_ERROR = "error";
 
 /// D2D msgtype values
 pub const D2D_MSGTYPE_AUTH_REQUEST = "auth.request";
