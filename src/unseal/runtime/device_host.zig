@@ -208,6 +208,34 @@ fn buildLeaseMismatchError(
     };
 }
 
+fn buildReplyMeta(
+    allocator: std.mem.Allocator,
+    prefix: []const u8,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+) !a2d_protocol_mod.MessageMeta {
+    const request_id = envelope.id orelse return error.MissingA2DMessageId;
+    const response_id = try makeResponseId(allocator, prefix, request_id);
+    errdefer allocator.free(response_id);
+    const agent_id = try allocator.dupe(u8, envelope.agent_id orelse return error.MissingA2DAgentId);
+    errdefer allocator.free(agent_id);
+    const lease_id = try dupeOptional(allocator, envelope.lease_id);
+    errdefer if (lease_id) |value| allocator.free(value);
+    const reply_to = try allocator.dupe(u8, request_id);
+    errdefer allocator.free(reply_to);
+    const causation_id = try allocator.dupe(u8, request_id);
+    errdefer allocator.free(causation_id);
+    return .{
+        .id = response_id,
+        .agent_id = agent_id,
+        .lease_id = lease_id,
+        .ts = std.time.milliTimestamp(),
+        .attempt = 1,
+        .deadline_ms = null,
+        .reply_to = reply_to,
+        .causation_id = causation_id,
+    };
+}
+
 fn buildMemoryAwarePrompt(
     allocator: std.mem.Allocator,
     prompt: []const u8,
@@ -535,7 +563,12 @@ pub const DeviceRuntimeHost = struct {
         return next;
     }
 
-    fn executeTask(self: *DeviceRuntimeHost, execution: *const a2d_entry_mod.ExecutionOutcome) !void {
+    fn executeTask(
+        self: *DeviceRuntimeHost,
+        execution: *const a2d_entry_mod.ExecutionOutcome,
+        tracker_agent_id: ?[]const u8,
+        tracker_message_id: ?[]const u8,
+    ) !void {
         const agent_memory = self.agent_memory_cache.get(execution.execution_request.agent_id);
         const room_memory = if (execution.execution_request.room_id) |room_id| blk: {
             self.hydrateRoomWorkingMemory(room_id) catch |err| {
@@ -557,6 +590,32 @@ pub const DeviceRuntimeHost = struct {
 
         var result = try self.executor.executeConversationTurn(enriched.runtime_spec, enriched.execution_request);
         defer result.deinit();
+
+        const task_id = execution.execution_request.payload.conversational_turn.task_id orelse tracker_message_id orelse "task";
+        const reply_target: reply_bridge_mod.ReplyTarget = .{
+            .user_id = execution.execution_request.sender_user_id,
+            .device_id = execution.execution_request.sender_device_id,
+        };
+        var bridge = reply_bridge_mod.ReplyBridge.init(
+            self.allocator,
+            @ptrCast(self),
+            sendReply,
+            persistRoomEvent,
+        );
+        const reply_content: a2d_protocol_mod.TaskResultContent = .{
+            .task_id = task_id,
+            .status = .completed,
+            .message = result.assistant_output,
+            .err = null,
+        };
+        try bridge.sendTaskResult(reply_target, reply_content);
+        if (tracker_agent_id) |agent_id| {
+            if (tracker_message_id) |message_id| {
+                const reply_json = try a2d_protocol_mod.serializeTaskResult(self.allocator, reply_content);
+                defer self.allocator.free(reply_json);
+                try self.message_tracker.recordTerminalReply(agent_id, message_id, reply_json);
+            }
+        }
     }
 
     fn executeTool(
@@ -618,6 +677,82 @@ pub const DeviceRuntimeHost = struct {
         }
     }
 
+    fn sendAcceptedReply(
+        self: *DeviceRuntimeHost,
+        envelope: *const a2d_protocol_mod.ParsedEnvelope,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+    ) !void {
+        const agent_id = envelope.agent_id orelse return;
+        const message_id = envelope.id orelse return;
+
+        var meta = try buildReplyMeta(
+            self.allocator,
+            switch (envelope.msgtype) {
+                .task_execute => "task-accepted",
+                .tool_execute => "tool-accepted",
+                else => return,
+            },
+            envelope,
+        );
+        defer meta.deinit(self.allocator);
+
+        const target: reply_bridge_mod.ReplyTarget = .{
+            .user_id = sender_user_id,
+            .device_id = sender_device_id,
+        };
+        var bridge = reply_bridge_mod.ReplyBridge.init(
+            self.allocator,
+            @ptrCast(self),
+            sendReply,
+            persistRoomEvent,
+        );
+
+        const accepted_json = switch (envelope.msgtype) {
+            .task_execute => blk: {
+                var content_value = try a2d_protocol_mod.parseTaskExecuteContent(self.allocator, envelope.inner_content_json);
+                defer content_value.deinit(self.allocator);
+                const task_id = if (content_value.task_id) |value| value else message_id;
+                const content: a2d_protocol_mod.TaskAcceptedContent = .{
+                    .meta = .{
+                        .id = meta.id,
+                        .agent_id = meta.agent_id,
+                        .lease_id = meta.lease_id,
+                        .reply_to = meta.reply_to,
+                        .causation_id = meta.causation_id,
+                        .ts = meta.ts,
+                        .attempt = meta.attempt,
+                    },
+                    .task_id = task_id,
+                };
+                try bridge.sendTaskAccepted(target, content);
+                break :blk try a2d_protocol_mod.serializeTaskAccepted(self.allocator, content);
+            },
+            .tool_execute => blk: {
+                var content_value = try a2d_protocol_mod.parseToolExecuteContent(self.allocator, envelope.inner_content_json);
+                defer content_value.deinit(self.allocator);
+                const call_id = content_value.call_id;
+                const content: a2d_protocol_mod.ToolAcceptedContent = .{
+                    .meta = .{
+                        .id = meta.id,
+                        .agent_id = meta.agent_id,
+                        .lease_id = meta.lease_id,
+                        .reply_to = meta.reply_to,
+                        .causation_id = meta.causation_id,
+                        .ts = meta.ts,
+                        .attempt = meta.attempt,
+                    },
+                    .call_id = call_id,
+                };
+                try bridge.sendToolAccepted(target, content);
+                break :blk try a2d_protocol_mod.serializeToolAccepted(self.allocator, content);
+            },
+            else => return,
+        };
+        defer self.allocator.free(accepted_json);
+        try self.message_tracker.recordAcceptedReply(agent_id, message_id, accepted_json);
+    }
+
     pub fn handleVerifiedA2D(
         self: *DeviceRuntimeHost,
         sender_user_id: []const u8,
@@ -636,13 +771,12 @@ pub const DeviceRuntimeHost = struct {
                     if (tracker_message_id) |message_id| {
                         if (self.message_tracker.lookup(agent_id, message_id)) |replay| {
                             switch (replay.state) {
-                                .terminal_reply => {
+                                .terminal_reply, .accepted => {
                                     try self.sendToDevice(.{
                                         .user_id = sender_user_id,
                                         .device_id = sender_device_id,
                                     }, replay.message_json.?);
                                 },
-                                .accepted => {},
                             }
                             return;
                         }
@@ -694,6 +828,7 @@ pub const DeviceRuntimeHost = struct {
                             try self.message_tracker.recordAccepted(agent_id, message_id);
                         }
                     }
+                    try self.sendAcceptedReply(&envelope, sender_user_id, sender_device_id);
                 }
             },
             else => {},
@@ -732,7 +867,7 @@ pub const DeviceRuntimeHost = struct {
                 try self.sendContextRequest(value.sender_user_id, value.sender_device_id, value.reason);
             },
             .execution_ready => |execution| switch (execution.execution_request.mode) {
-                .conversational_turn => try self.executeTask(&execution),
+                .conversational_turn => try self.executeTask(&execution, envelope.agent_id, envelope.id),
                 .tool_call => try self.executeTool(&execution, envelope.agent_id, envelope.id),
             },
         }
@@ -893,6 +1028,19 @@ const DeviceHostFixture = struct {
             .msgtype = msgtype,
             .error_code = error_code,
         };
+    }
+
+    fn handleTaskExecuteRaw(self: *DeviceHostFixture, lease_id: []const u8, request_id: []const u8) !void {
+        self.state.send_to_device_request.deinit();
+        self.state.send_to_device_count = 0;
+
+        const task_execute_json = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"v\":1,\"msgtype\":\"task.execute\",\"id\":{f},\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"taskId\":\"task-1\",\"prompt\":\"hello\"}}}}",
+            .{ std.json.fmt(request_id, .{}), std.json.fmt(lease_id, .{}) },
+        );
+        defer self.allocator.free(task_execute_json);
+        try self.host.handleVerifiedA2D("@alice:example.com", "device-a", task_execute_json, 1_700_000_000_001);
     }
 };
 
@@ -1238,4 +1386,22 @@ test "DeviceRuntimeHost rejects execution lease mismatch with protocol error" {
 
     try testing.expectEqualStrings("error", reply.msgtype);
     try testing.expectEqualStrings("lease_mismatch", reply.error_code.?);
+}
+
+test "DeviceRuntimeHost replays terminal reply for duplicate task.execute request" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleTaskExecuteRaw("lease-current", "req-1");
+
+    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_count);
+    const first_body = try testing.allocator.dupe(u8, fixture.state.send_to_device_request.body.?);
+    defer testing.allocator.free(first_body);
+    try testing.expect(std.mem.indexOf(u8, first_body, "\"task.result\"") != null);
+
+    try fixture.handleTaskExecuteRaw("lease-current", "req-1");
+
+    try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_count);
+    try testing.expectEqualStrings(first_body, fixture.state.send_to_device_request.body.?);
 }
