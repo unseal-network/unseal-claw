@@ -123,6 +123,7 @@ fn buildHistoryEventFromStoredEvent(
         else => {
             return try ops_models_mod.buildHistoryEvent(allocator, .{
                 .room_id = room_id,
+                .event_order = event.event_order,
                 .event_id = event.event_id,
                 .sender = event.sender,
                 .event_type = event.event_type,
@@ -151,6 +152,7 @@ fn buildHistoryEventFromStoredEvent(
 
     return try ops_models_mod.buildHistoryEvent(allocator, .{
         .room_id = room_id,
+        .event_order = event.event_order,
         .event_id = event.event_id,
         .sender = event.sender,
         .event_type = event.event_type,

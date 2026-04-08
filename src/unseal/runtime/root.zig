@@ -11,10 +11,13 @@ const a2d_entry_mod = @import("a2d_entry.zig");
 const a2d_protocol_mod = @import("a2d_protocol.zig");
 const memory_client_mod = @import("memory_client.zig");
 const skill_client_mod = @import("skill_client.zig");
+const ops_models_mod = @import("ops_models.zig");
 const reply_bridge_mod = @import("reply_bridge.zig");
 const compat_cases_mod = @import("compat_cases.zig");
 const chat_models_mod = @import("chat_models.zig");
 const chat_local_mod = @import("chat_local.zig");
+const chat_online_mod = @import("chat_online.zig");
+const chat_repl_mod = @import("chat_repl.zig");
 
 // When `zig test src/unseal/runtime/root.zig` is run directly, this file
 // becomes the root module. Export a local `tools` module so runtime-local test
@@ -82,6 +85,11 @@ pub const ChatOutputMode = chat_models_mod.OutputMode;
 pub const ChatSingleTurnResult = chat_models_mod.SingleTurnResult;
 pub const ChatContextRequesterFn = chat_local_mod.ContextRequesterFn;
 pub const LocalChatExecutor = chat_local_mod.LocalChatExecutor;
+pub const OnlineChatExecutor = chat_online_mod.OnlineChatExecutor;
+pub const ChatReplSession = chat_repl_mod.LocalReplSession;
+pub const ChatRepl = chat_repl_mod;
+pub const SendRouteKind = ops_models_mod.SendRouteKind;
+pub const DirectMessageResolution = ops_models_mod.DirectMessageResolution;
 pub const leaseDirForCredentialsPath = chat_local_mod.leaseDirForCredentialsPath;
 
 const std = @import("std");

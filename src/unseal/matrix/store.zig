@@ -130,6 +130,7 @@ pub const RoomStateRow = struct {
     }
 };
 pub const StoredEvent = struct {
+    event_order: i64 = 0,
     event_id: []u8,
     sender: []u8,
     event_type: []u8,
@@ -952,7 +953,7 @@ pub const MatrixStore = struct {
         limit: u32,
     ) ![]StoredEvent {
         const sql =
-            "SELECT event_id, sender, event_type, content_json, decrypted_json, origin_server_ts " ++
+            "SELECT rowid, event_id, sender, event_type, content_json, decrypted_json, origin_server_ts " ++
             "FROM room_events WHERE room_id = ?1 " ++
             "ORDER BY origin_server_ts DESC, rowid ASC LIMIT ?2";
         var stmt: ?*c.sqlite3_stmt = null;
@@ -970,32 +971,34 @@ pub const MatrixStore = struct {
             rc = c.sqlite3_step(stmt);
             if (rc == c.SQLITE_DONE) break;
             if (rc != c.SQLITE_ROW) return error.StepFailed;
-            const eid_ptr = c.sqlite3_column_text(stmt, 0);
-            const eid_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+            const event_order: i64 = c.sqlite3_column_int64(stmt, 0);
+            const eid_ptr = c.sqlite3_column_text(stmt, 1);
+            const eid_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
             const event_id = try allocator.dupe(u8, eid_ptr[0..eid_len]);
             errdefer allocator.free(event_id);
-            const sndr_ptr = c.sqlite3_column_text(stmt, 1);
-            const sndr_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+            const sndr_ptr = c.sqlite3_column_text(stmt, 2);
+            const sndr_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
             const sender = try allocator.dupe(u8, sndr_ptr[0..sndr_len]);
             errdefer allocator.free(sender);
-            const et_ptr = c.sqlite3_column_text(stmt, 2);
-            const et_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
+            const et_ptr = c.sqlite3_column_text(stmt, 3);
+            const et_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 3));
             const event_type = try allocator.dupe(u8, et_ptr[0..et_len]);
             errdefer allocator.free(event_type);
-            const cj_ptr = c.sqlite3_column_text(stmt, 3);
-            const cj_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 3));
+            const cj_ptr = c.sqlite3_column_text(stmt, 4);
+            const cj_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 4));
             const content_json = try allocator.dupe(u8, cj_ptr[0..cj_len]);
             errdefer allocator.free(content_json);
-            const decrypted_json: ?[]u8 = if (c.sqlite3_column_type(stmt, 4) == c.SQLITE_NULL)
+            const decrypted_json: ?[]u8 = if (c.sqlite3_column_type(stmt, 5) == c.SQLITE_NULL)
                 null
             else blk: {
-                const dj_ptr = c.sqlite3_column_text(stmt, 4);
-                const dj_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 4));
+                const dj_ptr = c.sqlite3_column_text(stmt, 5);
+                const dj_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 5));
                 break :blk try allocator.dupe(u8, dj_ptr[0..dj_len]);
             };
             errdefer if (decrypted_json) |d| allocator.free(d);
-            const ts: i64 = c.sqlite3_column_int64(stmt, 5);
+            const ts: i64 = c.sqlite3_column_int64(stmt, 6);
             try events.append(allocator, StoredEvent{
+                .event_order = event_order,
                 .event_id = event_id,
                 .sender = sender,
                 .event_type = event_type,
