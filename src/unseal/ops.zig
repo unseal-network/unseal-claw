@@ -315,6 +315,20 @@ fn writeJsonString(writer: anytype, value: []const u8) !void {
     try writer.print("{f}", .{std.json.fmt(value, .{})});
 }
 
+fn sendRouteKindString(kind: ops_models_mod.SendRouteKind) []const u8 {
+    return switch (kind) {
+        .room => "room",
+        .direct_message => "direct_message",
+    };
+}
+
+fn directMessageResolutionString(resolution: ops_models_mod.DirectMessageResolution) []const u8 {
+    return switch (resolution) {
+        .existing => "existing",
+        .created => "created",
+    };
+}
+
 fn renderSendResult(writer: anytype, result: ops_models_mod.SendResult, mode: ops_render_mod.OutputMode) !void {
     switch (mode) {
         .text => {
@@ -328,6 +342,20 @@ fn renderSendResult(writer: anytype, result: ops_models_mod.SendResult, mode: op
             try writer.writeByte('{');
             try writer.writeAll("\"destination\":");
             try writeJsonString(writer, result.destination);
+            try writer.writeAll(",\"route_kind\":");
+            try writeJsonString(writer, sendRouteKindString(result.route_kind));
+            try writer.writeAll(",\"direct_message_resolution\":");
+            if (result.direct_message_resolution) |resolution| {
+                try writeJsonString(writer, directMessageResolutionString(resolution));
+            } else {
+                try writer.writeAll("null");
+            }
+            try writer.writeAll(",\"target_user_id\":");
+            if (result.target_user_id) |target_user_id| {
+                try writeJsonString(writer, target_user_id);
+            } else {
+                try writer.writeAll("null");
+            }
             try writer.writeAll(",\"event_type\":");
             try writeJsonString(writer, result.event_type);
             try writer.writeAll(",\"event_id\":");
@@ -1669,6 +1697,9 @@ test "ops chat command returns resolved room information as json" {
     );
 
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"destination\":\"!dm-room:hs.example\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"route_kind\":\"direct_message\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"direct_message_resolution\":\"existing\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"target_user_id\":\"@target:hs.example\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"event_type\":\"m.room.message\"") != null);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
@@ -1837,6 +1868,9 @@ test "ops send command renders structured result in json mode" {
     );
 
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"destination\":\"!ops-room:hs.example\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"route_kind\":\"room\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"direct_message_resolution\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"target_user_id\":null") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"event_type\":\"m.room.message\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"event_id\":\"$event\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"transaction_id\":") != null);

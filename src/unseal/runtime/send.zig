@@ -130,6 +130,9 @@ fn buildSendResult(
     allocator: std.mem.Allocator,
     destination: []const u8,
     event_type: []const u8,
+    route_kind: ops_models_mod.SendRouteKind,
+    direct_message_resolution: ?ops_models_mod.DirectMessageResolution,
+    target_user_id: ?[]const u8,
     event_id: []u8,
     transaction_id: []u8,
 ) !ops_models_mod.SendResult {
@@ -140,14 +143,27 @@ fn buildSendResult(
     errdefer allocator.free(destination_owned);
     const event_type_owned = try allocator.dupe(u8, event_type);
     errdefer allocator.free(event_type_owned);
+    const target_user_id_owned = if (target_user_id) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (target_user_id_owned) |value| allocator.free(value);
 
     return .{
         .destination = destination_owned,
         .event_type = event_type_owned,
+        .route_kind = route_kind,
+        .direct_message_resolution = direct_message_resolution,
+        .target_user_id = target_user_id_owned,
         .event_id = event_id,
         .transaction_id = transaction_id,
     };
 }
+
+const DirectMessageRoute = struct {
+    room_id: []u8,
+    resolution: ops_models_mod.DirectMessageResolution,
+};
 
 pub fn sendRoomEvent(
     allocator: std.mem.Allocator,
@@ -194,7 +210,16 @@ pub fn sendRoomMessage(
         txn_id,
     );
 
-    return buildSendResult(allocator, room_id, "m.room.message", event_id, txn_id);
+    return buildSendResult(
+        allocator,
+        room_id,
+        "m.room.message",
+        .room,
+        null,
+        null,
+        event_id,
+        txn_id,
+    );
 }
 
 pub fn resolveDirectMessageRoom(
@@ -203,9 +228,12 @@ pub fn resolveDirectMessageRoom(
     matrix: *client_mod.MatrixClient,
     sender_user_id: []const u8,
     target_user_id: []const u8,
-) ![]u8 {
+) !DirectMessageRoute {
     if (try store.findDirectMessageRoom(allocator, sender_user_id, target_user_id)) |room_id| {
-        return room_id;
+        return .{
+            .room_id = room_id,
+            .resolution = .existing,
+        };
     }
 
     const room_id = try matrix.createDirectMessageRoom(target_user_id);
@@ -215,7 +243,10 @@ pub fn resolveDirectMessageRoom(
     try store.upsertRoomMember(room_id, sender_user_id, "join", null);
     try store.upsertRoomMember(room_id, target_user_id, "invite", null);
 
-    return room_id;
+    return .{
+        .room_id = room_id,
+        .resolution = .created,
+    };
 }
 
 pub fn sendDirectMessage(
@@ -229,23 +260,39 @@ pub fn sendDirectMessage(
     mentions: []const []const u8,
     reply_to: ?[]const u8,
 ) !ops_models_mod.SendResult {
-    const room_id = try resolveDirectMessageRoom(
+    const route = try resolveDirectMessageRoom(
         allocator,
         store,
         matrix,
         sender_user_id,
         target_user_id,
     );
-    defer allocator.free(room_id);
+    defer allocator.free(route.room_id);
 
-    return sendRoomMessage(
+    const content_json = try buildRoomMessageContentJson(allocator, message, mentions, reply_to);
+    defer allocator.free(content_json);
+
+    const txn_id = try nextTxnId(allocator, "ops-room");
+    errdefer allocator.free(txn_id);
+
+    const event_id = try key_manager.sendRoomEvent(
         allocator,
-        key_manager,
         sender_user_id,
-        room_id,
-        message,
-        mentions,
-        reply_to,
+        route.room_id,
+        "m.room.message",
+        content_json,
+        txn_id,
+    );
+
+    return buildSendResult(
+        allocator,
+        route.room_id,
+        "m.room.message",
+        .direct_message,
+        route.resolution,
+        target_user_id,
+        event_id,
+        txn_id,
     );
 }
 
@@ -599,6 +646,9 @@ test "sendRoomEvent returns normalized send result DTO" {
 
     try std.testing.expectEqualStrings("!room:hs.example", result.destination);
     try std.testing.expectEqualStrings("m.room.message", result.event_type);
+    try std.testing.expectEqual(ops_models_mod.SendRouteKind.room, result.route_kind);
+    try std.testing.expect(result.direct_message_resolution == null);
+    try std.testing.expect(result.target_user_id == null);
     try std.testing.expect(result.event_id != null);
     try std.testing.expect(result.transaction_id != null);
     try std.testing.expect(std.mem.startsWith(u8, result.transaction_id.?, "ops-room-"));
@@ -663,6 +713,9 @@ test "chat reuses existing dm room for target user id" {
     try std.testing.expect(state.last_url != null);
     try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/rooms/%21dm-a%3Ahs.example/send/m.room.message/") != null);
     try std.testing.expectEqualStrings("!dm-a:hs.example", result.destination);
+    try std.testing.expectEqual(ops_models_mod.SendRouteKind.direct_message, result.route_kind);
+    try std.testing.expectEqual(ops_models_mod.DirectMessageResolution.existing, result.direct_message_resolution.?);
+    try std.testing.expectEqualStrings("@target:hs.example", result.target_user_id.?);
 }
 
 test "chat creates dm room when no existing dm is found" {
@@ -713,6 +766,9 @@ test "chat creates dm room when no existing dm is found" {
     try std.testing.expect(state.last_url != null);
     try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/rooms/%21created-dm%3Ahs.example/send/m.room.message/") != null);
     try std.testing.expectEqualStrings("!created-dm:hs.example", result.destination);
+    try std.testing.expectEqual(ops_models_mod.SendRouteKind.direct_message, result.route_kind);
+    try std.testing.expectEqual(ops_models_mod.DirectMessageResolution.created, result.direct_message_resolution.?);
+    try std.testing.expectEqualStrings("@target:hs.example", result.target_user_id.?);
 
     const resolved_room_id = try store.findDirectMessageRoom(allocator, "@local:hs.example", "@target:hs.example");
     defer if (resolved_room_id) |room_id| allocator.free(room_id);

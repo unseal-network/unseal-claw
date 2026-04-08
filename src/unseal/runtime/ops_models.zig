@@ -233,15 +233,29 @@ pub fn buildRuntimeStatus(
     };
 }
 
+pub const SendRouteKind = enum {
+    room,
+    direct_message,
+};
+
+pub const DirectMessageResolution = enum {
+    existing,
+    created,
+};
+
 pub const SendResult = struct {
     destination: []u8,
     event_type: []u8,
+    route_kind: SendRouteKind,
+    direct_message_resolution: ?DirectMessageResolution,
+    target_user_id: ?[]u8,
     event_id: ?[]u8,
     transaction_id: ?[]u8,
 
     pub fn deinit(self: SendResult, allocator: std.mem.Allocator) void {
         allocator.free(self.destination);
         allocator.free(self.event_type);
+        if (self.target_user_id) |value| allocator.free(value);
         if (self.event_id) |value| allocator.free(value);
         if (self.transaction_id) |value| allocator.free(value);
     }

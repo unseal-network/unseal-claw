@@ -40,8 +40,14 @@ fn renderMemberSummaryText(writer: anytype, member: ops_models_mod.MemberSummary
     try writer.writeByte('\n');
 }
 
+fn historyEventTextPayload(event: ops_models_mod.HistoryEvent) []const u8 {
+    if (event.body) |body| return body;
+    if (event.is_encrypted and !event.is_decrypted) return "encrypted message (not decrypted)";
+    return event.normalized_content_json;
+}
+
 fn renderHistoryEventText(writer: anytype, event: ops_models_mod.HistoryEvent) !void {
-    const payload = event.body orelse event.normalized_content_json;
+    const payload = historyEventTextPayload(event);
     try writer.print("{d}\t{s}\t{s}\t{s}\n", .{
         event.origin_server_ts,
         event.event_id,
@@ -349,4 +355,30 @@ pub fn renderRuntimeStatus(writer: anytype, status: ops_models_mod.RuntimeStatus
             try writer.writeByte('\n');
         },
     }
+}
+
+test "renderHistoryEvents text hides undecrypted encrypted payloads" {
+    // Regression: text history output must not dump ciphertext JSON for undecrypted events.
+    const event = try ops_models_mod.buildHistoryEvent(std.testing.allocator, .{
+        .room_id = "!room:hs",
+        .event_id = "$event",
+        .sender = "@alice:hs",
+        .event_type = "m.room.encrypted",
+        .origin_server_ts = 123,
+        .body = null,
+        .message_type = null,
+        .is_encrypted = true,
+        .is_decrypted = false,
+        .raw_content_json = "{\"ciphertext\":\"secret\"}",
+        .normalized_content_json = "{\"ciphertext\":\"secret\"}",
+    });
+    defer event.deinit(std.testing.allocator);
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+
+    try renderHistoryEvents(stdout_buf.writer(std.testing.allocator), &.{event}, .text);
+
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "encrypted message (not decrypted)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"ciphertext\":\"secret\"") == null);
 }
