@@ -54,6 +54,19 @@ pub const CapabilityKind = enum {
     device,
 };
 
+pub const D2DPayload = struct {
+    room_id: []u8,
+    event_type: []u8,
+    content_json: []u8,
+
+    pub fn deinit(self: *D2DPayload, allocator: std.mem.Allocator) void {
+        allocator.free(self.room_id);
+        allocator.free(self.event_type);
+        allocator.free(self.content_json);
+        self.* = undefined;
+    }
+};
+
 pub const CommandMeta = struct {
     message_id: []u8,
     agent_id: []u8,
@@ -200,10 +213,12 @@ pub const ContextInvalidateCommand = struct {
 pub const TaskExecuteCommand = struct {
     task_id: ?[]u8,
     prompt: []u8,
+    d2d_payload: ?D2DPayload = null,
 
     pub fn deinit(self: *TaskExecuteCommand, allocator: std.mem.Allocator) void {
         freeOptional(allocator, self.task_id);
         allocator.free(self.prompt);
+        if (self.d2d_payload) |*value| value.deinit(allocator);
         self.* = undefined;
     }
 };
@@ -223,11 +238,13 @@ pub const ToolExecuteCommand = struct {
     call_id: []u8,
     tool_name: []u8,
     arguments_json: []u8,
+    d2d_payload: ?D2DPayload = null,
 
     pub fn deinit(self: *ToolExecuteCommand, allocator: std.mem.Allocator) void {
         allocator.free(self.call_id);
         allocator.free(self.tool_name);
         allocator.free(self.arguments_json);
+        if (self.d2d_payload) |*value| value.deinit(allocator);
         self.* = undefined;
     }
 };
@@ -282,6 +299,8 @@ pub const TaskResultEvent = struct {
     structured_output: ?[]u8 = null,
     error_code: ?[]u8 = null,
     error_message: ?[]u8 = null,
+    // Legacy wire adapters still translate the current message/error wire
+    // fields into this canonical model in later tasks.
 
     pub fn deinit(self: *TaskResultEvent, allocator: std.mem.Allocator) void {
         allocator.free(self.task_id);
@@ -421,6 +440,7 @@ pub const A2DCommand = struct {
         agent_id: []const u8,
         task_id: []const u8,
         prompt: []const u8,
+        d2d_payload: ?D2DPayload,
     ) !A2DCommand {
         var meta = CommandMeta{
             .message_id = try allocator.dupe(u8, message_id),
@@ -437,6 +457,11 @@ pub const A2DCommand = struct {
         var payload = TaskExecuteCommand{
             .task_id = try allocator.dupe(u8, task_id),
             .prompt = try allocator.dupe(u8, prompt),
+            .d2d_payload = if (d2d_payload) |value| D2DPayload{
+                .room_id = try allocator.dupe(u8, value.room_id),
+                .event_type = try allocator.dupe(u8, value.event_type),
+                .content_json = try allocator.dupe(u8, value.content_json),
+            } else null,
         };
         errdefer payload.deinit(allocator);
 
@@ -524,11 +549,40 @@ pub const BusinessEvent = struct {
     }
 };
 
-test "task execute command owns prompt and task id" {
+test "task execute command copies mutable fields and d2d payload" {
     const testing = std.testing;
 
-    var command = try A2DCommand.initTaskExecute(testing.allocator, "cmd-1", "agent-a", "task-1", "do the thing");
+    var message_id = [_]u8{ 'c', 'm', 'd', '-', '1' };
+    var agent_id = [_]u8{ 'a', 'g', 'e', 'n', 't', '-', 'a' };
+    var task_id = [_]u8{ 't', 'a', 's', 'k', '-', '1' };
+    var prompt = [_]u8{ 'd', 'o', ' ', 't', 'h', 'e', ' ', 't', 'h', 'i', 'n', 'g' };
+    var room_id = [_]u8{ '!', 'r', 'o', 'o', 'm', ':', 't', 'e', 's', 't' };
+    var event_type = [_]u8{ 'm', '.', 'r', 'o', 'o', 'm', '.', 'm', 'e', 's', 's', 'a', 'g', 'e' };
+    var content_json = [_]u8{ '{', '"', 'b', 'o', 'd', 'y', '"', ':', '"', 'h', 'i', '"', '}' };
+
+    const d2d_payload = D2DPayload{
+        .room_id = room_id[0..],
+        .event_type = event_type[0..],
+        .content_json = content_json[0..],
+    };
+
+    var command = try A2DCommand.initTaskExecute(
+        testing.allocator,
+        message_id[0..],
+        agent_id[0..],
+        task_id[0..],
+        prompt[0..],
+        d2d_payload,
+    );
     defer command.deinit(testing.allocator);
+
+    message_id[0] = 'C';
+    agent_id[0] = 'A';
+    task_id[0] = 'T';
+    prompt[0] = 'D';
+    room_id[0] = '?';
+    event_type[0] = '?';
+    content_json[1] = '!';
 
     try testing.expectEqualStrings("cmd-1", command.meta.message_id);
     try testing.expectEqualStrings("agent-a", command.meta.agent_id);
@@ -537,26 +591,46 @@ test "task execute command owns prompt and task id" {
         .task_execute => |payload| {
             try testing.expectEqualStrings("task-1", payload.task_id.?);
             try testing.expectEqualStrings("do the thing", payload.prompt);
+            try testing.expect(payload.d2d_payload != null);
+            try testing.expectEqualStrings("!room:test", payload.d2d_payload.?.room_id);
+            try testing.expectEqualStrings("m.room.message", payload.d2d_payload.?.event_type);
+            try testing.expectEqualStrings("{\"body\":\"hi\"}", payload.d2d_payload.?.content_json);
         },
         else => unreachable,
     }
 }
 
-test "task result event owns output text and error details" {
+test "task result event copies mutable fields and error details" {
     const testing = std.testing;
+
+    var event_id = [_]u8{ 'e', 'v', 't', '-', '1' };
+    var agent_id = [_]u8{ 'a', 'g', 'e', 'n', 't', '-', 'a' };
+    var task_id = [_]u8{ 't', 'a', 's', 'k', '-', '1' };
+    var output_text = [_]u8{ 's', 't', 'i', 'l', 'l', ' ', 'w', 'o', 'r', 'k', 'i', 'n', 'g' };
+    var structured_output = [_]u8{ '{', '"', 's', 't', 'e', 'p', '"', ':', '1', '}' };
+    var error_code = [_]u8{ 'E', '_', 'T', 'A', 'S', 'K' };
+    var error_message = [_]u8{ 'b', 'o', 'o', 'm' };
 
     var event = try BusinessEvent.initTaskResult(
         testing.allocator,
-        "evt-1",
-        "agent-a",
-        "task-1",
+        event_id[0..],
+        agent_id[0..],
+        task_id[0..],
         .failed,
-        "still working",
-        "{\"step\":1}",
-        "E_TASK",
-        "boom",
+        output_text[0..],
+        structured_output[0..],
+        error_code[0..],
+        error_message[0..],
     );
     defer event.deinit(testing.allocator);
+
+    event_id[0] = 'E';
+    agent_id[0] = 'A';
+    task_id[0] = 'T';
+    output_text[0] = 'S';
+    structured_output[1] = '!';
+    error_code[0] = 'X';
+    error_message[0] = 'B';
 
     try testing.expectEqualStrings("evt-1", event.meta.message_id);
     try testing.expectEqualStrings("agent-a", event.meta.agent_id);
