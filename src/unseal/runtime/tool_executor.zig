@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const a2d_types_mod = @import("../a2d/types.zig");
 const execution_request_mod = @import("execution_request.zig");
 pub const SharedTools = @import("tool_test_compat.zig");
 
@@ -26,6 +27,21 @@ pub const ToolExecutor = struct {
     fn findTool(comptime ToolsApi: type, tools: []const ToolsApi.Tool, name: []const u8) ?ToolsApi.Tool {
         for (tools) |tool| {
             if (std.ascii.eqlIgnoreCase(tool.name(), name)) return tool;
+        }
+        return null;
+    }
+
+    fn roomIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?a2d_types_mod.D2DPayload) !?[]u8 {
+        if (payload) |value| return try allocator.dupe(u8, value.room_id);
+        return null;
+    }
+
+    fn threadIdFromD2DPayload(
+        allocator: std.mem.Allocator,
+        payload: ?a2d_types_mod.D2DPayload,
+    ) !?[]u8 {
+        if (payload) |value| {
+            if (value.thread_id) |thread_id| return try allocator.dupe(u8, thread_id);
         }
         return null;
     }
@@ -79,6 +95,33 @@ pub const ToolExecutor = struct {
             .success = execution.success,
             .output = output,
         };
+    }
+
+    pub fn buildToolExecutionRequest(
+        allocator: std.mem.Allocator,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        agent_id: []const u8,
+        payload: a2d_types_mod.ToolExecuteCommand,
+    ) !execution_request_mod.ExecutionRequest {
+        var request = execution_request_mod.ExecutionRequest{
+            .sender_user_id = try allocator.dupe(u8, sender_user_id),
+            .sender_device_id = try allocator.dupe(u8, sender_device_id),
+            .agent_id = try allocator.dupe(u8, agent_id),
+            .mode = .tool_call,
+            .room_id = try roomIdFromD2DPayload(allocator, payload.d2d_payload),
+            .thread_id = try threadIdFromD2DPayload(allocator, payload.d2d_payload),
+            .payload = .{
+                .tool_call = .{
+                    .call_id = try allocator.dupe(u8, payload.call_id),
+                    .tool_name = try allocator.dupe(u8, payload.tool_name),
+                    .arguments_json = try allocator.dupe(u8, payload.arguments_json),
+                },
+            },
+        };
+        errdefer request.deinit(allocator);
+        try request.validate();
+        return request;
     }
 };
 
@@ -250,4 +293,33 @@ test "tool executor rejects valid json arguments that are not objects" {
 
         try testing.expectError(error.InvalidToolArguments, executor.execute(SharedTools, &tools, request));
     }
+}
+
+test "tool executor request builder uses typed thread id without reparsing d2d content" {
+    const testing = std.testing;
+
+    var payload = a2d_types_mod.ToolExecuteCommand{
+        .call_id = try testing.allocator.dupe(u8, "call-1"),
+        .tool_name = try testing.allocator.dupe(u8, "shell"),
+        .arguments_json = try testing.allocator.dupe(u8, "{\"command\":\"pwd\"}"),
+        .d2d_payload = .{
+            .room_id = try testing.allocator.dupe(u8, "!room:test"),
+            .thread_id = try testing.allocator.dupe(u8, "$thread"),
+            .event_type = try testing.allocator.dupe(u8, "m.room.message"),
+            .content_json = try testing.allocator.dupe(u8, "not-json"),
+        },
+    };
+    defer payload.deinit(testing.allocator);
+
+    var request = try ToolExecutor.buildToolExecutionRequest(
+        testing.allocator,
+        "@alice:example.com",
+        "device-a",
+        "agent-a",
+        payload,
+    );
+    defer request.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("!room:test", request.room_id.?);
+    try testing.expectEqualStrings("$thread", request.thread_id.?);
 }
