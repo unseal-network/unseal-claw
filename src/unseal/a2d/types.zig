@@ -57,6 +57,7 @@ fn cloneD2DPayload(allocator: std.mem.Allocator, payload: D2DPayload) !D2DPayloa
         .room_id = try allocator.dupe(u8, payload.room_id),
         .event_type = try allocator.dupe(u8, payload.event_type),
         .content_json = try allocator.dupe(u8, payload.content_json),
+        .thread_id = try dupeOptional(allocator, payload.thread_id),
     };
     errdefer owned.deinit(allocator);
     return owned;
@@ -106,11 +107,13 @@ pub const D2DPayload = struct {
     room_id: []u8,
     event_type: []u8,
     content_json: []u8,
+    thread_id: ?[]u8 = null,
 
     pub fn deinit(self: *D2DPayload, allocator: std.mem.Allocator) void {
         allocator.free(self.room_id);
         allocator.free(self.event_type);
         allocator.free(self.content_json);
+        freeOptional(allocator, self.thread_id);
         self.* = undefined;
     }
 };
@@ -152,6 +155,19 @@ pub const EventMeta = struct {
         freeOptional(allocator, self.reply_to);
         freeOptional(allocator, self.causation_id);
         self.* = undefined;
+    }
+
+    pub fn clone(self: EventMeta, allocator: std.mem.Allocator) !EventMeta {
+        return .{
+            .message_id = try allocator.dupe(u8, self.message_id),
+            .agent_id = try allocator.dupe(u8, self.agent_id),
+            .lease_id = try dupeOptional(allocator, self.lease_id),
+            .reply_to = try dupeOptional(allocator, self.reply_to),
+            .causation_id = try dupeOptional(allocator, self.causation_id),
+            .ts = self.ts,
+            .attempt = self.attempt,
+            .deadline_ms = self.deadline_ms,
+        };
     }
 };
 
@@ -209,6 +225,17 @@ pub const CapabilityDescriptor = struct {
         allocator.free(self.summary);
         freeOptional(allocator, self.parameters_json);
         self.* = undefined;
+    }
+
+    pub fn clone(self: CapabilityDescriptor, allocator: std.mem.Allocator) !CapabilityDescriptor {
+        return .{
+            .name = try allocator.dupe(u8, self.name),
+            .kind = self.kind,
+            .summary = try allocator.dupe(u8, self.summary),
+            .direct_callable = self.direct_callable,
+            .requires_agent = self.requires_agent,
+            .parameters_json = try dupeOptional(allocator, self.parameters_json),
+        };
     }
 };
 
@@ -549,6 +576,82 @@ pub const BusinessEvent = struct {
         self.meta.deinit(allocator);
         self.* = undefined;
     }
+
+    pub fn clone(self: BusinessEvent, allocator: std.mem.Allocator) !BusinessEvent {
+        var event = BusinessEvent{
+            .meta = try self.meta.clone(allocator),
+            .payload = undefined,
+        };
+        errdefer event.meta.deinit(allocator);
+
+        event.payload = switch (self.payload) {
+            .task_accepted => |value| .{ .task_accepted = .{
+                .task_id = try allocator.dupe(u8, value.task_id),
+            } },
+            .task_progress => |value| .{ .task_progress = .{
+                .task_id = try allocator.dupe(u8, value.task_id),
+                .status = try allocator.dupe(u8, value.status),
+                .percent = value.percent,
+                .message = try dupeOptional(allocator, value.message),
+            } },
+            .task_result => |value| .{ .task_result = .{
+                .task_id = try allocator.dupe(u8, value.task_id),
+                .status = value.status,
+                .output_text = try dupeOptional(allocator, value.output_text),
+                .structured_output = try dupeOptional(allocator, value.structured_output),
+                .error_code = try dupeOptional(allocator, value.error_code),
+                .error_message = try dupeOptional(allocator, value.error_message),
+            } },
+            .tool_accepted => |value| .{ .tool_accepted = .{
+                .call_id = try allocator.dupe(u8, value.call_id),
+            } },
+            .tool_progress => |value| .{ .tool_progress = .{
+                .call_id = try allocator.dupe(u8, value.call_id),
+                .status = try allocator.dupe(u8, value.status),
+                .percent = value.percent,
+                .message = try dupeOptional(allocator, value.message),
+            } },
+            .tool_output => |value| .{ .tool_output = .{
+                .call_id = try allocator.dupe(u8, value.call_id),
+                .output_text = try dupeOptional(allocator, value.output_text),
+                .structured_output = try dupeOptional(allocator, value.structured_output),
+            } },
+            .tool_result => |value| .{ .tool_result = .{
+                .call_id = try allocator.dupe(u8, value.call_id),
+                .status = value.status,
+                .output_text = try dupeOptional(allocator, value.output_text),
+                .structured_output = try dupeOptional(allocator, value.structured_output),
+                .error_code = try dupeOptional(allocator, value.error_code),
+                .error_message = try dupeOptional(allocator, value.error_message),
+            } },
+            .capability_list_result => |value| blk: {
+                const capabilities = try allocator.alloc(CapabilityDescriptor, value.capabilities.len);
+                errdefer allocator.free(capabilities);
+                var initialized: usize = 0;
+                errdefer {
+                    for (capabilities[0..initialized]) |*descriptor| descriptor.deinit(allocator);
+                    allocator.free(capabilities);
+                }
+                for (value.capabilities, 0..) |descriptor, index| {
+                    capabilities[index] = try descriptor.clone(allocator);
+                    initialized += 1;
+                }
+                break :blk .{ .capability_list_result = .{ .capabilities = capabilities } };
+            },
+            .capability_describe_result => |value| .{ .capability_describe_result = .{
+                .capability = try value.capability.clone(allocator),
+            } },
+            .protocol_error => |value| .{ .protocol_error = .{
+                .code = try allocator.dupe(u8, value.code),
+                .message = try allocator.dupe(u8, value.message),
+                .retryable = value.retryable,
+                .related_id = try dupeOptional(allocator, value.related_id),
+                .details_json = try dupeOptional(allocator, value.details_json),
+            } },
+        };
+        return event;
+    }
+
     pub fn initTaskResult(
         allocator: std.mem.Allocator,
         message_id: []const u8,
@@ -609,6 +712,7 @@ test "task execute command copies mutable fields and d2d payload" {
         .room_id = room_id[0..],
         .event_type = event_type[0..],
         .content_json = content_json[0..],
+        .thread_id = null,
     };
 
     var command = try A2DCommand.initTaskExecute(

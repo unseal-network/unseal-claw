@@ -5,9 +5,11 @@
 
 const envelope = @import("../a2d/envelope.zig");
 const reply = @import("../a2d/reply.zig");
+const types = @import("../a2d/types.zig");
 const std = @import("std");
 
 pub const D2DPayload = envelope.D2DPayload;
+pub const StsPayload = types.StsPayload;
 pub const TaskExecuteContent = envelope.TaskExecuteContent;
 pub const ContextAssignContent = envelope.ContextAssignContent;
 pub const ToolExecuteContent = envelope.ToolExecuteContent;

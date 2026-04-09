@@ -27,7 +27,7 @@ const key_manager_mod = @import("../crypto/key_manager.zig");
 const MAX_HYDRATED_ROOMS: usize = 32;
 const log = std.log.scoped(.unseal_runtime);
 
-const VerifiedSenderContext = struct {
+const VerifiedSender = struct {
     sender_user_id: []const u8,
     sender_device_id: []const u8,
 };
@@ -406,6 +406,21 @@ fn isTerminalEvent(event: a2d_types_mod.BusinessEvent) bool {
     };
 }
 
+fn isExecutionCommand(command: *const a2d_types_mod.A2DCommand) bool {
+    return switch (command.payload) {
+        .task_execute, .tool_execute => true,
+        else => false,
+    };
+}
+
+fn contextRequestReason(command: *const a2d_types_mod.A2DCommand) []const u8 {
+    return switch (command.payload) {
+        .task_execute => "request context.assign before task.execute",
+        .tool_execute => "request context.assign before tool.execute",
+        else => unreachable,
+    };
+}
+
 fn buildErrorMeta(
     allocator: std.mem.Allocator,
     envelope: *const a2d_protocol_mod.ParsedEnvelope,
@@ -574,7 +589,6 @@ pub const DeviceRuntimeHost = struct {
     agent_memory_cache: std.StringHashMapUnmanaged([]u8) = .empty,
     room_memory_cache: std.StringHashMapUnmanaged([]u8) = .empty,
     room_memory_order: std.ArrayListUnmanaged([]const u8) = .empty,
-    verified_sender: ?VerifiedSenderContext = null,
     txn_counter: u64 = 0,
 
     pub fn init(
@@ -610,7 +624,6 @@ pub const DeviceRuntimeHost = struct {
             .agent_memory_cache = .empty,
             .room_memory_cache = .empty,
             .room_memory_order = .empty,
-            .verified_sender = null,
             .txn_counter = 0,
         };
         host.entry = a2d_entry_mod.A2DEntry.init(&host.lease_store);
@@ -627,25 +640,6 @@ pub const DeviceRuntimeHost = struct {
         self.allocator.free(self.local_user_id);
         self.allocator.free(self.workspace_dir);
         self.allocator.destroy(self);
-    }
-
-    fn pushVerifiedSenderContext(
-        self: *DeviceRuntimeHost,
-        sender_user_id: []const u8,
-        sender_device_id: []const u8,
-    ) void {
-        self.verified_sender = .{
-            .sender_user_id = sender_user_id,
-            .sender_device_id = sender_device_id,
-        };
-    }
-
-    fn clearVerifiedSenderContext(self: *DeviceRuntimeHost) void {
-        self.verified_sender = null;
-    }
-
-    fn requireVerifiedSenderContext(self: *DeviceRuntimeHost) !VerifiedSenderContext {
-        return self.verified_sender orelse error.MissingVerifiedSenderContext;
     }
 
     fn nextTxnId(self: *DeviceRuntimeHost, prefix: []const u8) ![]u8 {
@@ -1080,11 +1074,11 @@ pub const DeviceRuntimeHost = struct {
 
     fn handleContextInvalidate(
         self: *DeviceRuntimeHost,
+        sender: VerifiedSender,
         command_meta: *const a2d_types_mod.CommandMeta,
         payload: a2d_types_mod.ContextInvalidateCommand,
         now_ms: i64,
     ) !BusinessEventList {
-        const sender = try self.requireVerifiedSenderContext();
         const target_lease_id = payload.lease_id orelse command_meta.lease_id orelse {
             return BusinessEventList.init(self.allocator);
         };
@@ -1118,13 +1112,71 @@ pub const DeviceRuntimeHost = struct {
         return message_json;
     }
 
+    fn emitCommandEvents(
+        self: *DeviceRuntimeHost,
+        target: reply_bridge_mod.ReplyTarget,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        command: *const a2d_types_mod.A2DCommand,
+        events: *const BusinessEventList,
+    ) !void {
+        const execution = isExecutionCommand(command);
+
+        var accepted_recorded = false;
+        errdefer if (accepted_recorded) {
+            self.message_tracker.clearAccepted(
+                sender_user_id,
+                sender_device_id,
+                command.meta.agent_id,
+                command.meta.message_id,
+            );
+        };
+
+        for (events.items.items) |event| {
+            const event_json = try self.emitBusinessEvent(target, event);
+            defer self.allocator.free(event_json);
+
+            if (!execution) continue;
+            if (isAcceptedEvent(event)) {
+                try self.message_tracker.recordAcceptedReply(
+                    sender_user_id,
+                    sender_device_id,
+                    command.meta.agent_id,
+                    command.meta.message_id,
+                    event,
+                );
+                accepted_recorded = true;
+                continue;
+            }
+            if (isTerminalEvent(event)) {
+                try self.message_tracker.recordTerminalReply(
+                    sender_user_id,
+                    sender_device_id,
+                    command.meta.agent_id,
+                    command.meta.message_id,
+                    event,
+                );
+            }
+        }
+    }
+
+    fn buildReplayEvents(
+        self: *DeviceRuntimeHost,
+        replay: message_tracker_mod.ReplayEntry,
+    ) !BusinessEventList {
+        var events = BusinessEventList.init(self.allocator);
+        errdefer events.deinit();
+        const event = replay.event orelse return error.MissingReplayEvent;
+        try events.append(try event.clone(self.allocator));
+        return events;
+    }
+
     pub fn handleCommand(
         self: *DeviceRuntimeHost,
+        sender: VerifiedSender,
         command: a2d_types_mod.A2DCommand,
         now_ms: i64,
     ) !BusinessEventList {
-        const sender = try self.requireVerifiedSenderContext();
-
         switch (command.payload) {
             .context_assign => |payload| {
                 var lease = try lease_store_mod.LeaseStore.buildLeaseFromContextAssign(
@@ -1225,9 +1277,80 @@ pub const DeviceRuntimeHost = struct {
             },
             .capability_list => |payload| return self.handleCapabilityList(&command.meta, payload, now_ms),
             .capability_describe => |payload| return self.handleCapabilityDescribe(&command.meta, payload, now_ms),
-            .context_invalidate => |payload| return self.handleContextInvalidate(&command.meta, payload, now_ms),
+            .context_invalidate => |payload| return self.handleContextInvalidate(sender, &command.meta, payload, now_ms),
             else => return error.UnsupportedA2DMsgtype,
         }
+    }
+
+    fn handleVerifiedCommand(
+        self: *DeviceRuntimeHost,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        command: a2d_types_mod.A2DCommand,
+        now_ms: i64,
+    ) !BusinessEventList {
+        const sender: VerifiedSender = .{
+            .sender_user_id = sender_user_id,
+            .sender_device_id = sender_device_id,
+        };
+
+        if (isExecutionCommand(&command)) {
+            if (try self.message_tracker.lookup(
+                self.allocator,
+                sender_user_id,
+                sender_device_id,
+                command.meta.agent_id,
+                command.meta.message_id,
+            )) |value| {
+                var replay = value;
+                defer replay.deinit(self.allocator);
+                return try self.buildReplayEvents(replay);
+            }
+
+            var active_lease = try self.lease_store.loadActiveForSender(
+                self.allocator,
+                sender_user_id,
+                sender_device_id,
+                now_ms,
+            );
+            defer if (active_lease) |*value| value.deinit(self.allocator);
+
+            const lease = active_lease orelse {
+                try self.sendContextRequest(sender_user_id, sender_device_id, contextRequestReason(&command));
+                return BusinessEventList.init(self.allocator);
+            };
+
+            if (command.meta.lease_id) |lease_id| {
+                if (!std.mem.eql(u8, lease.lease_id, lease_id)) {
+                    const details_json = try std.fmt.allocPrint(
+                        self.allocator,
+                        "{{\"expected_lease_id\":{f},\"received_lease_id\":{f}}}",
+                        .{
+                            std.json.fmt(lease.lease_id, .{}),
+                            std.json.fmt(lease_id, .{}),
+                        },
+                    );
+                    defer self.allocator.free(details_json);
+
+                    var events = BusinessEventList.init(self.allocator);
+                    errdefer events.deinit();
+                    try events.append(try buildProtocolErrorEvent(
+                        self.allocator,
+                        &command.meta,
+                        "err",
+                        "lease_mismatch",
+                        "execution lease does not match active runtime lease",
+                        true,
+                        command.meta.message_id,
+                        details_json,
+                        now_ms,
+                    ));
+                    return events;
+                }
+            }
+        }
+
+        return self.handleCommand(sender, command, now_ms);
     }
 
     pub fn handleVerifiedA2D(
@@ -1245,141 +1368,14 @@ pub const DeviceRuntimeHost = struct {
             .device_id = sender_device_id,
         };
 
-        const is_execution = switch (command.payload) {
-            .task_execute, .tool_execute => true,
-            else => false,
-        };
-
-        var accepted_recorded = false;
-        errdefer if (accepted_recorded) {
-            self.message_tracker.clearAccepted(
-                sender_user_id,
-                sender_device_id,
-                command.meta.agent_id,
-                command.meta.message_id,
-            );
-        };
-
-        if (is_execution) {
-            if (self.message_tracker.lookup(
-                sender_user_id,
-                sender_device_id,
-                command.meta.agent_id,
-                command.meta.message_id,
-            )) |replay| {
-                try self.sendToDevice(target, replay.message_json.?);
-                return;
-            }
-
-            var active_lease = try self.lease_store.loadActiveForSender(
-                self.allocator,
-                sender_user_id,
-                sender_device_id,
-                now_ms,
-            );
-            defer if (active_lease) |*value| value.deinit(self.allocator);
-
-            const lease = active_lease orelse {
-                try self.sendContextRequest(sender_user_id, sender_device_id, switch (command.payload) {
-                    .task_execute => "request context.assign before task.execute",
-                    .tool_execute => "request context.assign before tool.execute",
-                    else => unreachable,
-                });
-                return;
-            };
-
-            if (command.meta.lease_id) |lease_id| {
-                if (!std.mem.eql(u8, lease.lease_id, lease_id)) {
-                    const details_json = try std.fmt.allocPrint(
-                        self.allocator,
-                        "{{\"expected_lease_id\":{f},\"received_lease_id\":{f}}}",
-                        .{
-                            std.json.fmt(lease.lease_id, .{}),
-                            std.json.fmt(lease_id, .{}),
-                        },
-                    );
-                    defer self.allocator.free(details_json);
-
-                    var mismatch_event = try buildProtocolErrorEvent(
-                        self.allocator,
-                        &command.meta,
-                        "err",
-                        "lease_mismatch",
-                        "execution lease does not match active runtime lease",
-                        true,
-                        command.meta.message_id,
-                        details_json,
-                        now_ms,
-                    );
-                    defer mismatch_event.deinit(self.allocator);
-
-                    const reply_json = try self.emitBusinessEvent(target, mismatch_event);
-                    defer self.allocator.free(reply_json);
-                    try self.message_tracker.recordTerminalReply(
-                        sender_user_id,
-                        sender_device_id,
-                        command.meta.agent_id,
-                        command.meta.message_id,
-                        reply_json,
-                    );
-                    return;
-                }
-            }
-
-            var accepted_event = switch (command.payload) {
-                .task_execute => |payload| try buildTaskAcceptedEvent(
-                    self.allocator,
-                    &command.meta,
-                    payload.task_id orelse command.meta.message_id,
-                    now_ms,
-                ),
-                .tool_execute => |payload| try buildToolAcceptedEvent(
-                    self.allocator,
-                    &command.meta,
-                    payload.call_id,
-                    now_ms,
-                ),
-                else => unreachable,
-            };
-            defer accepted_event.deinit(self.allocator);
-
-            const accepted_json = try self.emitBusinessEvent(target, accepted_event);
-            defer self.allocator.free(accepted_json);
-            try self.message_tracker.recordAcceptedReply(
-                sender_user_id,
-                sender_device_id,
-                command.meta.agent_id,
-                command.meta.message_id,
-                accepted_json,
-            );
-            accepted_recorded = true;
-        }
-
-        self.pushVerifiedSenderContext(sender_user_id, sender_device_id);
-        defer self.clearVerifiedSenderContext();
-
-        var events = try self.handleCommand(command, now_ms);
+        var events = try self.handleVerifiedCommand(
+            sender_user_id,
+            sender_device_id,
+            command,
+            now_ms,
+        );
         defer events.deinit();
-
-        var start_index: usize = 0;
-        if (is_execution and events.items.items.len > 0 and isAcceptedEvent(events.items.items[0])) {
-            start_index = 1;
-        }
-
-        for (events.items.items[start_index..]) |event| {
-            const event_json = try self.emitBusinessEvent(target, event);
-            defer self.allocator.free(event_json);
-
-            if (is_execution and isTerminalEvent(event)) {
-                try self.message_tracker.recordTerminalReply(
-                    sender_user_id,
-                    sender_device_id,
-                    command.meta.agent_id,
-                    command.meta.message_id,
-                    event_json,
-                );
-            }
-        }
+        try self.emitCommandEvents(target, sender_user_id, sender_device_id, &command, &events);
     }
 };
 
@@ -1788,14 +1784,15 @@ fn makeTypedTaskExecuteCommand(allocator: std.mem.Allocator, message_id: []const
 test "DeviceRuntimeHost typed context.assign works without raw JSON parsing in host logic" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
+    const sender: VerifiedSender = .{
+        .sender_user_id = "@alice:example.com",
+        .sender_device_id = "device-a",
+    };
 
     var command = try makeTypedContextAssignCommand(testing.allocator, "assign-typed-1", "lease-typed-1");
     defer command.deinit(testing.allocator);
 
-    fixture.host.pushVerifiedSenderContext("@alice:example.com", "device-a");
-    defer fixture.host.clearVerifiedSenderContext();
-
-    var events = try fixture.host.handleCommand(command, 1_700_000_000_000);
+    var events = try fixture.host.handleCommand(sender, command, 1_700_000_000_000);
     defer events.deinit();
 
     try testing.expectEqual(@as(usize, 0), events.items.items.len);
@@ -1818,19 +1815,20 @@ test "DeviceRuntimeHost typed context.assign works without raw JSON parsing in h
 test "DeviceRuntimeHost typed task.execute returns accepted and result events" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
-
-    fixture.host.pushVerifiedSenderContext("@alice:example.com", "device-a");
-    defer fixture.host.clearVerifiedSenderContext();
+    const sender: VerifiedSender = .{
+        .sender_user_id = "@alice:example.com",
+        .sender_device_id = "device-a",
+    };
 
     var assign = try makeTypedContextAssignCommand(testing.allocator, "assign-typed-2", "lease-typed-2");
     defer assign.deinit(testing.allocator);
-    var assign_events = try fixture.host.handleCommand(assign, 1_700_000_000_000);
+    var assign_events = try fixture.host.handleCommand(sender, assign, 1_700_000_000_000);
     defer assign_events.deinit();
 
     var command = try makeTypedTaskExecuteCommand(testing.allocator, "req-typed-1", "lease-typed-2");
     defer command.deinit(testing.allocator);
 
-    var events = try fixture.host.handleCommand(command, 1_700_000_000_500);
+    var events = try fixture.host.handleCommand(sender, command, 1_700_000_000_500);
     defer events.deinit();
 
     try testing.expectEqual(@as(usize, 2), events.items.items.len);
@@ -1849,6 +1847,73 @@ test "DeviceRuntimeHost typed task.execute returns accepted and result events" {
             try testing.expect(std.mem.containsAtLeast(u8, value.output_text.?, 1, "hello typed host"));
         },
         else => return error.UnexpectedSecondEvent,
+    }
+}
+
+test "DeviceRuntimeHost typed verified helper returns protocol error for lease mismatch" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+    const sender: VerifiedSender = .{
+        .sender_user_id = "@alice:example.com",
+        .sender_device_id = "device-a",
+    };
+
+    var assign = try makeTypedContextAssignCommand(testing.allocator, "assign-typed-mismatch", "lease-current");
+    defer assign.deinit(testing.allocator);
+    var assign_events = try fixture.host.handleCommand(sender, assign, 1_700_000_000_000);
+    defer assign_events.deinit();
+
+    var command = try makeTypedTaskExecuteCommand(testing.allocator, "req-mismatch", "lease-other");
+    defer command.deinit(testing.allocator);
+
+    var events = try fixture.host.handleVerifiedCommand("@alice:example.com", "device-a", command, 1_700_000_000_500);
+    defer events.deinit();
+
+    try testing.expectEqual(@as(usize, 1), events.items.items.len);
+    switch (events.items.items[0].payload) {
+        .protocol_error => |value| try testing.expectEqualStrings("lease_mismatch", value.code),
+        else => return error.UnexpectedEvent,
+    }
+}
+
+test "DeviceRuntimeHost typed verified helper replays tracked terminal event" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+    const sender: VerifiedSender = .{
+        .sender_user_id = "@alice:example.com",
+        .sender_device_id = "device-a",
+    };
+
+    var assign = try makeTypedContextAssignCommand(testing.allocator, "assign-typed-replay", "lease-current");
+    defer assign.deinit(testing.allocator);
+    var assign_events = try fixture.host.handleCommand(sender, assign, 1_700_000_000_000);
+    defer assign_events.deinit();
+
+    var seed_command = try makeTypedTaskExecuteCommand(testing.allocator, "req-replay", "lease-current");
+    defer seed_command.deinit(testing.allocator);
+    var seed_events = try fixture.host.handleCommand(sender, seed_command, 1_700_000_000_500);
+    defer seed_events.deinit();
+    try testing.expectEqual(@as(usize, 2), seed_events.items.items.len);
+    try fixture.host.message_tracker.recordTerminalReply(
+        sender.sender_user_id,
+        sender.sender_device_id,
+        "agent-a",
+        "req-replay",
+        seed_events.items.items[1],
+    );
+
+    var replay_command = try makeTypedTaskExecuteCommand(testing.allocator, "req-replay", "lease-current");
+    defer replay_command.deinit(testing.allocator);
+    var replay_events = try fixture.host.handleVerifiedCommand("@alice:example.com", "device-a", replay_command, 1_700_000_000_501);
+    defer replay_events.deinit();
+
+    try testing.expectEqual(@as(usize, 1), replay_events.items.items.len);
+    switch (replay_events.items.items[0].payload) {
+        .task_result => |value| {
+            try testing.expectEqualStrings("task-1", value.task_id);
+            try testing.expect(value.output_text != null);
+        },
+        else => return error.UnexpectedReplayEvent,
     }
 }
 
@@ -2359,5 +2424,11 @@ test "DeviceRuntimeHost clears accepted replay when execution fails before termi
         fixture.host.handleVerifiedA2D("@alice:example.com", "device-a", malformed_task_execute_json, 1_700_000_000_001),
     );
 
-    try testing.expect(fixture.host.message_tracker.lookup("@alice:example.com", "device-a", "agent-a", "req-bad") == null);
+    try testing.expect((try fixture.host.message_tracker.lookup(
+        testing.allocator,
+        "@alice:example.com",
+        "device-a",
+        "agent-a",
+        "req-bad",
+    )) == null);
 }

@@ -15,45 +15,14 @@ fn updateBytes(hasher: anytype, bytes: []const u8) void {
     hasher.update(bytes);
 }
 
-fn getStringField(map: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const value = map.get(key) orelse return null;
-    return switch (value) {
-        .string => |slice| slice,
-        else => null,
-    };
-}
-
 fn roomIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?a2d_types_mod.D2DPayload) !?[]u8 {
     if (payload) |value| return try allocator.dupe(u8, value.room_id);
     return null;
 }
 
-fn deriveThreadIdFromD2DPayload(
-    allocator: std.mem.Allocator,
-    payload: ?a2d_types_mod.D2DPayload,
-) !?[]u8 {
-    const value = payload orelse return null;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, value.content_json, .{
-        .ignore_unknown_fields = true,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return null,
-    };
-    defer parsed.deinit();
-
-    const obj = switch (parsed.value) {
-        .object => |map| map,
-        else => return null,
-    };
-
-    if (getStringField(obj, "thread_id")) |thread_id| return try allocator.dupe(u8, thread_id);
-    if (getStringField(obj, "threadId")) |thread_id| return try allocator.dupe(u8, thread_id);
-    if (obj.get("m.relates_to")) |relates_to_value| {
-        const relates_to = switch (relates_to_value) {
-            .object => |map| map,
-            else => return null,
-        };
-        if (getStringField(relates_to, "event_id")) |event_id| return try allocator.dupe(u8, event_id);
+fn threadIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?a2d_types_mod.D2DPayload) !?[]u8 {
+    if (payload) |value| {
+        if (value.thread_id) |thread_id| return try allocator.dupe(u8, thread_id);
     }
     return null;
 }
@@ -239,7 +208,7 @@ pub const RuntimeManager = struct {
             .agent_id = try allocator.dupe(u8, agent_id),
             .mode = .conversational_turn,
             .room_id = try roomIdFromD2DPayload(allocator, payload.d2d_payload),
-            .thread_id = try deriveThreadIdFromD2DPayload(allocator, payload.d2d_payload),
+            .thread_id = try threadIdFromD2DPayload(allocator, payload.d2d_payload),
             .payload = .{
                 .conversational_turn = .{
                     .task_id = if (payload.task_id) |value| try allocator.dupe(u8, value) else null,
@@ -330,6 +299,34 @@ test "runtime manager key derivation rejects legacy delimiter collisions" {
     defer testing.allocator.free(key_b);
 
     try testing.expect(!std.mem.eql(u8, key_a, key_b));
+}
+
+test "runtime manager task request uses typed thread id without reparsing d2d content" {
+    const testing = std.testing;
+
+    var payload = a2d_types_mod.TaskExecuteCommand{
+        .task_id = try testing.allocator.dupe(u8, "task-1"),
+        .prompt = try testing.allocator.dupe(u8, "hello"),
+        .d2d_payload = .{
+            .room_id = try testing.allocator.dupe(u8, "!room:test"),
+            .thread_id = try testing.allocator.dupe(u8, "$thread"),
+            .event_type = try testing.allocator.dupe(u8, "m.room.message"),
+            .content_json = try testing.allocator.dupe(u8, "not-json"),
+        },
+    };
+    defer payload.deinit(testing.allocator);
+
+    var request = try RuntimeManager.buildTaskExecutionRequest(
+        testing.allocator,
+        "@alice:example.com",
+        "device-a",
+        "agent-a",
+        payload,
+    );
+    defer request.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("!room:test", request.room_id.?);
+    try testing.expectEqualStrings("$thread", request.thread_id.?);
 }
 
 test "runtime manager isolates same sender across distinct agent ids" {

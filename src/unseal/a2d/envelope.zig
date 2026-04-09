@@ -53,6 +53,45 @@ fn parseOptionalU32Field(obj: std.json.ObjectMap, key: []const u8) !?u32 {
     return @intCast(parsed);
 }
 
+fn deriveThreadIdFromContentObject(
+    allocator: std.mem.Allocator,
+    obj: std.json.ObjectMap,
+) !?[]u8 {
+    if (getStringField(obj, "thread_id")) |thread_id| return try allocator.dupe(u8, thread_id);
+    if (getStringField(obj, "threadId")) |thread_id| return try allocator.dupe(u8, thread_id);
+    if (obj.get("m.relates_to")) |relates_to_value| {
+        const relates_to = switch (relates_to_value) {
+            .object => |map| map,
+            else => return null,
+        };
+        if (getStringField(relates_to, "event_id")) |event_id| return try allocator.dupe(u8, event_id);
+    }
+    return null;
+}
+
+fn deriveThreadIdFromContentValue(
+    allocator: std.mem.Allocator,
+    value: std.json.Value,
+) !?[]u8 {
+    return switch (value) {
+        .object => |obj| try deriveThreadIdFromContentObject(allocator, obj),
+        .string => |json| blk: {
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{
+                .ignore_unknown_fields = true,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => break :blk null,
+            };
+            defer parsed.deinit();
+            break :blk switch (parsed.value) {
+                .object => |obj| try deriveThreadIdFromContentObject(allocator, obj),
+                else => null,
+            };
+        },
+        else => null,
+    };
+}
+
 fn hashJsonId(allocator: std.mem.Allocator, json: []const u8) ![]u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(json, &digest, .{});
@@ -87,11 +126,14 @@ fn parseD2DPayloadValue(allocator: std.mem.Allocator, value: std.json.Value) !D2
         else => try std.json.Stringify.valueAlloc(allocator, content_value, .{}),
     };
     errdefer allocator.free(content_json);
+    const thread_id = try deriveThreadIdFromContentValue(allocator, content_value);
+    errdefer if (thread_id) |thread| allocator.free(thread);
 
     return .{
         .room_id = room_id,
         .event_type = event_type,
         .content_json = content_json,
+        .thread_id = thread_id,
     };
 }
 
