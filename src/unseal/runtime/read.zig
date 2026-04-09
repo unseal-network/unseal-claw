@@ -195,6 +195,20 @@ pub inline fn readRoomState(
     allocator: std.mem.Allocator,
     room_id: []const u8,
 ) ![]ops_models_mod.RoomStateSummary {
+    const rooms = try listRooms(store, allocator);
+    defer {
+        for (rooms) |*room| room.deinit(allocator);
+        allocator.free(rooms);
+    }
+
+    var lifecycle_state: []const u8 = "join";
+    for (rooms) |room| {
+        if (std.mem.eql(u8, room.room_id, room_id)) {
+            lifecycle_state = room.lifecycle_state;
+            break;
+        }
+    }
+
     const rows = try store.getRoomStateRows(allocator, room_id);
     defer {
         for (rows) |*row| row.deinit(allocator);
@@ -210,6 +224,7 @@ pub inline fn readRoomState(
     for (rows) |row| {
         const normalized_row = try ops_models_mod.buildRoomStateSummary(allocator, .{
             .room_id = row.room_id,
+            .lifecycle_state = lifecycle_state,
             .event_type = row.event_type,
             .state_key = row.state_key,
             .content_json = row.content_json,
@@ -1211,7 +1226,7 @@ test "Matrix read runtime helpers normalize room state rows" {
     const allocator = std.testing.allocator;
     var fake_store = FakeRuntimeStore{
         .allocator = allocator,
-        .rooms = &[_]store_mod.RoomRow{},
+        .rooms = try allocator.alloc(store_mod.RoomRow, 1),
         .members = &[_]store_mod.RoomMemberRow{},
         .events = &[_]store_mod.StoredEvent{},
         .profile_scope = null,
@@ -1234,6 +1249,12 @@ test "Matrix read runtime helpers normalize room state rows" {
     };
     defer fake_store.deinit();
 
+    fake_store.rooms[0] = .{
+        .room_id = try allocator.dupe(u8, "!ops:hs"),
+        .lifecycle_state = try allocator.dupe(u8, "leave"),
+        .name = try allocator.dupe(u8, "Ops"),
+        .encryption_algorithm = null,
+    };
     fake_store.room_state_rows = try allocator.alloc(store_mod.RoomStateRow, 2);
     fake_store.room_state_rows[0] = .{
         .room_id = try allocator.dupe(u8, "!ops:hs"),
@@ -1255,7 +1276,9 @@ test "Matrix read runtime helpers normalize room state rows" {
     }
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("leave", rows[0].lifecycle_state);
     try std.testing.expectEqualStrings("m.room.encryption", rows[0].event_type);
+    try std.testing.expectEqualStrings("leave", rows[1].lifecycle_state);
     try std.testing.expectEqualStrings("m.room.name", rows[1].event_type);
     try std.testing.expectEqualStrings("{\"name\":\"Ops\"}", rows[1].content_json);
 }

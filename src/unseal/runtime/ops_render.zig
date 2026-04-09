@@ -99,7 +99,7 @@ fn renderToDeviceSummaryText(writer: anytype, row: ops_models_mod.ToDeviceSummar
 }
 
 fn renderRoomStateSummaryText(writer: anytype, row: ops_models_mod.RoomStateSummary) !void {
-    try writer.print("{s}\t{s}\t{s}\t{s}\n", .{ row.room_id, row.event_type, row.state_key, row.content_json });
+    try writer.print("{s}\t{s}\t{s}\t{s}\t{s}\n", .{ row.room_id, row.lifecycle_state, row.event_type, row.state_key, row.content_json });
 }
 
 fn historyEventTextPayload(event: ops_models_mod.HistoryEvent) []const u8 {
@@ -432,6 +432,8 @@ fn renderRoomStateSummaryJson(writer: anytype, row: ops_models_mod.RoomStateSumm
     try writer.writeByte('{');
     try writer.writeAll("\"room_id\":");
     try writeJsonString(writer, row.room_id);
+    try writer.writeAll(",\"lifecycle_state\":");
+    try writeJsonString(writer, row.lifecycle_state);
     try writer.writeAll(",\"event_type\":");
     try writeJsonString(writer, row.event_type);
     try writer.writeAll(",\"state_key\":");
@@ -1067,6 +1069,7 @@ test "renderToDeviceSummaries text and json render normalized inbox rows" {
 test "renderRoomStateSummaries text and json render normalized room state rows" {
     const row = try ops_models_mod.buildRoomStateSummary(std.testing.allocator, .{
         .room_id = "!ops:hs",
+        .lifecycle_state = "invite",
         .event_type = "m.room.encryption",
         .state_key = "",
         .content_json = "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}",
@@ -1077,7 +1080,7 @@ test "renderRoomStateSummaries text and json render normalized room state rows" 
     defer text_buf.deinit(std.testing.allocator);
     try renderRoomStateSummaries(text_buf.writer(std.testing.allocator), &.{row}, .text);
     try std.testing.expectEqualStrings(
-        "!ops:hs\tm.room.encryption\t\t{\"algorithm\":\"m.megolm.v1.aes-sha2\"}\n",
+        "!ops:hs\tinvite\tm.room.encryption\t\t{\"algorithm\":\"m.megolm.v1.aes-sha2\"}\n",
         text_buf.items,
     );
 
@@ -1085,7 +1088,7 @@ test "renderRoomStateSummaries text and json render normalized room state rows" 
     defer json_buf.deinit(std.testing.allocator);
     try renderRoomStateSummaries(json_buf.writer(std.testing.allocator), &.{row}, .json);
     try std.testing.expectEqualStrings(
-        "[{\"room_id\":\"!ops:hs\",\"event_type\":\"m.room.encryption\",\"state_key\":\"\",\"content_json\":\"{\\\"algorithm\\\":\\\"m.megolm.v1.aes-sha2\\\"}\"}]\n",
+        "[{\"room_id\":\"!ops:hs\",\"lifecycle_state\":\"invite\",\"event_type\":\"m.room.encryption\",\"state_key\":\"\",\"content_json\":\"{\\\"algorithm\\\":\\\"m.megolm.v1.aes-sha2\\\"}\"}]\n",
         json_buf.items,
     );
 }
