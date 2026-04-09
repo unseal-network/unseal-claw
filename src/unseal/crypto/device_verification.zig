@@ -279,6 +279,16 @@ pub const DeviceVerification = struct {
         return self.sendAuthorizedRequestWithRetry(transport, req, extra_headers, false);
     }
 
+    const PreservedSignature = struct {
+        key_id: []u8,
+        signature: []u8,
+
+        fn deinit(self: PreservedSignature, allocator: std.mem.Allocator) void {
+            allocator.free(self.key_id);
+            allocator.free(self.signature);
+        }
+    };
+
     fn generateSasKeyPair(self: *DeviceVerification) !olm_mod.SasKeyPair {
         if (builtin.is_test) {
             if (self.test_sas_keypair) |sas_kp| {
@@ -326,29 +336,13 @@ pub const DeviceVerification = struct {
         const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{});
         defer parsed.deinit();
 
-        // Check if our device has cross-signing signatures (not just a self-signature).
-        // A device is considered "verified" when the user's self-signing key has signed it.
-        // The self-signing key ID differs from the device ID, so we look for at least one
-        // signature in signatures[user_id] whose key name is NOT "ed25519:<device_id>".
+        // A device is considered "verified" only when it is signed by the
+        // account's current self-signing key, not merely by any historical
+        // non-self signature.
         const device_keys = parsed.value.object.get("device_keys") orelse return false;
         const user_devices = device_keys.object.get(self.user_id) orelse return false;
         const our_device = user_devices.object.get(self.device_id) orelse return false;
-
-        const sigs = our_device.object.get("signatures") orelse return false;
-        const user_sigs = sigs.object.get(self.user_id) orelse return false;
-
-        // Build the self-signature key name to exclude ("ed25519:<device_id>")
-        const self_sig_key = try std.fmt.allocPrint(self.allocator, "ed25519:{s}", .{self.device_id});
-        defer self.allocator.free(self_sig_key);
-
-        // If any signature key is NOT our own device key, it's a cross-signing signature.
-        var iter = user_sigs.object.iterator();
-        while (iter.next()) |entry| {
-            if (!std.mem.eql(u8, entry.key_ptr.*, self_sig_key)) {
-                return true; // found a cross-signing signature
-            }
-        }
-        return false; // only self-signature present — not yet cross-signed/verified
+        return deviceSignedByCurrentSelfSigningKey(parsed.value.object, our_device.object, self.user_id);
     }
 
     /// Find other verified devices that can verify us
@@ -402,23 +396,8 @@ pub const DeviceVerification = struct {
             // Skip our own device
             if (std.mem.eql(u8, device_id, self.device_id)) continue;
 
-            // A device is "verified" only if it has a cross-signing signature —
-            // i.e. at least one signature in signatures[user_id] whose key name
-            // is NOT "ed25519:<device_id>" (which would be just a self-signature).
             const device_info = entry.value_ptr.*;
-            const sigs = device_info.object.get("signatures") orelse continue;
-            const user_sigs = sigs.object.get(self.user_id) orelse continue;
-            const self_sig_key = try std.fmt.allocPrint(self.allocator, "ed25519:{s}", .{device_id});
-            defer self.allocator.free(self_sig_key);
-            var has_cross_sig = false;
-            var sig_iter = user_sigs.object.iterator();
-            while (sig_iter.next()) |sig_entry| {
-                if (!std.mem.eql(u8, sig_entry.key_ptr.*, self_sig_key)) {
-                    has_cross_sig = true;
-                    break;
-                }
-            }
-            if (has_cross_sig) {
+            if (deviceSignedByCurrentSelfSigningKey(parsed.value.object, device_info.object, self.user_id)) {
                 const owned_device_id = try self.allocator.dupe(u8, device_id);
                 errdefer self.allocator.free(owned_device_id);
 
@@ -442,6 +421,27 @@ pub const DeviceVerification = struct {
         }
 
         return verified_devices.toOwnedSlice(self.allocator);
+    }
+
+    fn deviceSignedByCurrentSelfSigningKey(
+        root: std.json.ObjectMap,
+        device_obj: std.json.ObjectMap,
+        user_id: []const u8,
+    ) bool {
+        const self_signing_keys = root.get("self_signing_keys") orelse return false;
+        if (self_signing_keys != .object) return false;
+        const user_self_signing = self_signing_keys.object.get(user_id) orelse return false;
+        if (user_self_signing != .object) return false;
+        const keys = user_self_signing.object.get("keys") orelse return false;
+        if (keys != .object) return false;
+        var key_iter = keys.object.iterator();
+        const current_self_signing_key = if (key_iter.next()) |entry| entry.key_ptr.* else return false;
+
+        const signatures = device_obj.get("signatures") orelse return false;
+        if (signatures != .object) return false;
+        const user_signatures = signatures.object.get(user_id) orelse return false;
+        if (user_signatures != .object) return false;
+        return user_signatures.object.contains(current_self_signing_key);
     }
 
     /// Upload device keys to the homeserver via POST /_matrix/client/v3/keys/upload.
@@ -472,6 +472,12 @@ pub const DeviceVerification = struct {
         // Cache our Ed25519 pubkey so sendVerificationMac can use it later.
         if (self.ed25519_pubkey) |old| self.allocator.free(old);
         self.ed25519_pubkey = try self.allocator.dupe(u8, ed25519_b64);
+
+        const preserved_signatures = try self.fetchExistingCrossSigningSignatures(transport);
+        defer {
+            for (preserved_signatures) |entry| entry.deinit(self.allocator);
+            self.allocator.free(preserved_signatures);
+        }
 
         // Build the device_keys object as canonical JSON (keys sorted, no whitespace).
         // Field order — alphabetical per Matrix spec canonical JSON:
@@ -504,14 +510,14 @@ pub const DeviceVerification = struct {
 
         // Build the upload body: device_keys object with signatures field inserted,
         // plus an empty one_time_keys map.
-        const upload_body = try std.fmt.allocPrint(
-            self.allocator,
+        var upload_body_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer upload_body_buf.deinit();
+        const upload_writer = upload_body_buf.writer();
+        try upload_writer.print(
             "{{\"device_keys\":{{\"algorithms\":[\"m.olm.v1.curve25519-aes-sha2\",\"m.megolm.v1.aes-sha2\"]," ++
                 "\"device_id\":\"{s}\"," ++
                 "\"keys\":{{\"curve25519:{s}\":\"{s}\",\"ed25519:{s}\":\"{s}\"}}," ++
-                "\"signatures\":{{\"{s}\":{{\"{s}\":\"{s}\"}}}}," ++
-                "\"user_id\":\"{s}\"}}," ++
-                "\"one_time_keys\":{{}}}}",
+                "\"signatures\":{{\"{s}\":{{\"{s}\":\"{s}\"",
             .{
                 self.device_id,
                 self.device_id,
@@ -521,9 +527,16 @@ pub const DeviceVerification = struct {
                 self.user_id,
                 sig_key,
                 signature_b64,
-                self.user_id,
             },
         );
+        for (preserved_signatures) |entry| {
+            try upload_writer.print(",{f}:{f}", .{
+                std.json.fmt(entry.key_id, .{}),
+                std.json.fmt(entry.signature, .{}),
+            });
+        }
+        try upload_writer.print("}}}},\"user_id\":\"{s}\"}},\"one_time_keys\":{{}}}}", .{self.user_id});
+        const upload_body = try upload_body_buf.toOwnedSlice();
         defer self.allocator.free(upload_body);
 
         const url = try std.fmt.allocPrint(
@@ -549,6 +562,74 @@ pub const DeviceVerification = struct {
             return error.UploadDeviceKeysFailed;
         }
         std.log.info("uploadDeviceKeys: keys uploaded successfully (device={s})", .{self.device_id});
+    }
+
+    fn fetchExistingCrossSigningSignatures(
+        self: *DeviceVerification,
+        transport: matrix_client_mod.TransportFn,
+    ) ![]PreservedSignature {
+        const url = try std.fmt.allocPrint(
+            self.allocator,
+            "{s}/_matrix/client/v3/keys/query",
+            .{self.homeserver},
+        );
+        defer self.allocator.free(url);
+
+        const request_body = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"device_keys\":{{\"{s}\":[\"{s}\"]}}}}",
+            .{ self.user_id, self.device_id },
+        );
+        defer self.allocator.free(request_body);
+
+        const headers = [_][2][]const u8{
+            .{ "Content-Type", "application/json" },
+        };
+
+        const resp = self.sendAuthorizedRequest(transport, .{
+            .method = "POST",
+            .url = url,
+            .body = request_body,
+        }, &headers) catch |err| switch (err) {
+            error.StatusCheckFailed, error.QueryFailed, error.DeviceKeysQueryFailed => return self.allocator.alloc(PreservedSignature, 0),
+            else => return err,
+        };
+        defer self.allocator.free(resp.body);
+        if (resp.status != 200) return self.allocator.alloc(PreservedSignature, 0);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{});
+        defer parsed.deinit();
+        const device_keys = parsed.value.object.get("device_keys") orelse return self.allocator.alloc(PreservedSignature, 0);
+        if (device_keys != .object) return error.ExpectedJsonObject;
+        const user_devices = device_keys.object.get(self.user_id) orelse return self.allocator.alloc(PreservedSignature, 0);
+        if (user_devices != .object) return error.ExpectedJsonObject;
+        const our_device = user_devices.object.get(self.device_id) orelse return self.allocator.alloc(PreservedSignature, 0);
+        if (our_device != .object) return error.ExpectedJsonObject;
+        const signatures = our_device.object.get("signatures") orelse return self.allocator.alloc(PreservedSignature, 0);
+        if (signatures != .object) return error.ExpectedJsonObject;
+        const user_sigs = signatures.object.get(self.user_id) orelse return self.allocator.alloc(PreservedSignature, 0);
+        if (user_sigs != .object) return error.ExpectedJsonObject;
+
+        const self_sig_key = try std.fmt.allocPrint(self.allocator, "ed25519:{s}", .{self.device_id});
+        defer self.allocator.free(self_sig_key);
+
+        var preserved: std.ArrayListUnmanaged(PreservedSignature) = .empty;
+        errdefer {
+            for (preserved.items) |entry| entry.deinit(self.allocator);
+            preserved.deinit(self.allocator);
+        }
+
+        var iter = user_sigs.object.iterator();
+        while (iter.next()) |entry| {
+            if (std.mem.eql(u8, entry.key_ptr.*, self_sig_key)) continue;
+            if (entry.value_ptr.* != .string) continue;
+            try preserved.append(self.allocator, .{
+                .key_id = try self.allocator.dupe(u8, entry.key_ptr.*),
+                .signature = try self.allocator.dupe(u8, entry.value_ptr.*.string),
+            });
+        }
+
+        return preserved.toOwnedSlice(self.allocator);
     }
 
     /// Send verification request to a specific device via to-device message.
@@ -2463,6 +2544,25 @@ pub const DeviceVerification = struct {
         mac: []u8, // base64, caller owns
     };
 
+    pub const SecretStorageRestoreStatus = enum {
+        restored,
+        unavailable,
+        incomplete,
+        invalid_key,
+    };
+
+    pub const SecretStorageRestoreResult = struct {
+        status: SecretStorageRestoreStatus,
+        reason: ?[]u8,
+        remote_trust_updated: bool,
+        local_state_persisted: bool,
+        recovery_marker_cleared: bool,
+
+        pub fn deinit(self: SecretStorageRestoreResult, allocator: std.mem.Allocator) void {
+            if (self.reason) |value| allocator.free(value);
+        }
+    };
+
     /// Fetch the SSSS default key ID and key info (iv, mac) for key check.
     /// Caller must free key_id, iv, mac.
     fn fetchSsssKeyInfo(self: *DeviceVerification, transport: matrix_client_mod.TransportFn) !SsssKeyInfo {
@@ -2704,6 +2804,96 @@ pub const DeviceVerification = struct {
         return pt_buf;
     }
 
+    fn buildSecretStorageRestoreResult(
+        self: *DeviceVerification,
+        status: SecretStorageRestoreStatus,
+        reason: []const u8,
+        remote_trust_updated: bool,
+        local_state_persisted: bool,
+        recovery_marker_cleared: bool,
+    ) !SecretStorageRestoreResult {
+        const owned_reason = try self.allocator.dupe(u8, reason);
+        return .{
+            .status = status,
+            .reason = owned_reason,
+            .remote_trust_updated = remote_trust_updated,
+            .local_state_persisted = local_state_persisted,
+            .recovery_marker_cleared = recovery_marker_cleared,
+        };
+    }
+
+    pub fn restoreCrossSigningFromRecoveryKey(
+        self: *DeviceVerification,
+        transport: matrix_client_mod.TransportFn,
+        store: *matrix_store_mod.MatrixStore,
+        recovery_key: []const u8,
+    ) !SecretStorageRestoreResult {
+        if (!self.isValidRecoveryKeyFormat(recovery_key)) {
+            return self.buildSecretStorageRestoreResult(.invalid_key, "invalid recovery key format", false, false, false);
+        }
+
+        const raw_key = self.decodeRecoveryKey(recovery_key) catch {
+            return self.buildSecretStorageRestoreResult(.invalid_key, "invalid recovery key", false, false, false);
+        };
+
+        const key_info = self.fetchSsssKeyInfo(transport) catch |err| switch (err) {
+            error.SsssDefaultKeyNotFound,
+            error.SsssDefaultKeyMissingField,
+            error.SsssKeyInfoNotFound,
+            error.SsssKeyInfoMissingIv,
+            error.SsssKeyInfoMissingMac,
+            => return self.buildSecretStorageRestoreResult(.unavailable, "secret storage unavailable", false, false, false),
+            else => return self.buildSecretStorageRestoreResult(.incomplete, @errorName(err), false, false, false),
+        };
+        defer {
+            self.allocator.free(key_info.key_id);
+            self.allocator.free(key_info.iv);
+            self.allocator.free(key_info.mac);
+        }
+
+        const plaintext = self.decryptSsssSecret(
+            transport,
+            raw_key,
+            key_info,
+            "m.cross_signing.self_signing",
+        ) catch |err| switch (err) {
+            error.SsssSecretNotFound => return self.buildSecretStorageRestoreResult(.unavailable, "self-signing secret unavailable", false, false, false),
+            error.RecoveryKeyWrongMac => return self.buildSecretStorageRestoreResult(.invalid_key, "recovery key does not match secret storage", false, false, false),
+            else => return self.buildSecretStorageRestoreResult(.incomplete, @errorName(err), false, false, false),
+        };
+        defer self.allocator.free(plaintext);
+
+        const trimmed_plaintext = std.mem.trim(u8, plaintext, " \t\r\n");
+        if (trimmed_plaintext.len == 0) {
+            return self.buildSecretStorageRestoreResult(.incomplete, "self-signing secret was empty", false, false, false);
+        }
+
+        self.signAndUploadDeviceKey(transport, trimmed_plaintext) catch |err| {
+            return self.buildSecretStorageRestoreResult(.incomplete, @errorName(err), false, false, false);
+        };
+
+        store.recordVerificationSuccess(self.user_id, self.device_id, .{
+            .last_verified_method = "recovery_key",
+            .last_verified_at_ms = std.time.milliTimestamp(),
+            .ssss_default_key_present = true,
+            .recovery_key_path_available = true,
+        }) catch |err| {
+            return self.buildSecretStorageRestoreResult(.incomplete, @errorName(err), true, false, false);
+        };
+
+        store.recordRecoveryRestore() catch |err| {
+            return self.buildSecretStorageRestoreResult(.incomplete, @errorName(err), true, true, false);
+        };
+
+        return .{
+            .status = .restored,
+            .reason = null,
+            .remote_trust_updated = true,
+            .local_state_persisted = true,
+            .recovery_marker_cleared = true,
+        };
+    }
+
     /// Sign the current device's keys with the Ed25519 self-signing key and
     /// upload the signature to the server via POST /keys/signatures/upload.
     fn signAndUploadDeviceKey(
@@ -2723,10 +2913,6 @@ pub const DeviceVerification = struct {
         var ss_pubkey_buf: [64]u8 = undefined;
         const b64_enc = std.base64.standard_no_pad.Encoder;
         const ss_pubkey_b64 = b64_enc.encode(&ss_pubkey_buf, &kp.public_key.bytes);
-
-        // We need our device's Ed25519 pubkey and curve25519 pubkey.
-        // ed25519_pubkey was cached by uploadDeviceKeys.
-        const our_ed25519 = self.ed25519_pubkey orelse return error.Ed25519PubkeyNotCached;
 
         // Re-query device keys to get curve25519 key as well
         const query_url = try std.fmt.allocPrint(
@@ -2770,6 +2956,7 @@ pub const DeviceVerification = struct {
         defer self.allocator.free(ed_key_field);
 
         const curve25519_b64 = (keys_obj.object.get(curve_key_field) orelse return error.KeysQueryMissingField).string;
+        const server_ed25519_b64 = (keys_obj.object.get(ed_key_field) orelse return error.KeysQueryMissingField).string;
 
         // Build the canonical JSON of the device keys (no signatures field) — same format as uploadDeviceKeys.
         const device_keys_json = try std.fmt.allocPrint(
@@ -2783,7 +2970,7 @@ pub const DeviceVerification = struct {
                 self.device_id,
                 curve25519_b64,
                 self.device_id,
-                our_ed25519,
+                server_ed25519_b64,
                 self.user_id,
             },
         );
@@ -2836,7 +3023,7 @@ pub const DeviceVerification = struct {
                 self.device_id,
                 curve25519_b64,
                 self.device_id,
-                our_ed25519,
+                server_ed25519_b64,
                 self.user_id,
                 self_sig_field,
                 existing_self_sig_b64,
@@ -2872,87 +3059,25 @@ pub const DeviceVerification = struct {
         const key_str = try self.promptRecoveryKey();
         defer std.heap.page_allocator.free(key_str);
 
-        // Validate recovery key format (base58 chars + optional spaces)
-        if (!self.isValidRecoveryKeyFormat(key_str)) {
-            var stdout_buf: [256]u8 = undefined;
-            var bw = std.fs.File.stdout().writer(&stdout_buf);
-            const w = &bw.interface;
-            try w.print("Invalid recovery key format.\n", .{});
-            try w.flush();
-            self.state = .failed;
-            return .{
-                .success = false,
-                .method_used = .recovery_key,
-            };
-        }
-
-        // Decode the raw 32-byte key from the base58 recovery key string
-        const raw_key = self.decodeRecoveryKey(key_str) catch |err| {
-            std.log.warn("handleRecoveryKey: decodeRecoveryKey failed: {}", .{err});
-            var stdout_buf: [256]u8 = undefined;
-            var bw = std.fs.File.stdout().writer(&stdout_buf);
-            const w = &bw.interface;
-            try w.print("Invalid recovery key (bad parity or prefix).\n", .{});
-            try w.flush();
-            self.state = .failed;
-            return .{ .success = false, .method_used = .recovery_key };
-        };
-
-        // Fetch SSSS default key ID + key check iv/mac
-        const key_info = self.fetchSsssKeyInfo(transport) catch |err| {
-            std.log.warn("handleRecoveryKey: fetchSsssKeyInfo failed: {}", .{err});
-            self.state = .failed;
-            return .{ .success = false, .method_used = .recovery_key };
-        };
-        defer {
-            self.allocator.free(key_info.key_id);
-            self.allocator.free(key_info.iv);
-            self.allocator.free(key_info.mac);
-        }
-
-        // Decrypt the self-signing key from SSSS (this also validates the recovery key)
-        const plaintext = self.decryptSsssSecret(
-            transport,
-            raw_key,
-            key_info,
-            "m.cross_signing.self_signing",
-        ) catch |err| {
-            std.log.warn("handleRecoveryKey: decryptSsssSecret failed: {}", .{err});
-            var stdout_buf: [256]u8 = undefined;
-            var bw = std.fs.File.stdout().writer(&stdout_buf);
-            const w = &bw.interface;
-            if (err == error.RecoveryKeyWrongMac) {
-                try w.print("Recovery key does not match stored key check. Wrong key?\n", .{});
-            } else {
-                try w.print("Failed to decrypt secret storage: {}\n", .{err});
-            }
-            try w.flush();
-            self.state = .failed;
-            return .{ .success = false, .method_used = .recovery_key };
-        };
-        defer self.allocator.free(plaintext);
-
-        // plaintext is the base64-encoded Ed25519 seed for the self-signing key
-        const trimmed_plaintext = std.mem.trim(u8, plaintext, " \t\r\n");
-
-        // Sign our device key and upload the cross-signing signature
-        self.signAndUploadDeviceKey(transport, trimmed_plaintext) catch |err| {
-            std.log.warn("handleRecoveryKey: signAndUploadDeviceKey failed: {}", .{err});
-            var stdout_buf: [256]u8 = undefined;
-            var bw = std.fs.File.stdout().writer(&stdout_buf);
-            const w = &bw.interface;
-            try w.print("Failed to upload cross-signing signature: {}\n", .{err});
-            try w.flush();
-            self.state = .failed;
-            return .{ .success = false, .method_used = .recovery_key };
-        };
+        const daemon = try self.requireMatrixDaemon();
+        const result = try self.restoreCrossSigningFromRecoveryKey(transport, daemon.store, key_str);
+        defer result.deinit(self.allocator);
 
         var stdout_buf: [256]u8 = undefined;
         var bw = std.fs.File.stdout().writer(&stdout_buf);
         const w = &bw.interface;
-        try self.persistVerificationSuccess("recovery_key", true, true);
-        try w.print("Device cross-signed successfully using recovery key.\n", .{});
+        switch (result.status) {
+            .restored => try w.print("Device cross-signed successfully using recovery key.\n", .{}),
+            .invalid_key => try w.print("{s}\n", .{result.reason orelse "Invalid recovery key."}),
+            .unavailable => try w.print("{s}\n", .{result.reason orelse "Secret storage unavailable."}),
+            .incomplete => try w.print("{s}\n", .{result.reason orelse "Recovery completed incompletely."}),
+        }
         try w.flush();
+
+        if (result.status != .restored) {
+            self.state = .failed;
+            return .{ .success = false, .method_used = .recovery_key };
+        }
 
         self.state = .complete;
         return .{ .success = true, .method_used = .recovery_key };
@@ -3145,12 +3270,22 @@ fn mockKeysUpload(
     allocator: std.mem.Allocator,
     req: matrix_client_mod.HttpRequest,
 ) anyerror!matrix_client_mod.HttpResponse {
+    if (std.mem.indexOf(u8, req.url, "keys/query") != null) {
+        return matrix_client_mod.HttpResponse{
+            .status = 200,
+            .body = try allocator.dupe(
+                u8,
+                "{\"device_keys\":{\"@alice:example.com\":{\"TESTDEV\":{\"user_id\":\"@alice:example.com\",\"device_id\":\"TESTDEV\",\"keys\":{\"curve25519:TESTDEV\":\"curve-existing\",\"ed25519:TESTDEV\":\"ed-existing\"},\"signatures\":{\"@alice:example.com\":{\"ed25519:TESTDEV\":\"selfsig\",\"ed25519:SELF_SIGNING\":\"crosssig\"}}}}}}",
+            ),
+        };
+    }
     if (std.mem.indexOf(u8, req.url, "keys/upload") != null) {
         // Verify the request body is valid JSON with device_keys and one_time_keys.
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, req.body.?, .{});
         defer parsed.deinit();
         _ = parsed.value.object.get("device_keys") orelse return error.MissingDeviceKeys;
         _ = parsed.value.object.get("one_time_keys") orelse return error.MissingOneTimeKeys;
+        try std.testing.expect(std.mem.indexOf(u8, req.body.?, "\"ed25519:SELF_SIGNING\":\"crosssig\"") != null);
         return matrix_client_mod.HttpResponse{
             .status = 200,
             .body = try allocator.dupe(u8, "{\"one_time_key_counts\":{\"curve25519\":0,\"signed_curve25519\":0}}"),
@@ -3265,6 +3400,141 @@ const VerificationDaemonHarness = struct {
         });
     }
 };
+
+const RestoreSecretStorageState = struct {
+    allocator: std.mem.Allocator,
+    default_key_body: []u8,
+    key_info_body: []u8,
+    secret_body: []u8,
+    device_keys_body: ?[]u8 = null,
+    upload_body: ?[]u8 = null,
+    upload_calls: usize = 0,
+
+    fn deinit(self: *RestoreSecretStorageState) void {
+        self.allocator.free(self.default_key_body);
+        self.allocator.free(self.key_info_body);
+        self.allocator.free(self.secret_body);
+        if (self.device_keys_body) |value| self.allocator.free(value);
+        if (self.upload_body) |value| self.allocator.free(value);
+    }
+};
+
+var restore_secret_storage_state: ?*RestoreSecretStorageState = null;
+
+fn restoreSecretStorageTransport(allocator: std.mem.Allocator, req: matrix_client_mod.HttpRequest) anyerror!matrix_client_mod.HttpResponse {
+    const state = restore_secret_storage_state orelse return error.MissingRestoreSecretStorageState;
+
+    if (std.mem.indexOf(u8, req.url, "m.secret_storage.default_key") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, state.default_key_body),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "m.secret_storage.key.restore-key") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, state.key_info_body),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "account_data/m.cross_signing.self_signing") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, state.secret_body),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/keys/query") != null) {
+        if (state.device_keys_body) |value| {
+            return .{
+                .status = 200,
+                .body = try allocator.dupe(u8, value),
+            };
+        }
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(
+                u8,
+                "{\"device_keys\":{\"@user:example.com\":{\"OUR_DEV\":{\"user_id\":\"@user:example.com\",\"device_id\":\"OUR_DEV\",\"keys\":{\"curve25519:OUR_DEV\":\"curve25519-pubkey\",\"ed25519:OUR_DEV\":\"our-ed25519-pubkey\"}}}}}",
+            ),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/keys/signatures/upload") != null) {
+        state.upload_calls += 1;
+        if (state.upload_body) |value| allocator.free(value);
+        state.upload_body = if (req.body) |body| try allocator.dupe(u8, body) else null;
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{}"),
+        };
+    }
+
+    return .{
+        .status = 500,
+        .body = try allocator.dupe(u8, "unexpected restore transport call"),
+    };
+}
+
+fn base58EncodeForTest(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    var digits = try allocator.alloc(u8, input.len * 2 + 1);
+    defer allocator.free(digits);
+
+    var digits_len: usize = 1;
+    digits[0] = 0;
+
+    for (input) |byte| {
+        var carry: u32 = byte;
+        var i: usize = 0;
+        while (i < digits_len) : (i += 1) {
+            const value: u32 = @as(u32, digits[i]) * 256 + carry;
+            digits[i] = @intCast(value % 58);
+            carry = value / 58;
+        }
+        while (carry > 0) {
+            digits[digits_len] = @intCast(carry % 58);
+            digits_len += 1;
+            carry /= 58;
+        }
+    }
+
+    var leading_zero_count: usize = 0;
+    while (leading_zero_count < input.len and input[leading_zero_count] == 0) {
+        leading_zero_count += 1;
+    }
+
+    const out = try allocator.alloc(u8, leading_zero_count + digits_len);
+    errdefer allocator.free(out);
+
+    var out_index: usize = 0;
+    while (out_index < leading_zero_count) : (out_index += 1) {
+        out[out_index] = alphabet[0];
+    }
+
+    var digit_index: usize = 0;
+    while (digit_index < digits_len) : (digit_index += 1) {
+        out[leading_zero_count + digit_index] = alphabet[digits[digits_len - 1 - digit_index]];
+    }
+
+    return out;
+}
+
+fn buildRecoveryKeyForTest(allocator: std.mem.Allocator, raw_key: [32]u8) ![]u8 {
+    var payload: [35]u8 = undefined;
+    payload[0] = 0x8b;
+    payload[1] = 0x01;
+    @memcpy(payload[2..34], &raw_key);
+
+    var parity: u8 = 0;
+    for (payload[0..34]) |byte| {
+        parity ^= byte;
+    }
+    payload[34] = parity;
+
+    return base58EncodeForTest(allocator, payload[0..35]);
+}
 
 fn extractEventContentFieldForTest(
     allocator: std.mem.Allocator,
@@ -4262,4 +4532,136 @@ test "recovery-key verification persistence records local markers" {
     try std.testing.expect(markers.last_verified_at_ms != null);
     try std.testing.expect(markers.ssss_default_key_present);
     try std.testing.expect(markers.recovery_key_path_available);
+}
+
+test "secret storage recovery restore clears recovery-needed marker after successful restore" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(root);
+    const db_path = try std.fs.path.join(allocator, &.{ root, "matrix.db" });
+    defer allocator.free(db_path);
+
+    var store = try matrix_store_mod.MatrixStore.open(allocator, db_path);
+    defer store.close();
+    try store.recordProfileScope("https://example.com", "@user:example.com", "OUR_DEV");
+    try store.recordRecoveryNeeded("missing olm account");
+
+    const raw_key: [32]u8 = .{
+        1,  2,  3,  4,  5,  6,  7,  8,
+        9,  10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31, 32,
+    };
+    const recovery_key = try buildRecoveryKeyForTest(allocator, raw_key);
+    defer allocator.free(recovery_key);
+
+    var dv = DeviceVerification.init(
+        allocator,
+        "https://example.com",
+        "token",
+        "OUR_DEV",
+        "@user:example.com",
+        false,
+    );
+    defer dv.deinit();
+    // Regression: restore must use the server-reported device keys, not stale local cache.
+    dv.ed25519_pubkey = try allocator.dupe(u8, "local-stale-ed25519-pubkey");
+
+    const default_key_body = try allocator.dupe(u8, "{\"key\":\"restore-key\"}");
+
+    const encoder = std.base64.standard.Encoder;
+    var iv: [16]u8 = [_]u8{0} ** 16;
+    var iv_b64_buf: [32]u8 = undefined;
+    const iv_b64 = encoder.encode(&iv_b64_buf, iv[0..]);
+
+    const check_km = dv.ssssHkdf(raw_key, "");
+    const check_aes_key: [32]u8 = check_km[0..32].*;
+    const check_hmac_key: [32]u8 = check_km[32..64].*;
+    var zero32 = [_]u8{0} ** 32;
+    var check_ciphertext: [32]u8 = undefined;
+    dv.aesCtr256(check_aes_key, iv, zero32[0..], check_ciphertext[0..]);
+
+    const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+    var check_mac: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&check_mac, check_ciphertext[0..], &check_hmac_key);
+    var check_mac_b64_buf: [64]u8 = undefined;
+    const check_mac_b64 = encoder.encode(&check_mac_b64_buf, check_mac[0..]);
+
+    const key_info_body = try std.fmt.allocPrint(
+        allocator,
+        "{{\"iv\":\"{s}\",\"mac\":\"{s}\"}}",
+        .{ iv_b64, check_mac_b64 },
+    );
+    defer allocator.free(key_info_body);
+
+    const seed: [32]u8 = .{
+        0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1,
+        0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9,
+        0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xc1,
+        0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9,
+    };
+    var seed_b64_buf: [64]u8 = undefined;
+    const seed_b64 = encoder.encode(&seed_b64_buf, seed[0..]);
+
+    const secret_km = dv.ssssHkdf(raw_key, "m.cross_signing.self_signing");
+    const secret_aes_key: [32]u8 = secret_km[0..32].*;
+    const secret_hmac_key: [32]u8 = secret_km[32..64].*;
+    var secret_ciphertext: [64]u8 = undefined;
+    dv.aesCtr256(secret_aes_key, iv, seed_b64, secret_ciphertext[0..]);
+    var secret_mac: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&secret_mac, secret_ciphertext[0..seed_b64.len], &secret_hmac_key);
+    var secret_mac_b64_buf: [64]u8 = undefined;
+    const secret_mac_b64 = encoder.encode(&secret_mac_b64_buf, secret_mac[0..]);
+    var secret_ciphertext_b64_buf: [128]u8 = undefined;
+    const secret_ciphertext_b64 = encoder.encode(&secret_ciphertext_b64_buf, secret_ciphertext[0..seed_b64.len]);
+
+    const secret_body = try std.fmt.allocPrint(
+        allocator,
+        "{{\"encrypted\":{{\"restore-key\":{{\"iv\":\"{s}\",\"ciphertext\":\"{s}\",\"mac\":\"{s}\"}}}}}}",
+        .{ iv_b64, secret_ciphertext_b64, secret_mac_b64 },
+    );
+    defer allocator.free(secret_body);
+
+    const device_keys_body = try allocator.dupe(
+        u8,
+        "{\"device_keys\":{\"@user:example.com\":{\"OUR_DEV\":{\"user_id\":\"@user:example.com\",\"device_id\":\"OUR_DEV\",\"keys\":{\"curve25519:OUR_DEV\":\"curve25519-server-pubkey\",\"ed25519:OUR_DEV\":\"server-ed25519-pubkey\"},\"signatures\":{\"@user:example.com\":{\"ed25519:OUR_DEV\":\"existing-self-sig\"}}}}}}",
+    );
+    defer allocator.free(device_keys_body);
+
+    var restore_state = RestoreSecretStorageState{
+        .allocator = allocator,
+        .default_key_body = default_key_body,
+        .key_info_body = try allocator.dupe(u8, key_info_body),
+        .secret_body = try allocator.dupe(u8, secret_body),
+        .device_keys_body = try allocator.dupe(u8, device_keys_body),
+    };
+    defer restore_state.deinit();
+    restore_secret_storage_state = &restore_state;
+    defer restore_secret_storage_state = null;
+
+    var result = try dv.restoreCrossSigningFromRecoveryKey(restoreSecretStorageTransport, &store, recovery_key);
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqual(DeviceVerification.SecretStorageRestoreStatus.restored, result.status);
+    try std.testing.expect(result.remote_trust_updated);
+    try std.testing.expect(result.local_state_persisted);
+    try std.testing.expect(result.recovery_marker_cleared);
+    try std.testing.expectEqual(@as(usize, 1), restore_state.upload_calls);
+    try std.testing.expect(restore_state.upload_body != null);
+    try std.testing.expect(std.mem.indexOf(u8, restore_state.upload_body.?, "server-ed25519-pubkey") != null);
+    try std.testing.expect(std.mem.indexOf(u8, restore_state.upload_body.?, "local-stale-ed25519-pubkey") == null);
+
+    const recovery_markers = try store.loadRecoveryModeMarkers(allocator);
+    defer recovery_markers.deinit(allocator);
+    try std.testing.expect(!recovery_markers.recovery_needed);
+    try std.testing.expect(recovery_markers.recovery_reason == null);
+
+    const verification = try store.loadVerificationMarkers(allocator);
+    defer verification.deinit(allocator);
+    try std.testing.expectEqualStrings("recovery_key", verification.last_verified_method.?);
+    try std.testing.expect(verification.ssss_default_key_present);
+    try std.testing.expect(verification.recovery_key_path_available);
 }

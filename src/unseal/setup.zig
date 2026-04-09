@@ -363,6 +363,7 @@ pub fn openMatrixStoreForCredentials(
     var store = try store_mod.MatrixStore.open(allocator, db_path);
     errdefer store.close();
     try store.recordProfileScope(homeserver, user_id, device_id);
+    try store.reconcileRecoveryModeState();
     return store;
 }
 
@@ -1620,7 +1621,12 @@ pub fn runVerificationIfNeeded(
         break :blk false;
     };
 
-    if (is_verified) return;
+    if (is_verified) {
+        runtime_session.keyManager().refreshDeviceKeysForUser(allocator, creds.user_id) catch |err| {
+            log.warn("runVerificationIfNeeded: refreshDeviceKeysForUser failed after verified status ({})", .{err});
+        };
+        return;
+    }
 
     // Show menu and run verification
     const method = try unseal_verification_mod.displayVerificationMenu();
@@ -1633,6 +1639,10 @@ pub fn runVerificationIfNeeded(
     if (!result.success) {
         return error.DeviceVerificationFailed;
     }
+
+    runtime_session.keyManager().refreshDeviceKeysForUser(allocator, creds.user_id) catch |err| {
+        log.warn("runVerificationIfNeeded: refreshDeviceKeysForUser failed after verification flow ({})", .{err});
+    };
 }
 
 // ---------------------------------------------------------------------------

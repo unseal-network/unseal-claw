@@ -566,6 +566,38 @@ pub fn retryPendingA2DDispatches(
     }
 }
 
+pub fn retryPendingRoomEventDecryptions(
+    allocator: std.mem.Allocator,
+    store: *store_mod.MatrixStore,
+    key_manager: *key_manager_mod.KeyManager,
+    sender_key: []const u8,
+    session_id: []const u8,
+) !void {
+    store.markRoomKeyMaterialAvailable(sender_key, session_id) catch |err| {
+        log.warn("failed to mark room key material available for sid={s}: {}", .{ session_id, err });
+        return;
+    };
+
+    const pending = store.listRoomEventRepairRetries(allocator, sender_key, session_id) catch return;
+    defer {
+        for (pending) |pending_event| pending_event.deinit(allocator);
+        allocator.free(pending);
+    }
+
+    for (pending) |pending_event| {
+        const plaintext = key_manager.megolmDecryptRoomEvent(
+            allocator,
+            pending_event.room_id,
+            session_id,
+            sender_key,
+            pending_event.content_json,
+        ) catch continue orelse continue;
+        defer allocator.free(plaintext);
+
+        try store.markRoomEventRepaired(pending_event.event_id, plaintext);
+    }
+}
+
 pub const MatrixDaemon = struct {
     allocator: std.mem.Allocator,
     client: *client_mod.MatrixClient,
@@ -690,7 +722,7 @@ pub const MatrixDaemon = struct {
             self.markSharedHealthStopped();
         }
 
-        self.refreshSharedHealthRegistry();
+        self.recordRuntimeStartup();
 
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
@@ -703,13 +735,18 @@ pub const MatrixDaemon = struct {
                 if (consecutive_sync_failures == 1 or consecutive_sync_failures % 20 == 0) {
                     log.warn("syncOnce failed: {} (consecutive_failures={d})", .{ err, consecutive_sync_failures });
                 }
-                self.recordSyncFailure(err);
                 std.Thread.sleep(100 * std.time.ns_per_ms);
                 continue;
             };
             consecutive_sync_failures = 0;
-            self.recordSyncSuccess();
         }
+    }
+
+    fn recordRuntimeStartup(self: *MatrixDaemon) void {
+        self.store.recordRuntimeStartup() catch |err| {
+            log.warn("failed to persist runtime startup marker: {}", .{err});
+        };
+        self.refreshSharedHealthRegistry();
     }
 
     fn recordSyncSuccess(self: *MatrixDaemon) void {
@@ -790,6 +827,17 @@ pub const MatrixDaemon = struct {
         allocator: std.mem.Allocator,
         timeout_ms: u32,
     ) !void {
+        return self.syncOnceWithTimeoutInner(allocator, timeout_ms) catch |err| {
+            self.recordSyncFailure(err);
+            return err;
+        };
+    }
+
+    fn syncOnceWithTimeoutInner(
+        self: *MatrixDaemon,
+        allocator: std.mem.Allocator,
+        timeout_ms: u32,
+    ) !void {
         self.device_key_refresh_cycle_attempted = false;
         self.device_key_refresh_cycle_failed = false;
         defer {
@@ -815,6 +863,8 @@ pub const MatrixDaemon = struct {
             &pending_dispatches,
         );
         try self.processJoinedRooms(allocator, sync_result.joined_rooms);
+        try self.processInvitedRooms(allocator, sync_result.invited_rooms);
+        try self.processLeftRooms(allocator, sync_result.left_rooms);
 
         if (sync_result.device_lists_changed.len > 0) {
             self.device_list_change_batches += 1;
@@ -847,7 +897,8 @@ pub const MatrixDaemon = struct {
             self.clearDeviceKeyRefreshFailure();
         }
         try self.dispatchPendingEvents(allocator, pending_dispatches.items);
-        try self.store.setSyncToken(sync_result.next_batch);
+        try self.store.recordSuccessfulSyncAt(sync_result.next_batch, std.time.milliTimestamp());
+        self.refreshSharedHealthRegistry();
     }
 
     pub fn drainPendingDeviceKeyRefreshUsers(self: *MatrixDaemon) ![][]u8 {
@@ -904,7 +955,7 @@ pub const MatrixDaemon = struct {
                 };
                 defer inner.deinit(allocator);
 
-                if (std.mem.eql(u8, inner.event_type, "m.room_key")) {
+                if (std.mem.eql(u8, inner.event_type, "m.room_key") or std.mem.eql(u8, inner.event_type, "m.forwarded_room_key")) {
                     try recordToDeviceInboxEvent(
                         self,
                         allocator,
@@ -930,6 +981,13 @@ pub const MatrixDaemon = struct {
                         key_info.room_id,
                     });
 
+                    try retryPendingRoomEventDecryptions(
+                        allocator,
+                        self.store,
+                        self.key_manager,
+                        key_info.sender_key,
+                        key_info.session_id,
+                    );
                     try retryPendingA2DDispatches(
                         key_manager_mod.KeyManager,
                         allocator,
@@ -1062,13 +1120,7 @@ pub const MatrixDaemon = struct {
                 }
 
                 log.info("dispatch plaintext a2d from {s}", .{event.sender});
-                try appendA2DDispatch(
-                    allocator,
-                    pending_dispatches,
-                    event.sender,
-                    event.sender_device orelse "",
-                    event.content_json,
-                );
+                try appendA2DDispatch(allocator, pending_dispatches, event.sender, "", event.content_json);
                 continue;
             }
 
@@ -1102,129 +1154,223 @@ pub const MatrixDaemon = struct {
         );
     }
 
+    const RoomStateProjection = struct {
+        room_name: ?[]u8,
+        encryption_algorithm: ?[]u8,
+    };
+
+    fn projectRoomState(
+        self: *MatrixDaemon,
+        allocator: std.mem.Allocator,
+        room_id: []const u8,
+        lifecycle_state: []const u8,
+        state_events: []const client_mod.StateEvent,
+    ) !RoomStateProjection {
+        var room_name: ?[]u8 = null;
+        var encryption_algorithm: ?[]u8 = null;
+        var parsed_members: std.ArrayListUnmanaged(ParsedRoomMember) = .empty;
+        defer {
+            for (parsed_members.items) |member| member.deinit(allocator);
+            parsed_members.deinit(allocator);
+        }
+
+        for (state_events) |state_event| {
+            if (std.mem.eql(u8, state_event.event_type, "m.room.name") and room_name == null) {
+                room_name = try extractRoomName(allocator, state_event.content_json);
+                continue;
+            }
+            if (std.mem.eql(u8, state_event.event_type, "m.room.encryption") and encryption_algorithm == null) {
+                encryption_algorithm = try extractEncryptionAlgorithm(allocator, state_event.content_json);
+                continue;
+            }
+            if (std.mem.eql(u8, state_event.event_type, "m.room.member")) {
+                var member = try parseRoomMemberContent(allocator, state_event.state_key, state_event.content_json);
+                errdefer member.deinit(allocator);
+                try parsed_members.append(allocator, member);
+            }
+        }
+
+        errdefer if (room_name) |value| allocator.free(value);
+        errdefer if (encryption_algorithm) |value| allocator.free(value);
+
+        try self.store.upsertRoomLifecycle(room_id, lifecycle_state, room_name, encryption_algorithm);
+        for (parsed_members.items) |member| {
+            try self.store.upsertRoomMember(
+                room_id,
+                member.user_id,
+                member.membership,
+                member.display_name,
+            );
+        }
+        for (state_events) |state_event| {
+            try self.store.upsertRoomState(
+                room_id,
+                state_event.event_type,
+                state_event.state_key,
+                state_event.content_json,
+            );
+        }
+
+        return .{
+            .room_name = room_name,
+            .encryption_algorithm = encryption_algorithm,
+        };
+    }
+
+    fn processRoomTimeline(
+        self: *MatrixDaemon,
+        allocator: std.mem.Allocator,
+        room_id: []const u8,
+        lifecycle_state: []const u8,
+        room_name: ?[]const u8,
+        encryption_algorithm: ?[]const u8,
+        timeline_events: []const client_mod.TimelineEvent,
+    ) !void {
+        var room_name_known = room_name;
+        var encryption_known = encryption_algorithm;
+
+        for (timeline_events) |event| {
+            var decrypted_json: ?[]u8 = null;
+            defer if (decrypted_json) |value| allocator.free(value);
+            if (std.mem.eql(u8, event.event_type, "m.room.encrypted")) {
+                var parsed = std.json.parseFromSlice(std.json.Value, allocator, event.content_json, .{}) catch null;
+                defer if (parsed) |*owned| owned.deinit();
+                if (parsed) |owned| {
+                    if (owned.value == .object) {
+                        const obj = owned.value.object;
+                        const algorithm = if (obj.get("algorithm")) |value| switch (value) {
+                            .string => |string| string,
+                            else => null,
+                        } else null;
+                        const session_id = if (obj.get("session_id")) |value| switch (value) {
+                            .string => |string| string,
+                            else => null,
+                        } else null;
+                        const sender_key = if (obj.get("sender_key")) |value| switch (value) {
+                            .string => |string| string,
+                            else => null,
+                        } else null;
+                        const ciphertext = if (obj.get("ciphertext")) |value| switch (value) {
+                            .string => |string| string,
+                            else => null,
+                        } else null;
+                        if (algorithm != null and
+                            std.mem.eql(u8, algorithm.?, "m.megolm.v1.aes-sha2") and
+                            session_id != null and
+                            sender_key != null and
+                            ciphertext != null)
+                        {
+                            decrypted_json = self.key_manager.megolmDecryptRoomEvent(
+                                allocator,
+                                room_id,
+                                session_id.?,
+                                sender_key.?,
+                                ciphertext.?,
+                            ) catch |err| {
+                                log.warn("failed to decrypt room event {s} in {s}: {}", .{ event.event_id, room_id, err });
+                                continue;
+                            };
+                            if (decrypted_json == null) {
+                                self.store.recordRoomEventRepairCandidate(
+                                    event.event_id,
+                                    room_id,
+                                    event.sender,
+                                    sender_key.?,
+                                    session_id.?,
+                                ) catch |err| {
+                                    log.warn("failed to persist room event repair candidate for {s}: {}", .{ event.event_id, err });
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            try self.store.insertRoomEvent(
+                event.event_id,
+                room_id,
+                event.sender,
+                event.event_type,
+                event.content_json,
+                decrypted_json,
+                event.origin_server_ts,
+            );
+
+            if (std.mem.eql(u8, event.event_type, "m.room.member")) {
+                if (event.state_key) |state_key| {
+                    var member = try parseRoomMemberContent(allocator, state_key, event.content_json);
+                    defer member.deinit(allocator);
+                    try self.store.upsertRoomMember(
+                        room_id,
+                        member.user_id,
+                        member.membership,
+                        member.display_name,
+                    );
+                }
+            } else if (std.mem.eql(u8, event.event_type, "m.room.name") and room_name_known == null) {
+                if (try extractRoomName(allocator, event.content_json)) |name| {
+                    defer allocator.free(name);
+                    room_name_known = name;
+                    try self.store.upsertRoomLifecycle(room_id, lifecycle_state, room_name_known, encryption_known);
+                }
+            } else if (std.mem.eql(u8, event.event_type, "m.room.encryption") and encryption_known == null) {
+                if (try extractEncryptionAlgorithm(allocator, event.content_json)) |algorithm| {
+                    defer allocator.free(algorithm);
+                    encryption_known = algorithm;
+                    try self.store.upsertRoomLifecycle(room_id, lifecycle_state, room_name_known, encryption_known);
+                }
+            }
+        }
+    }
+
     fn processJoinedRooms(
         self: *MatrixDaemon,
         allocator: std.mem.Allocator,
         joined_rooms: []const client_mod.JoinedRoom,
     ) !void {
         for (joined_rooms) |room| {
-            var room_name: ?[]const u8 = null;
-            var encryption_algorithm: ?[]const u8 = null;
-            var parsed_members: std.ArrayListUnmanaged(ParsedRoomMember) = .empty;
-            defer if (room_name) |value| allocator.free(value);
-            defer if (encryption_algorithm) |value| allocator.free(value);
-            defer {
-                for (parsed_members.items) |member| member.deinit(allocator);
-                parsed_members.deinit(allocator);
-            }
+            var projection = try self.projectRoomState(allocator, room.room_id, ROOM_LIFECYCLE_JOIN, room.state);
+            defer if (projection.room_name) |value| allocator.free(value);
+            defer if (projection.encryption_algorithm) |value| allocator.free(value);
+            try self.processRoomTimeline(
+                allocator,
+                room.room_id,
+                ROOM_LIFECYCLE_JOIN,
+                projection.room_name,
+                projection.encryption_algorithm,
+                room.timeline,
+            );
+        }
+    }
 
-            for (room.state) |state_event| {
-                if (std.mem.eql(u8, state_event.event_type, "m.room.name") and room_name == null) {
-                    room_name = try extractRoomName(allocator, state_event.content_json);
-                }
-                if (std.mem.eql(u8, state_event.event_type, "m.room.encryption") and encryption_algorithm == null) {
-                    encryption_algorithm = try extractEncryptionAlgorithm(allocator, state_event.content_json);
-                }
-                if (std.mem.eql(u8, state_event.event_type, "m.room.member")) {
-                    var member = try parseRoomMemberContent(allocator, state_event.state_key, state_event.content_json);
-                    errdefer member.deinit(allocator);
-                    try parsed_members.append(allocator, member);
-                }
-            }
+    fn processInvitedRooms(
+        self: *MatrixDaemon,
+        allocator: std.mem.Allocator,
+        invited_rooms: []const client_mod.InvitedRoom,
+    ) !void {
+        for (invited_rooms) |room| {
+            var projection = try self.projectRoomState(allocator, room.room_id, ROOM_LIFECYCLE_INVITE, room.state);
+            defer if (projection.room_name) |value| allocator.free(value);
+            defer if (projection.encryption_algorithm) |value| allocator.free(value);
+        }
+    }
 
-            try self.store.upsertRoom(room.room_id, room_name, encryption_algorithm);
-            for (parsed_members.items) |member| {
-                try self.store.upsertRoomMember(
-                    room.room_id,
-                    member.user_id,
-                    member.membership,
-                    member.display_name,
-                );
-            }
-            for (room.state) |state_event| {
-                try self.store.upsertRoomState(
-                    room.room_id,
-                    state_event.event_type,
-                    state_event.state_key,
-                    state_event.content_json,
-                );
-            }
-
-            for (room.timeline) |event| {
-                var decrypted_json: ?[]u8 = null;
-                defer if (decrypted_json) |value| allocator.free(value);
-                if (std.mem.eql(u8, event.event_type, "m.room.encrypted")) {
-                    var parsed = std.json.parseFromSlice(std.json.Value, allocator, event.content_json, .{}) catch null;
-                    defer if (parsed) |*owned| owned.deinit();
-                    if (parsed) |owned| {
-                        if (owned.value == .object) {
-                            const obj = owned.value.object;
-                            const algorithm = if (obj.get("algorithm")) |value| switch (value) {
-                                .string => |string| string,
-                                else => null,
-                            } else null;
-                            const session_id = if (obj.get("session_id")) |value| switch (value) {
-                                .string => |string| string,
-                                else => null,
-                            } else null;
-                            const sender_key = if (obj.get("sender_key")) |value| switch (value) {
-                                .string => |string| string,
-                                else => null,
-                            } else null;
-                            const ciphertext = if (obj.get("ciphertext")) |value| switch (value) {
-                                .string => |string| string,
-                                else => null,
-                            } else null;
-                            if (algorithm != null and
-                                std.mem.eql(u8, algorithm.?, "m.megolm.v1.aes-sha2") and
-                                session_id != null and
-                                sender_key != null and
-                                ciphertext != null)
-                            {
-                                decrypted_json = self.key_manager.megolmDecryptRoomEvent(
-                                    allocator,
-                                    room.room_id,
-                                    session_id.?,
-                                    sender_key.?,
-                                    ciphertext.?,
-                                ) catch null;
-                            }
-                        }
-                    }
-                }
-                try self.store.insertRoomEvent(
-                    event.event_id,
-                    room.room_id,
-                    event.sender,
-                    event.event_type,
-                    event.content_json,
-                    decrypted_json,
-                    event.origin_server_ts,
-                );
-
-                if (std.mem.eql(u8, event.event_type, "m.room.member")) {
-                    if (event.state_key) |state_key| {
-                        var member = try parseRoomMemberContent(allocator, state_key, event.content_json);
-                        defer member.deinit(allocator);
-                        try self.store.upsertRoomMember(
-                            room.room_id,
-                            member.user_id,
-                            member.membership,
-                            member.display_name,
-                        );
-                    }
-                } else if (std.mem.eql(u8, event.event_type, "m.room.name") and room_name == null) {
-                    if (try extractRoomName(allocator, event.content_json)) |name| {
-                        defer allocator.free(name);
-                        try self.store.upsertRoom(room.room_id, name, encryption_algorithm);
-                    }
-                } else if (std.mem.eql(u8, event.event_type, "m.room.encryption") and encryption_algorithm == null) {
-                    if (try extractEncryptionAlgorithm(allocator, event.content_json)) |algorithm| {
-                        defer allocator.free(algorithm);
-                        try self.store.upsertRoom(room.room_id, room_name, algorithm);
-                    }
-                }
-            }
+    fn processLeftRooms(
+        self: *MatrixDaemon,
+        allocator: std.mem.Allocator,
+        left_rooms: []const client_mod.JoinedRoom,
+    ) !void {
+        for (left_rooms) |room| {
+            var projection = try self.projectRoomState(allocator, room.room_id, ROOM_LIFECYCLE_LEAVE, room.state);
+            defer if (projection.room_name) |value| allocator.free(value);
+            defer if (projection.encryption_algorithm) |value| allocator.free(value);
+            try self.processRoomTimeline(
+                allocator,
+                room.room_id,
+                ROOM_LIFECYCLE_LEAVE,
+                projection.room_name,
+                projection.encryption_algorithm,
+                room.timeline,
+            );
         }
     }
 
@@ -1617,7 +1763,7 @@ fn forbiddenSyncTransport(
 
 const FlakySyncState = struct {
     allocator: std.mem.Allocator,
-    fail_once: bool = true,
+    failures_remaining: usize = 1,
     call_count: usize = 0,
     body: []const u8,
 
@@ -1638,8 +1784,8 @@ fn flakySyncTransport(
         return error.UnexpectedUrl;
     }
     state.call_count += 1;
-    if (state.fail_once) {
-        state.fail_once = false;
+    if (state.failures_remaining > 0) {
+        state.failures_remaining -= 1;
         return error.TestTransientSyncFailure;
     }
     return .{
@@ -1755,6 +1901,76 @@ fn syncTransportWithRoomStateAndOtkUpdates(
     };
 }
 
+fn syncTransportWithLifecycleRooms(
+    allocator: std.mem.Allocator,
+    req: client_mod.HttpRequest,
+) !client_mod.HttpResponse {
+    if (!std.mem.eql(u8, req.method, "GET")) return error.UnexpectedMethod;
+    if (!std.mem.startsWith(u8, req.url, "https://hs.example/_matrix/client/v3/sync")) {
+        return error.UnexpectedUrl;
+    }
+
+    const replay = std.mem.indexOf(u8, req.url, "since=s-lifecycle-1") != null;
+    const body = if (replay)
+        \\{"next_batch":"s-lifecycle-2","to_device":{"events":[]},"rooms":{
+        \\  "join":{"!join:hs":{
+        \\    "timeline":{"events":[
+        \\      {"event_id":"$join-1","type":"m.room.message","sender":"@alice:hs","content":{"msgtype":"m.text","body":"joined"},"origin_server_ts":1000}
+        \\    ]},
+        \\    "state":{"events":[
+        \\      {"type":"m.room.name","state_key":"","content":{"name":"Join Room"}},
+        \\      {"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}},
+        \\      {"type":"m.room.member","state_key":"@alice:hs","content":{"membership":"join","displayname":"Alice"}}
+        \\    ]}
+        \\  }},
+        \\  "invite":{"!invite:hs":{
+        \\    "invite_state":{"events":[
+        \\      {"type":"m.room.member","state_key":"@alice:hs","content":{"membership":"invite","displayname":"Alice"}}
+        \\    ]}
+        \\  }},
+        \\  "leave":{"!leave:hs":{
+        \\    "timeline":{"events":[
+        \\      {"event_id":"$leave-1","type":"m.room.member","sender":"@alice:hs","state_key":"@alice:hs","content":{"membership":"leave"},"origin_server_ts":2000}
+        \\    ]},
+        \\    "state":{"events":[
+        \\      {"type":"m.room.member","state_key":"@alice:hs","content":{"membership":"leave"}}
+        \\    ]}
+        \\  }}
+        \\},"device_lists":{"changed":[]}}
+    else
+        \\{"next_batch":"s-lifecycle-1","to_device":{"events":[]},"rooms":{
+        \\  "join":{"!join:hs":{
+        \\    "timeline":{"events":[
+        \\      {"event_id":"$join-1","type":"m.room.message","sender":"@alice:hs","content":{"msgtype":"m.text","body":"joined"},"origin_server_ts":1000}
+        \\    ]},
+        \\    "state":{"events":[
+        \\      {"type":"m.room.name","state_key":"","content":{"name":"Join Room"}},
+        \\      {"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}},
+        \\      {"type":"m.room.member","state_key":"@alice:hs","content":{"membership":"join","displayname":"Alice"}}
+        \\    ]}
+        \\  }},
+        \\  "invite":{"!invite:hs":{
+        \\    "invite_state":{"events":[
+        \\      {"type":"m.room.member","state_key":"@alice:hs","content":{"membership":"invite","displayname":"Alice"}}
+        \\    ]}
+        \\  }},
+        \\  "leave":{"!leave:hs":{
+        \\    "timeline":{"events":[
+        \\      {"event_id":"$leave-1","type":"m.room.member","sender":"@alice:hs","state_key":"@alice:hs","content":{"membership":"leave"},"origin_server_ts":2000}
+        \\    ]},
+        \\    "state":{"events":[
+        \\      {"type":"m.room.member","state_key":"@alice:hs","content":{"membership":"leave"}}
+        \\    ]}
+        \\  }}
+        \\},"device_lists":{"changed":[]}}
+    ;
+
+    return .{
+        .status = 200,
+        .body = try allocator.dupe(u8, body),
+    };
+}
+
 fn syncTransportWithStateProjectionFailure(
     allocator: std.mem.Allocator,
     req: client_mod.HttpRequest,
@@ -1840,6 +2056,9 @@ test "MatrixDaemon.processA2DEvent and processD2DEvent dispatch to registered ha
 }
 
 test "MatrixDaemon.syncOnce dispatches plaintext to-device events and persists sync token" {
+    health.reset();
+    defer health.reset();
+
     var test_store = try openTestStore();
     defer test_store.store.close();
     defer test_store.tmp_dir.cleanup();
@@ -1871,6 +2090,61 @@ test "MatrixDaemon.syncOnce dispatches plaintext to-device events and persists s
     try std.testing.expectEqual(@as(usize, 1), handler.d2d_calls);
     try std.testing.expectEqual(@as(usize, 1), key_manager.persist_calls);
     try std.testing.expectEqualStrings("s-next", sync_token);
+
+    const confidence = try test_store.store.loadRuntimeConfidenceMarkers(std.testing.allocator);
+    defer confidence.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("s-next", confidence.sync_token_snapshot.?);
+    try std.testing.expectEqual(@as(i64, 1), confidence.continuity_generation.?);
+    try std.testing.expect(confidence.daemon_start_at_ms != null);
+    try std.testing.expect(confidence.last_successful_sync_at_ms != null);
+    try std.testing.expect(confidence.last_sync_failure_at_ms == null);
+
+    const component_name = try daemon.ensureHealthComponentName();
+    const entry = health.getComponentHealth(component_name) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("ok", entry.status);
+}
+
+test "MatrixDaemon.syncOnce records runtime confidence failure markers on sync error" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var flaky_state = FlakySyncState{
+        .allocator = std.testing.allocator,
+        .body =
+        \\{"next_batch":"s-fail","to_device":{"events":[]},"rooms":{"join":{}},"device_lists":{"changed":[]}}
+        ,
+    };
+    flaky_sync_state = &flaky_state;
+    defer flaky_sync_state = null;
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        flakySyncTransport,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    try std.testing.expectError(error.TestTransientSyncFailure, daemon.syncOnce(std.testing.allocator));
+
+    const markers = try test_store.store.loadRuntimeConfidenceMarkers(std.testing.allocator);
+    defer markers.deinit(std.testing.allocator);
+    try std.testing.expect(markers.sync_token_snapshot == null);
+    try std.testing.expect(markers.last_successful_sync_at_ms == null);
+    try std.testing.expect(markers.last_sync_failure_at_ms != null);
+    try std.testing.expectEqualStrings("TestTransientSyncFailure", markers.last_sync_failure_error_name.?);
+    try std.testing.expectEqualStrings("syncOnce: TestTransientSyncFailure", markers.last_sync_failure_error_message.?);
+    try std.testing.expectEqual(@as(u32, 1), markers.consecutive_sync_failures);
+    try std.testing.expect(markers.last_recovery_at_ms == null);
+    try std.testing.expect(markers.daemon_start_at_ms != null);
+    try std.testing.expectEqual(@as(i64, 1), markers.continuity_generation.?);
 }
 
 test "MatrixDaemon.run stops when handler requests stop" {
@@ -1962,6 +2236,64 @@ test "MatrixDaemon.processToDevice decrypts room_key and retries pending A2D" {
     try std.testing.expectEqualStrings("@alice:hs", handler.last_a2d_sender.?);
     try std.testing.expectEqualStrings("ALICEDEV", handler.last_a2d_device.?);
     try std.testing.expectEqualStrings("{\"msgtype\":\"task.execute\",\"content\":{\"prompt\":\"hello from retry\"}}", handler.last_a2d_content.?);
+}
+
+test "MatrixDaemon records repairable room events and retries them after forwarded room key import" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransportWithEncryptedJoinedRoom,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    try daemon.syncOnce(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(u32, 1), try countRows(&test_store.store, "SELECT COUNT(*) FROM room_key_repairs WHERE repair_state = 'pending'"));
+    const stored_before_retry = try test_store.store.getRecentRoomEvents(std.testing.allocator, "!room:hs", 10);
+    defer {
+        for (stored_before_retry) |*event| event.deinit(std.testing.allocator);
+        std.testing.allocator.free(stored_before_retry);
+    }
+    try std.testing.expectEqual(@as(usize, 1), stored_before_retry.len);
+    try std.testing.expect(stored_before_retry[0].decrypted_json == null);
+
+    key_manager.olm_plaintext =
+        \\{"type":"m.forwarded_room_key","sender_device":"ALICEDEV","content":{"room_id":"!room:hs","session_id":"SID1","session_key":"SESS","algorithm":"m.megolm.v1.aes-sha2"}}
+    ;
+    key_manager.room_megolm_plaintext = "{\"msgtype\":\"m.text\",\"body\":\"recovered room event\"}";
+
+    const forwarded_events = [_]client_mod.ToDeviceEvent{.{
+        .event_type = "m.room.encrypted",
+        .sender = "@alice:hs",
+        .content_json =
+        \\{"sender_key":"curve-alice","ciphertext":{"curve-me":{"body":"abc","type":0}}}
+        ,
+    }};
+
+    try daemon.processToDevice(std.testing.allocator, &forwarded_events);
+
+    try std.testing.expectEqual(@as(usize, 1), key_manager.olm_decrypt_calls);
+    try std.testing.expectEqual(@as(usize, 1), key_manager.room_megolm_decrypt_calls);
+    try std.testing.expectEqual(@as(u32, 0), try countRows(&test_store.store, "SELECT COUNT(*) FROM room_key_repairs"));
+
+    const stored_after_retry = try test_store.store.getRecentRoomEvents(std.testing.allocator, "!room:hs", 10);
+    defer {
+        for (stored_after_retry) |*event| event.deinit(std.testing.allocator);
+        std.testing.allocator.free(stored_after_retry);
+    }
+    try std.testing.expectEqual(@as(usize, 1), stored_after_retry.len);
+    try std.testing.expectEqualStrings("{\"msgtype\":\"m.text\",\"body\":\"recovered room event\"}", stored_after_retry[0].decrypted_json.?);
 }
 
 test "MatrixDaemon.processToDevice dispatches inner A2D from olm-encrypted to-device event" {
@@ -2408,13 +2740,17 @@ test "MatrixDaemon.syncOnce does not dispatch or advance token when persistence 
     try std.testing.expect((try test_store.store.getSyncToken(std.testing.allocator)) == null);
 }
 
+// Regression: repeated retry/recovery cycles must persist a clean confidence snapshot across restart.
 test "MatrixDaemon.run retries transient sync failures and eventually stops after success" {
     var test_store = try openTestStore();
-    defer test_store.store.close();
     defer test_store.tmp_dir.cleanup();
+    var store_closed = false;
+    var daemon_deinited = false;
+    defer if (!store_closed) test_store.store.close();
 
     var flaky_state = FlakySyncState{
         .allocator = std.testing.allocator,
+        .failures_remaining = 2,
         .body =
         \\{"next_batch":"s-retry","to_device":{"events":[
         \\  {"type":"io.unseal.a2d","sender":"@alice:hs","content":{"msgtype":"task.execute","body":"retry ok"}}
@@ -2436,7 +2772,7 @@ test "MatrixDaemon.run retries transient sync failures and eventually stops afte
     var key_manager = key_manager_mod.KeyManager{};
     defer key_manager.pending_a2d.deinit(std.testing.allocator);
     var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
-    defer daemon.deinit();
+    defer if (!daemon_deinited) daemon.deinit();
 
     var handler = MockHandler{ .stop_daemon = &daemon };
     defer handler.deinit(std.testing.allocator);
@@ -2444,7 +2780,7 @@ test "MatrixDaemon.run retries transient sync failures and eventually stops afte
 
     try daemon.run();
 
-    try std.testing.expectEqual(@as(usize, 2), flaky_state.call_count);
+    try std.testing.expectEqual(@as(usize, 3), flaky_state.call_count);
     try std.testing.expectEqual(@as(usize, 1), handler.a2d_calls);
     const sync_token = (try test_store.store.getSyncToken(std.testing.allocator)).?;
     defer std.testing.allocator.free(sync_token);
@@ -2457,6 +2793,43 @@ test "MatrixDaemon.run retries transient sync failures and eventually stops afte
     try std.testing.expect(snapshot.failure_error_message == null);
     try std.testing.expect(snapshot.last_success_at != null);
     try std.testing.expect(snapshot.last_failure_at == null);
+
+    const confidence = try test_store.store.loadRuntimeConfidenceMarkers(std.testing.allocator);
+    defer confidence.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("s-retry", confidence.sync_token_snapshot.?);
+    try std.testing.expect(confidence.last_successful_sync_at_ms != null);
+    try std.testing.expect(confidence.last_sync_failure_at_ms == null);
+    try std.testing.expect(confidence.last_sync_failure_error_name == null);
+    try std.testing.expect(confidence.last_sync_failure_error_message == null);
+    try std.testing.expectEqual(@as(u32, 0), confidence.consecutive_sync_failures);
+    try std.testing.expect(confidence.last_recovery_at_ms != null);
+    try std.testing.expect(confidence.daemon_start_at_ms != null);
+    try std.testing.expectEqual(@as(i64, 1), confidence.continuity_generation.?);
+
+    daemon.deinit();
+    daemon_deinited = true;
+    test_store.store.close();
+    store_closed = true;
+
+    const tmp_path = try test_store.tmp_dir.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ tmp_path, "matrix.db" });
+    defer std.testing.allocator.free(db_path);
+
+    var reopened_store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    defer reopened_store.close();
+
+    const reopened_confidence = try reopened_store.loadRuntimeConfidenceMarkers(std.testing.allocator);
+    defer reopened_confidence.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("s-retry", reopened_confidence.sync_token_snapshot.?);
+    try std.testing.expect(reopened_confidence.last_successful_sync_at_ms != null);
+    try std.testing.expect(reopened_confidence.last_sync_failure_at_ms == null);
+    try std.testing.expect(reopened_confidence.last_sync_failure_error_name == null);
+    try std.testing.expect(reopened_confidence.last_sync_failure_error_message == null);
+    try std.testing.expectEqual(@as(u32, 0), reopened_confidence.consecutive_sync_failures);
+    try std.testing.expect(reopened_confidence.last_recovery_at_ms != null);
+    try std.testing.expect(reopened_confidence.daemon_start_at_ms != null);
+    try std.testing.expectEqual(@as(i64, 1), reopened_confidence.continuity_generation.?);
 }
 
 test "MatrixDaemon publishes ready matrix runtime health into shared registry" {
@@ -2859,7 +3232,7 @@ test "MatrixDaemon syncOnce preserves failure marker when one refresh fails and 
     );
     defer client.deinit();
 
-    var key_manager = key_manager_mod.KeyManager{ .refresh_device_keys_fail_users = &.{"@bad:hs"} };
+    var key_manager = key_manager_mod.KeyManager{ .refresh_device_keys_fail_users = &.{ "@bad:hs" } };
     defer key_manager.pending_a2d.deinit(std.testing.allocator);
     var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
     defer daemon.deinit();

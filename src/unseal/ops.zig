@@ -807,9 +807,6 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
     defer allocator.free(creds_path);
 
     switch (parsed.command) {
-        .to_device, .room_state => {
-            return ops_surface_mod.run(allocator, args, stdout, stderr);
-        },
         .rooms => {
             var store = try openStoreForCredentials(allocator, creds_path);
             defer store.close();
@@ -1219,7 +1216,7 @@ test "parseCli parses runtime-status command" {
 }
 
 test "parseCli parses devices command" {
-    var parsed = try parseCli(std.testing.allocator, &.{ "devices", "--json" });
+    var parsed = try parseCli(std.testing.allocator, &.{"devices", "--json"});
     defer parsed.deinit(std.testing.allocator);
     switch (parsed.command) {
         .devices => {},
@@ -1263,7 +1260,7 @@ test "parseCli parses to-device and room-state commands" {
     }
     try std.testing.expectEqual(ops_render_mod.OutputMode.json, to_device.output_mode);
 
-    var room_state = try parseCli(std.testing.allocator, &.{ "room-state", "!room:hs" });
+    var room_state = try parseCli(std.testing.allocator, &.{"room-state", "!room:hs"});
     defer room_state.deinit(std.testing.allocator);
     switch (room_state.command) {
         .room_state => |value| try std.testing.expectEqualStrings("!room:hs", value.room_id),
@@ -1273,7 +1270,7 @@ test "parseCli parses to-device and room-state commands" {
 }
 
 test "parseCli parses repair commands" {
-    var refresh = try parseCli(std.testing.allocator, &.{ "repair", "refresh-device-keys", "--json" });
+    var refresh = try parseCli(std.testing.allocator, &.{"repair", "refresh-device-keys", "--json"});
     defer refresh.deinit(std.testing.allocator);
     switch (refresh.command) {
         .repair => |repair| switch (repair) {
@@ -1284,7 +1281,7 @@ test "parseCli parses repair commands" {
     }
     try std.testing.expectEqual(ops_render_mod.OutputMode.json, refresh.output_mode);
 
-    var reset = try parseCli(std.testing.allocator, &.{ "repair", "reset-olm-session", "sender-key" });
+    var reset = try parseCli(std.testing.allocator, &.{"repair", "reset-olm-session", "sender-key"});
     defer reset.deinit(std.testing.allocator);
     switch (reset.command) {
         .repair => |repair| switch (repair) {
@@ -1295,7 +1292,7 @@ test "parseCli parses repair commands" {
     }
     try std.testing.expectEqual(ops_render_mod.OutputMode.text, reset.output_mode);
 
-    var rotate = try parseCli(std.testing.allocator, &.{ "repair", "rotate-outbound-session", "!room:hs", "--json" });
+    var rotate = try parseCli(std.testing.allocator, &.{"repair", "rotate-outbound-session", "!room:hs", "--json"});
     defer rotate.deinit(std.testing.allocator);
     switch (rotate.command) {
         .repair => |repair| switch (repair) {
@@ -1317,7 +1314,7 @@ test "repair retry-pending-a2d reports not supported explicitly" {
         error.NotSupported,
         run(
             std.testing.allocator,
-            &.{ "repair", "retry-pending-a2d" },
+            &.{"repair", "retry-pending-a2d"},
             stdout_buf.writer(std.testing.allocator),
             stderr_buf.writer(std.testing.allocator),
         ),
@@ -1336,7 +1333,7 @@ test "repair retry-pending-a2d reports not supported in json mode" {
         error.NotSupported,
         run(
             std.testing.allocator,
-            &.{ "repair", "retry-pending-a2d", "--json" },
+            &.{"repair", "retry-pending-a2d", "--json"},
             stdout_buf.writer(std.testing.allocator),
             stderr_buf.writer(std.testing.allocator),
         ),
@@ -1357,7 +1354,7 @@ test "repair request-room-key reports not supported in json mode" {
         error.NotSupported,
         run(
             std.testing.allocator,
-            &.{ "repair", "request-room-key", "--json" },
+            &.{"repair", "request-room-key", "--json"},
             stdout_buf.writer(std.testing.allocator),
             stderr_buf.writer(std.testing.allocator),
         ),
@@ -1378,7 +1375,7 @@ test "repair parse errors render json when requested" {
         error.UnknownCommand,
         run(
             std.testing.allocator,
-            &.{ "repair", "no-such-command", "--json" },
+            &.{"repair", "no-such-command", "--json"},
             stdout_buf.writer(std.testing.allocator),
             stderr_buf.writer(std.testing.allocator),
         ),
@@ -1400,7 +1397,7 @@ test "repair malformed arguments render json when requested" {
         error.InvalidArguments,
         run(
             std.testing.allocator,
-            &.{ "repair", "reset-olm-session", "--json" },
+            &.{"repair", "reset-olm-session", "--json"},
             stdout_buf.writer(std.testing.allocator),
             stderr_buf.writer(std.testing.allocator),
         ),
@@ -1789,7 +1786,7 @@ test "repair refresh-device-keys refreshes joined member device keys" {
 
     try run(
         std.testing.allocator,
-        &.{ "repair", "refresh-device-keys", "--json" },
+        &.{"repair", "refresh-device-keys", "--json"},
         stdout_buf.writer(std.testing.allocator),
         stderr_buf.writer(std.testing.allocator),
     );
@@ -1891,7 +1888,7 @@ test "repair rotate-outbound-session clears stored outbound session" {
 
     try run(
         std.testing.allocator,
-        &.{ "repair", "rotate-outbound-session", "!ops:example.com" },
+        &.{"repair", "rotate-outbound-session", "!ops:example.com"},
         stdout_buf.writer(std.testing.allocator),
         stderr_buf.writer(std.testing.allocator),
     );

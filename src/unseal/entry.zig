@@ -103,7 +103,7 @@ fn repairArgsWantJson(args: []const []const u8) bool {
 }
 
 fn shouldSuppressRepairOpsError(args: []const []const u8, err: anyerror) bool {
-    if (!(err == error.InvalidArguments or err == error.UnknownCommand or err == error.NotSupported)) return false;
+    if (!(err == error.InvalidArguments or err == error.UnknownCommand or err == error.NotSupported or err == error.InvalidRecoveryBundle or err == error.UnsupportedRecoveryBundleVersion or err == error.MissingRecoveryAccount or err == error.RefreshDeviceKeysFailed or err == error.InvalidRecoveryKeyInput)) return false;
     if (args.len == 0 or !std.mem.eql(u8, args[0], "repair")) return false;
     return repairArgsWantJson(args);
 }
@@ -220,15 +220,6 @@ fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
             login.creds,
             debug_verify,
         );
-        unseal_setup.verifyCrossSigning(
-            allocator,
-            unseal_setup.stdTransport,
-            login.creds.homeserver,
-            login.creds.access_token,
-        ) catch |err| {
-            log.warn("cross-signing skipped: {}", .{err});
-        };
-        log.info("unseal setup: cross-signing keys uploaded", .{});
     } else {
         unseal_setup.runVerificationIfNeeded(
             allocator,
@@ -554,6 +545,11 @@ test "repair json failures suppress the entry error wrapper" {
     try std.testing.expect(shouldSuppressRepairOpsError(&.{ "repair", "request-room-key", "--json" }, error.NotSupported));
     try std.testing.expect(shouldSuppressRepairOpsError(&.{ "repair", "no-such-command", "--json" }, error.UnknownCommand));
     try std.testing.expect(shouldSuppressRepairOpsError(&.{ "repair", "reset-olm-session", "--json" }, error.InvalidArguments));
+    try std.testing.expect(shouldSuppressRepairOpsError(&.{ "repair", "import-keys", "--json" }, error.InvalidRecoveryBundle));
+    try std.testing.expect(shouldSuppressRepairOpsError(&.{ "repair", "import-keys", "--json" }, error.UnsupportedRecoveryBundleVersion));
+    try std.testing.expect(shouldSuppressRepairOpsError(&.{ "repair", "export-keys", "--json" }, error.MissingRecoveryAccount));
+    // Regression: restore-secret-storage JSON invalid recovery-key-file input is already rendered by ops.zig.
+    try std.testing.expect(shouldSuppressRepairOpsError(&.{ "repair", "restore-secret-storage", "--recovery-key-file", "missing-recovery-key.txt", "--json" }, error.InvalidRecoveryKeyInput));
     try std.testing.expect(!shouldSuppressRepairOpsError(&.{ "repair", "request-room-key" }, error.NotSupported));
     try std.testing.expect(!shouldSuppressRepairOpsError(&.{ "rooms", "--json" }, error.NotSupported));
 }

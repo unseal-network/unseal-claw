@@ -22,7 +22,6 @@ fn buildUnsealConfigFromHome(
     const unseal_entry = config_mod.UnsealConfig{
         .homeserver = try arena.dupe(u8, homeserver),
         .credentials_path = try arena.dupe(u8, creds_path),
-        .approval_mode = "off",
     };
     const unseal_slice = try arena.dupe(config_mod.UnsealConfig, &.{unseal_entry});
 

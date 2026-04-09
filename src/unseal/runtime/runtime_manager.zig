@@ -1,6 +1,5 @@
 const std = @import("std");
 
-const a2d_types_mod = @import("../a2d/types.zig");
 const execution_planner_mod = @import("execution_planner.zig");
 const execution_request_mod = @import("execution_request.zig");
 const runtime_mod = @import("runtime.zig");
@@ -13,18 +12,6 @@ fn updateBytes(hasher: anytype, bytes: []const u8) void {
     std.mem.writeInt(u64, &len_buf, @intCast(bytes.len), .little);
     hasher.update(&len_buf);
     hasher.update(bytes);
-}
-
-fn roomIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?a2d_types_mod.D2DPayload) !?[]u8 {
-    if (payload) |value| return try allocator.dupe(u8, value.room_id);
-    return null;
-}
-
-fn threadIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?a2d_types_mod.D2DPayload) !?[]u8 {
-    if (payload) |value| {
-        if (value.thread_id) |thread_id| return try allocator.dupe(u8, thread_id);
-    }
-    return null;
 }
 
 pub const RuntimeManager = struct {
@@ -194,32 +181,6 @@ pub const RuntimeManager = struct {
         const runtime = try self.ensureRuntime(runtime_key, spec);
         return try runtime.executeConversationTurn(request);
     }
-
-    pub fn buildTaskExecutionRequest(
-        allocator: std.mem.Allocator,
-        sender_user_id: []const u8,
-        sender_device_id: []const u8,
-        agent_id: []const u8,
-        payload: a2d_types_mod.TaskExecuteCommand,
-    ) !execution_request_mod.ExecutionRequest {
-        var request = execution_request_mod.ExecutionRequest{
-            .sender_user_id = try allocator.dupe(u8, sender_user_id),
-            .sender_device_id = try allocator.dupe(u8, sender_device_id),
-            .agent_id = try allocator.dupe(u8, agent_id),
-            .mode = .conversational_turn,
-            .room_id = try roomIdFromD2DPayload(allocator, payload.d2d_payload),
-            .thread_id = try threadIdFromD2DPayload(allocator, payload.d2d_payload),
-            .payload = .{
-                .conversational_turn = .{
-                    .task_id = if (payload.task_id) |value| try allocator.dupe(u8, value) else null,
-                    .prompt = try allocator.dupe(u8, payload.prompt),
-                },
-            },
-        };
-        errdefer request.deinit(allocator);
-        try request.validate();
-        return request;
-    }
 };
 
 test "runtime manager isolates sender users with identical specs" {
@@ -299,34 +260,6 @@ test "runtime manager key derivation rejects legacy delimiter collisions" {
     defer testing.allocator.free(key_b);
 
     try testing.expect(!std.mem.eql(u8, key_a, key_b));
-}
-
-test "runtime manager task request uses typed thread id without reparsing d2d content" {
-    const testing = std.testing;
-
-    var payload = a2d_types_mod.TaskExecuteCommand{
-        .task_id = try testing.allocator.dupe(u8, "task-1"),
-        .prompt = try testing.allocator.dupe(u8, "hello"),
-        .d2d_payload = .{
-            .room_id = try testing.allocator.dupe(u8, "!room:test"),
-            .thread_id = try testing.allocator.dupe(u8, "$thread"),
-            .event_type = try testing.allocator.dupe(u8, "m.room.message"),
-            .content_json = try testing.allocator.dupe(u8, "not-json"),
-        },
-    };
-    defer payload.deinit(testing.allocator);
-
-    var request = try RuntimeManager.buildTaskExecutionRequest(
-        testing.allocator,
-        "@alice:example.com",
-        "device-a",
-        "agent-a",
-        payload,
-    );
-    defer request.deinit(testing.allocator);
-
-    try testing.expectEqualStrings("!room:test", request.room_id.?);
-    try testing.expectEqualStrings("$thread", request.thread_id.?);
 }
 
 test "runtime manager isolates same sender across distinct agent ids" {

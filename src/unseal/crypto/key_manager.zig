@@ -73,6 +73,16 @@ const RefreshedDeviceKey = struct {
     }
 };
 
+const CrossSigningSignature = struct {
+    key_id: []u8,
+    signature: []u8,
+
+    fn deinit(self: CrossSigningSignature, allocator: std.mem.Allocator) void {
+        allocator.free(self.key_id);
+        allocator.free(self.signature);
+    }
+};
+
 const OutboundOlmMutation = struct {
     sender_key: []u8,
     previous_session_id: ?[]u8,
@@ -157,6 +167,7 @@ pub const KeyManager = struct {
             self.replaceLoadedState(account, identity_key, signing_key);
             restored_account = true;
         } else {
+            try self.store.recordRecoveryNeeded("missing olm account");
             const account = try olm.OlmAccount.init(self.allocator);
             errdefer account.deinit(self.allocator);
 
@@ -240,6 +251,9 @@ pub const KeyManager = struct {
         const pickled_account = try account.pickle(self.allocator, &pickle_key);
         defer self.allocator.free(pickled_account);
         try self.store.saveOlmAccount(pickled_account, identity_key, signing_key);
+        self.store.recordRecoveryRestore() catch |err| {
+            log.warn("legacy olm account restore marker update failed for {s}: {}", .{ pickle_path, err });
+        };
         return true;
     }
 
@@ -292,6 +306,17 @@ pub const KeyManager = struct {
 
         try account.generateOneTimeKeys(self.allocator, needed_count);
 
+        const existing_cross_signatures = try fetchExistingCrossSigningSignatures(
+            self.allocator,
+            self.client,
+            whoami.user_id,
+            self.device_id,
+        );
+        defer {
+            for (existing_cross_signatures) |entry| entry.deinit(self.allocator);
+            self.allocator.free(existing_cross_signatures);
+        }
+
         const device_keys_json = try buildSignedDeviceKeysJson(
             self.allocator,
             account,
@@ -299,6 +324,7 @@ pub const KeyManager = struct {
             self.device_id,
             identity_key,
             signing_key,
+            existing_cross_signatures,
         );
         defer self.allocator.free(device_keys_json);
 
@@ -556,7 +582,7 @@ pub const KeyManager = struct {
         const response_body = try self.client.queryKeys(query_body);
         defer self.allocator.free(response_body);
 
-        const refreshed = try parseQueriedDeviceKeys(allocator, self.store, user_id, response_body);
+        const refreshed = try parseQueriedDeviceKeys(allocator, user_id, response_body);
         defer {
             for (refreshed) |entry| entry.deinit(allocator);
             allocator.free(refreshed);
@@ -605,6 +631,42 @@ pub const KeyManager = struct {
             content_json,
             txn_id,
         );
+    }
+
+    pub fn requestRoomKeyRepair(
+        self: *KeyManager,
+        allocator: std.mem.Allocator,
+        target_user_id: []const u8,
+        target_device_id: []const u8,
+        room_id: []const u8,
+        sender_key: []const u8,
+        session_id: []const u8,
+        request_id: []const u8,
+    ) !void {
+        const body = try std.fmt.allocPrint(
+            allocator,
+            "{{\"action\":\"request\",\"body\":{{\"room_id\":{f},\"sender_key\":{f},\"session_id\":{f},\"algorithm\":\"m.megolm.v1.aes-sha2\"}},\"requesting_device_id\":{f},\"request_id\":{f}}}",
+            .{
+                std.json.fmt(room_id, .{}),
+                std.json.fmt(sender_key, .{}),
+                std.json.fmt(session_id, .{}),
+                std.json.fmt(self.device_id, .{}),
+                std.json.fmt(request_id, .{}),
+            },
+        );
+        defer allocator.free(body);
+        const messages_json = try std.fmt.allocPrint(
+            allocator,
+            "{{{f}:{{{f}:{s}}}}}",
+            .{
+                std.json.fmt(target_user_id, .{}),
+                std.json.fmt(target_device_id, .{}),
+                body,
+            },
+        );
+        defer allocator.free(messages_json);
+
+        try self.client.sendToDevice("m.room_key_request", request_id, messages_json);
     }
 
     fn sendEncryptedOlmToUserDevices(
@@ -864,48 +926,15 @@ pub const KeyManager = struct {
         defer outbound.session.deinit(self.allocator);
         defer allocator.free(outbound.session_id);
 
-        if (outbound.is_new) {
-            const session_key = try outbound.session.getSessionKey(allocator);
-            defer allocator.free(session_key);
-            const room_key_content = try buildRoomKeyContentJson(
-                allocator,
-                room_id,
-                outbound.session_id,
-                session_key,
-                signing_key,
-            );
-            defer allocator.free(room_key_content);
-
-            const members = try self.store.getRoomMembers(allocator, room_id);
-            defer {
-                for (members) |*member| member.deinit(allocator);
-                allocator.free(members);
-            }
-
-            var share_index: usize = 0;
-            for (members) |member| {
-                if (!std.mem.eql(u8, member.membership, "join")) continue;
-
-                const key_txn_id = try std.fmt.allocPrint(allocator, "{s}-key-{d}", .{ txn_id, share_index });
-                defer allocator.free(key_txn_id);
-                share_index += 1;
-
-                self.sendEncryptedToUserDevices(
-                    allocator,
-                    sender_user_id,
-                    member.user_id,
-                    null,
-                    "m.room_key",
-                    room_key_content,
-                    key_txn_id,
-                ) catch |err| switch (err) {
-                    KeyManagerError.NoTargetDevices => {
-                        if (!std.mem.eql(u8, member.user_id, sender_user_id)) return err;
-                    },
-                    else => return err,
-                };
-            }
-        }
+        try self.shareRoomKeyToJoinedMembers(
+            allocator,
+            sender_user_id,
+            room_id,
+            outbound.session_id,
+            &outbound.session,
+            signing_key,
+            txn_id,
+        );
 
         const plaintext = try buildMegolmPlaintextEventJson(
             allocator,
@@ -945,6 +974,58 @@ pub const KeyManager = struct {
         defer allocator.free(encrypted_content);
 
         return self.client.sendRoomEvent(room_id, "m.room.encrypted", encrypted_content, txn_id);
+    }
+
+    fn shareRoomKeyToJoinedMembers(
+        self: *KeyManager,
+        allocator: std.mem.Allocator,
+        sender_user_id: []const u8,
+        room_id: []const u8,
+        session_id: []const u8,
+        outbound_session: *megolm.MegolmOutboundSession,
+        signing_key: []const u8,
+        txn_id: []const u8,
+    ) !void {
+        const session_key = try outbound_session.getSessionKey(allocator);
+        defer allocator.free(session_key);
+        const room_key_content = try buildRoomKeyContentJson(
+            allocator,
+            room_id,
+            session_id,
+            session_key,
+            signing_key,
+        );
+        defer allocator.free(room_key_content);
+
+        const members = try self.store.getRoomMembers(allocator, room_id);
+        defer {
+            for (members) |*member| member.deinit(allocator);
+            allocator.free(members);
+        }
+
+        var share_index: usize = 0;
+        for (members) |member| {
+            if (!std.mem.eql(u8, member.membership, "join")) continue;
+
+            const key_txn_id = try std.fmt.allocPrint(allocator, "{s}-key-{d}", .{ txn_id, share_index });
+            defer allocator.free(key_txn_id);
+            share_index += 1;
+
+            self.sendEncryptedToUserDevices(
+                allocator,
+                sender_user_id,
+                member.user_id,
+                null,
+                "m.room_key",
+                room_key_content,
+                key_txn_id,
+            ) catch |err| switch (err) {
+                KeyManagerError.NoTargetDevices => {
+                    if (!std.mem.eql(u8, member.user_id, sender_user_id)) return err;
+                },
+                else => return err,
+            };
+        }
     }
 
     fn rollbackOutboundOlmMutations(self: *KeyManager, mutations: []const OutboundOlmMutation) void {
@@ -1144,7 +1225,6 @@ fn snapshotOutboundOlmMutation(
 
 fn parseQueriedDeviceKeys(
     allocator: std.mem.Allocator,
-    store: *store_mod.MatrixStore,
     user_id: []const u8,
     response_body: []const u8,
 ) ![]RefreshedDeviceKey {
@@ -1192,10 +1272,7 @@ fn parseQueriedDeviceKeys(
         const keys_json = try std.json.Stringify.valueAlloc(allocator, entry.value_ptr.*, .{});
         errdefer allocator.free(keys_json);
 
-        const verified = if (try store.loadDeviceKey(allocator, user_id, device_id)) |row| blk: {
-            defer row.deinit(allocator);
-            break :blk row.verified;
-        } else false;
+        const verified = deviceHasCurrentCrossSigningSignature(root, device_obj, user_id, device_id);
 
         try refreshed.append(allocator, .{
             .device_id = try allocator.dupe(u8, device_id),
@@ -1207,6 +1284,89 @@ fn parseQueriedDeviceKeys(
     }
 
     return try refreshed.toOwnedSlice(allocator);
+}
+
+fn lookupCurrentSelfSigningKeyId(root: std.json.ObjectMap, user_id: []const u8) ?[]const u8 {
+    const self_signing_keys_value = root.get("self_signing_keys") orelse return null;
+    if (self_signing_keys_value != .object) return null;
+    const user_self_signing_value = self_signing_keys_value.object.get(user_id) orelse return null;
+    if (user_self_signing_value != .object) return null;
+    const keys_value = user_self_signing_value.object.get("keys") orelse return null;
+    if (keys_value != .object) return null;
+    var it = keys_value.object.iterator();
+    if (it.next()) |entry| return entry.key_ptr.*;
+    return null;
+}
+
+fn deviceHasCurrentCrossSigningSignature(
+    root: std.json.ObjectMap,
+    device_obj: std.json.ObjectMap,
+    user_id: []const u8,
+    device_id: []const u8,
+) bool {
+    const current_self_signing_key_id = lookupCurrentSelfSigningKeyId(root, user_id) orelse return false;
+    const signatures_value = device_obj.get("signatures") orelse return false;
+    if (signatures_value != .object) return false;
+    const user_sigs_value = signatures_value.object.get(user_id) orelse return false;
+    if (user_sigs_value != .object) return false;
+    _ = device_id;
+    return user_sigs_value.object.contains(current_self_signing_key_id);
+}
+
+fn fetchExistingCrossSigningSignatures(
+    allocator: std.mem.Allocator,
+    client: *client_mod.MatrixClient,
+    user_id: []const u8,
+    device_id: []const u8,
+) ![]CrossSigningSignature {
+    const query_body = try std.fmt.allocPrint(allocator, "{{{f}:[]}}", .{std.json.fmt(user_id, .{})});
+    defer allocator.free(query_body);
+
+    const response_body = client.queryKeys(query_body) catch |err| switch (err) {
+        error.QueryKeysFailed => return allocator.alloc(CrossSigningSignature, 0),
+        else => return err,
+    };
+    defer allocator.free(response_body);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, response_body, .{});
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    const device_keys_value = root.get("device_keys") orelse return allocator.alloc(CrossSigningSignature, 0);
+    if (device_keys_value != .object) return error.ExpectedJsonObject;
+    const user_devices_value = device_keys_value.object.get(user_id) orelse return allocator.alloc(CrossSigningSignature, 0);
+    if (user_devices_value != .object) return error.ExpectedJsonObject;
+    const device_value = user_devices_value.object.get(device_id) orelse return allocator.alloc(CrossSigningSignature, 0);
+    if (device_value != .object) return error.ExpectedJsonObject;
+
+    const signatures_value = device_value.object.get("signatures") orelse return allocator.alloc(CrossSigningSignature, 0);
+    if (signatures_value != .object) return error.ExpectedJsonObject;
+    const user_sigs_value = signatures_value.object.get(user_id) orelse return allocator.alloc(CrossSigningSignature, 0);
+    if (user_sigs_value != .object) return error.ExpectedJsonObject;
+
+    var entries: std.ArrayListUnmanaged(CrossSigningSignature) = .empty;
+    errdefer {
+        for (entries.items) |entry| entry.deinit(allocator);
+        entries.deinit(allocator);
+    }
+
+    var self_sig_key_buf: [128]u8 = undefined;
+    const self_sig_key = try std.fmt.bufPrint(&self_sig_key_buf, "ed25519:{s}", .{device_id});
+
+    var it = user_sigs_value.object.iterator();
+    while (it.next()) |entry| {
+        if (std.mem.eql(u8, entry.key_ptr.*, self_sig_key)) continue;
+        const signature = switch (entry.value_ptr.*) {
+            .string => |value| value,
+            else => continue,
+        };
+        try entries.append(allocator, .{
+            .key_id = try allocator.dupe(u8, entry.key_ptr.*),
+            .signature = try allocator.dupe(u8, signature),
+        });
+    }
+
+    return entries.toOwnedSlice(allocator);
 }
 
 fn parseClaimedOneTimeKey(
@@ -1455,6 +1615,7 @@ fn buildSignedDeviceKeysJson(
     device_id: []const u8,
     identity_key: []const u8,
     signing_key: []const u8,
+    existing_cross_signatures: []const CrossSigningSignature,
 ) ![]u8 {
     const unsigned = try std.fmt.allocPrint(
         allocator,
@@ -1476,13 +1637,15 @@ fn buildSignedDeviceKeysJson(
     const signature = try account.sign(allocator, unsigned);
     defer allocator.free(signature);
 
-    return std.fmt.allocPrint(
-        allocator,
+    var rendered = std.array_list.Managed(u8).init(allocator);
+    errdefer rendered.deinit();
+    const writer = rendered.writer();
+
+    try writer.print(
         "{{\"algorithms\":[\"m.olm.v1.curve25519-aes-sha2\",\"m.megolm.v1.aes-sha2\"]," ++
             "\"device_id\":{f}," ++
             "\"keys\":{{\"curve25519:{s}\":{f},\"ed25519:{s}\":{f}}}," ++
-            "\"signatures\":{{{f}:{{\"ed25519:{s}\":{f}}}}}," ++
-            "\"user_id\":{f}}}",
+            "\"signatures\":{{{f}:{{\"ed25519:{s}\":{f}",
         .{
             std.json.fmt(device_id, .{}),
             device_id,
@@ -1492,9 +1655,17 @@ fn buildSignedDeviceKeysJson(
             std.json.fmt(user_id, .{}),
             device_id,
             std.json.fmt(signature, .{}),
-            std.json.fmt(user_id, .{}),
         },
     );
+    for (existing_cross_signatures) |entry| {
+        try writer.writeByte(',');
+        try writer.print("{f}:{f}", .{
+            std.json.fmt(entry.key_id, .{}),
+            std.json.fmt(entry.signature, .{}),
+        });
+    }
+    try writer.print("}}}},\"user_id\":{f}}}", .{std.json.fmt(user_id, .{})});
+    return rendered.toOwnedSlice();
 }
 
 fn buildSignedOneTimeKeysJson(
@@ -1566,6 +1737,7 @@ const ScriptedTransportState = struct {
     whoami_user_id: ?[]const u8 = null,
     upload_calls: usize = 0,
     last_upload_body: ?[]u8 = null,
+    keys_query_body: ?[]const u8 = null,
 
     fn deinit(self: *ScriptedTransportState) void {
         if (self.last_upload_body) |body| {
@@ -1601,6 +1773,13 @@ fn scriptedTransport(
         return .{
             .status = 200,
             .body = try allocator.dupe(u8, "{}"),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/keys/query") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, state.keys_query_body orelse "{\"device_keys\":{}}"),
         };
     }
 
@@ -1911,6 +2090,9 @@ test "KeyManager.replenishOTK uploads signed device keys when count is low" {
     var transport_state = ScriptedTransportState{
         .allocator = std.testing.allocator,
         .whoami_user_id = "@me:hs",
+        .keys_query_body =
+        \\{"device_keys":{"@me:hs":{"MYDEV":{"user_id":"@me:hs","device_id":"MYDEV","keys":{"curve25519:MYDEV":"curve-self","ed25519:MYDEV":"sign-self"},"signatures":{"@me:hs":{"ed25519:MYDEV":"selfsig","ed25519:CROSS":"crosssig"}}}}}}
+        ,
     };
     defer transport_state.deinit();
     scripted_transport_state = &transport_state;
@@ -1938,6 +2120,40 @@ test "KeyManager.replenishOTK uploads signed device keys when count is low" {
     const root = parsed.value.object;
     try std.testing.expect(root.get("device_keys") != null);
     try std.testing.expect(root.get("one_time_keys") != null);
+    try std.testing.expect(std.mem.indexOf(u8, transport_state.last_upload_body.?, "\"ed25519:CROSS\":\"crosssig\"") != null);
+}
+
+test "KeyManager.refreshDeviceKeysForUser marks cross signed device as verified from server response" {
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, ":memory:");
+    defer store.close();
+
+    var transport_state = ScriptedTransportState{
+        .allocator = std.testing.allocator,
+        .keys_query_body =
+        \\{"device_keys":{"@alice:hs":{"ALICEDEV":{"user_id":"@alice:hs","device_id":"ALICEDEV","keys":{"curve25519:ALICEDEV":"curve-alice","ed25519:ALICEDEV":"sign-alice"},"signatures":{"@alice:hs":{"ed25519:ALICEDEV":"selfsig","ed25519:SELF_SIGNING":"crosssig"}}}}}}
+        ,
+    };
+    defer transport_state.deinit();
+    scripted_transport_state = &transport_state;
+    defer scripted_transport_state = null;
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example.com",
+        "tok",
+        "MYDEV",
+        scriptedTransport,
+    );
+    defer client.deinit();
+
+    var km = try KeyManager.init(std.testing.allocator, &store, &client, "MYDEV", "hs");
+    defer km.deinit();
+    try km.loadFromStore();
+
+    try km.refreshDeviceKeysForUser(std.testing.allocator, "@alice:hs");
+    const row = (try store.loadDeviceKey(std.testing.allocator, "@alice:hs", "ALICEDEV")).?;
+    defer row.deinit(std.testing.allocator);
+    try std.testing.expect(row.verified);
 }
 
 test "KeyManager.replenishOTK no-ops when signed_curve25519 count is high enough" {

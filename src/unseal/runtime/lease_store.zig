@@ -1,5 +1,4 @@
 const std = @import("std");
-const a2d_types_mod = @import("../a2d/types.zig");
 const lease_mod = @import("lease.zig");
 const LeaseRecord = lease_mod.RuntimeLeaseRecord;
 
@@ -87,40 +86,6 @@ fn writeRawFile(path: []const u8, contents: []const u8) !void {
     const file = try std.fs.createFileAbsolute(path, .{});
     defer file.close();
     try file.writeAll(contents);
-}
-
-fn validateContextAssignPayload(payload: a2d_types_mod.ContextAssignCommand) !void {
-    if (payload.agent_id.len == 0) return error.InvalidContextAssignAgentId;
-    if (payload.provider.len == 0) return error.InvalidContextAssignProvider;
-    if (payload.model.len == 0) return error.InvalidContextAssignModel;
-
-    const api_key = payload.api_key orelse return error.InvalidContextAssignApiKey;
-    if (api_key.len == 0) return error.InvalidContextAssignApiKey;
-
-    if (payload.expires_at_ms <= 0) return error.InvalidContextAssignExpiresAt;
-
-    if (payload.sts) |sts| {
-        if (sts.credentials.access_key_id.len == 0 or
-            sts.credentials.secret_access_key.len == 0 or
-            sts.credentials.session_token.len == 0 or
-            sts.credentials.expiration.len == 0)
-        {
-            return error.InvalidContextAssignStsCredentials;
-        }
-
-        if (sts.s3_config.endpoint.len == 0 or
-            sts.s3_config.region.len == 0 or
-            sts.s3_config.bucket.len == 0 or
-            sts.s3_config.prefix.len == 0)
-        {
-            return error.InvalidContextAssignStsS3Config;
-        }
-    }
-}
-
-fn normalizeStsJson(allocator: std.mem.Allocator, sts: ?a2d_types_mod.StsPayload) !?[]u8 {
-    if (sts) |value| return try std.json.Stringify.valueAlloc(allocator, value, .{});
-    return null;
 }
 
 fn saveFailureImpl(allocator: std.mem.Allocator) !void {
@@ -330,36 +295,6 @@ pub const LeaseStore = struct {
         try writeLeaseFile(self.allocator, path, record);
         try removeOtherSenderPairLeases(self, lease_copy.key());
         return .saved;
-    }
-
-    pub fn buildLeaseFromContextAssign(
-        allocator: std.mem.Allocator,
-        sender_user_id: []const u8,
-        sender_device_id: []const u8,
-        lease_id: ?[]const u8,
-        payload: a2d_types_mod.ContextAssignCommand,
-        now_ms: i64,
-    ) !lease_mod.RuntimeLease {
-        try validateContextAssignPayload(payload);
-
-        var lease = lease_mod.RuntimeLease{
-            .sender_user_id = try allocator.dupe(u8, sender_user_id),
-            .sender_device_id = try allocator.dupe(u8, sender_device_id),
-            .agent_id = try allocator.dupe(u8, payload.agent_id),
-            .lease_id = if (lease_id) |value| try allocator.dupe(u8, value) else try allocator.dupe(u8, ""),
-            .provider = try allocator.dupe(u8, payload.provider),
-            .model = try allocator.dupe(u8, payload.model),
-            .api_key = try allocator.dupe(u8, payload.api_key.?),
-            .base_url = if (payload.base_url) |value| try allocator.dupe(u8, value) else null,
-            .soul = if (payload.soul) |value| try allocator.dupe(u8, value) else null,
-            .sts = try normalizeStsJson(allocator, payload.sts),
-            .assigned_at_ms = now_ms,
-            .expires_at_ms = payload.expires_at_ms,
-            .content_hash = try allocator.dupe(u8, ""),
-        };
-        errdefer lease.deinit(allocator);
-        try replaceContentHash(allocator, &lease);
-        return lease;
     }
 
     pub fn load(self: *LeaseStore, allocator: std.mem.Allocator, key: lease_mod.RuntimeLeaseKey, now_ms: i64) !?lease_mod.RuntimeLease {
