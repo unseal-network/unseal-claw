@@ -21,6 +21,64 @@ const VENDORED_SQLITE_HASHES = [_]VendoredFileHash{
     },
 };
 
+const vendored_libolm_cpp_source_files = [_][]const u8{
+    "vendor/libolm/src/account.cpp",
+    "vendor/libolm/src/base64.cpp",
+    "vendor/libolm/src/cipher.cpp",
+    "vendor/libolm/src/crypto.cpp",
+    "vendor/libolm/src/memory.cpp",
+    "vendor/libolm/src/message.cpp",
+    "vendor/libolm/src/pickle.cpp",
+    "vendor/libolm/src/pk.cpp",
+    "vendor/libolm/src/ratchet.cpp",
+    "vendor/libolm/src/session.cpp",
+    "vendor/libolm/src/utility.cpp",
+    "vendor/libolm/src/olm.cpp",
+};
+
+const vendored_libolm_c_source_files = [_][]const u8{
+    "vendor/libolm/src/ed25519.c",
+    "vendor/libolm/src/error.c",
+    "vendor/libolm/src/inbound_group_session.c",
+    "vendor/libolm/src/megolm.c",
+    "vendor/libolm/src/outbound_group_session.c",
+    "vendor/libolm/src/pickle_encoding.c",
+    "vendor/libolm/src/sas.c",
+    "vendor/libolm/lib/crypto-algorithms/aes.c",
+    "vendor/libolm/lib/crypto-algorithms/sha256.c",
+    "vendor/libolm/lib/curve25519-donna.c",
+};
+
+const vendored_libolm_required_files = [_][]const u8{
+    "vendor/libolm/olm/olm.h",
+    "vendor/libolm/olm/account.hh",
+    "vendor/libolm/olm/base64.h",
+    "vendor/libolm/olm/base64.hh",
+    "vendor/libolm/olm/cipher.h",
+    "vendor/libolm/olm/crypto.h",
+    "vendor/libolm/olm/error.h",
+    "vendor/libolm/olm/megolm.h",
+    "vendor/libolm/olm/message.h",
+    "vendor/libolm/olm/message.hh",
+    "vendor/libolm/olm/memory.h",
+    "vendor/libolm/olm/memory.hh",
+    "vendor/libolm/olm/olm.hh",
+    "vendor/libolm/olm/olm_export.h",
+    "vendor/libolm/olm/pickle.h",
+    "vendor/libolm/olm/pickle.hh",
+    "vendor/libolm/olm/pickle_encoding.h",
+    "vendor/libolm/olm/pk.h",
+    "vendor/libolm/olm/ratchet.hh",
+    "vendor/libolm/olm/sas.h",
+    "vendor/libolm/olm/session.hh",
+    "vendor/libolm/olm/utility.hh",
+    "vendor/libolm/lib/crypto-algorithms/aes.h",
+    "vendor/libolm/lib/crypto-algorithms/sha256.h",
+    "vendor/libolm/lib/curve25519-donna.h",
+    "vendor/libolm/lib/ed25519/src/ed25519.h",
+    "vendor/libolm/lib/ed25519/src/precomp_data.h",
+};
+
 fn hashWithCanonicalLineEndings(bytes: []const u8) [std.crypto.hash.sha2.Sha256.digest_length]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var chunk_start: usize = 0;
@@ -69,6 +127,33 @@ fn verifyVendoredSqliteHashes(b: *std.Build) !void {
             std.log.err("actual:   {s}", .{actual_hex});
             return error.VendoredSqliteChecksumMismatch;
         }
+    }
+}
+
+fn verifyVendoredLibolmFiles(b: *std.Build) !void {
+    for (vendored_libolm_cpp_source_files) |path| {
+        const full_path = b.pathFromRoot(path);
+        defer b.allocator.free(full_path);
+        std.fs.cwd().access(full_path, .{}) catch |err| {
+            std.log.err("vendored libolm source missing: {s} ({s})", .{ path, @errorName(err) });
+            return error.MissingVendoredLibolmSource;
+        };
+    }
+    for (vendored_libolm_c_source_files) |path| {
+        const full_path = b.pathFromRoot(path);
+        defer b.allocator.free(full_path);
+        std.fs.cwd().access(full_path, .{}) catch |err| {
+            std.log.err("vendored libolm source missing: {s} ({s})", .{ path, @errorName(err) });
+            return error.MissingVendoredLibolmSource;
+        };
+    }
+    for (vendored_libolm_required_files) |path| {
+        const full_path = b.pathFromRoot(path);
+        defer b.allocator.free(full_path);
+        std.fs.cwd().access(full_path, .{}) catch |err| {
+            std.log.err("vendored libolm source missing: {s} ({s})", .{ path, @errorName(err) });
+            return error.MissingVendoredLibolmSource;
+        };
     }
 }
 
@@ -378,9 +463,52 @@ fn addEmbeddedWasm3(module: *std.Build.Module, b: *std.Build, target: std.Build.
     module.linkLibrary(wasm3_dep.artifact("wasm3"));
 }
 
-fn addLibolmDeps(module: *std.Build.Module, b: *std.Build) void {
+fn addLibolmDeps(
+    module: *std.Build.Module,
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) !void {
+    try verifyVendoredLibolmFiles(b);
+    const libolm_root = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+    });
+    const libolm = b.addLibrary(.{
+        .name = "olm",
+        .root_module = libolm_root,
+        .linkage = .static,
+    });
+    libolm.root_module.link_libc = true;
+    libolm.root_module.link_libcpp = true;
+    libolm.root_module.sanitize_c = .off;
+    libolm.addIncludePath(b.path("vendor/libolm"));
+    libolm.addIncludePath(b.path("vendor/libolm/lib"));
+    libolm.addCSourceFiles(.{
+        .root = b.path("."),
+        .files = &vendored_libolm_cpp_source_files,
+        .flags = &.{
+            "-std=c++11",
+            "-DOLM_STATIC_DEFINE",
+            "-DOLMLIB_VERSION_MAJOR=3",
+            "-DOLMLIB_VERSION_MINOR=2",
+            "-DOLMLIB_VERSION_PATCH=16",
+        },
+    });
+    libolm.addCSourceFiles(.{
+        .root = b.path("."),
+        .files = &vendored_libolm_c_source_files,
+        .flags = &.{
+            "-std=c99",
+            "-DOLM_STATIC_DEFINE",
+            "-DOLMLIB_VERSION_MAJOR=3",
+            "-DOLMLIB_VERSION_MINOR=2",
+            "-DOLMLIB_VERSION_PATCH=16",
+        },
+    });
     module.addIncludePath(b.path("vendor/libolm"));
-    module.addObjectFile(b.path("vendor/libolm/libolm.a"));
+    module.addIncludePath(b.path("vendor/libolm/lib"));
+    module.linkLibrary(libolm);
 }
 
 pub fn build(b: *std.Build) void {
@@ -540,7 +668,9 @@ pub fn build(b: *std.Build) void {
             addEmbeddedWasm3(module, b, target, optimize);
         }
         if (enable_channel_unseal) {
-            addLibolmDeps(module, b);
+            addLibolmDeps(module, b, target, optimize) catch {
+                std.process.exit(1);
+            };
         }
         break :blk module;
     };
@@ -599,7 +729,9 @@ pub fn build(b: *std.Build) void {
             unseal_exe.root_module.linkSystemLibrary("pq", .{});
         }
         if (enable_channel_unseal) {
-            addLibolmDeps(unseal_exe.root_module, b);
+            addLibolmDeps(unseal_exe.root_module, b, target, optimize) catch {
+                std.process.exit(1);
+            };
         }
     }
     nullclaw_exe.dead_strip_dylibs = true;
@@ -647,8 +779,9 @@ pub fn build(b: *std.Build) void {
             lib_tests.root_module.linkSystemLibrary("pq", .{});
         }
         if (enable_channel_unseal) {
-            lib_tests.root_module.addIncludePath(b.path("vendor/libolm"));
-            lib_tests.root_module.addObjectFile(b.path("vendor/libolm/libolm.a"));
+            addLibolmDeps(lib_tests.root_module, b, target, optimize) catch {
+                std.process.exit(1);
+            };
         }
 
         const exe_tests = b.addTest(.{ .root_module = nullclaw_exe.root_module });
@@ -670,8 +803,9 @@ pub fn build(b: *std.Build) void {
             tests_mod.linkSystemLibrary("pq", .{});
         }
         if (enable_channel_unseal) {
-            tests_mod.addIncludePath(b.path("vendor/libolm"));
-            tests_mod.addObjectFile(b.path("vendor/libolm/libolm.a"));
+            addLibolmDeps(tests_mod, b, target, optimize) catch {
+                std.process.exit(1);
+            };
         }
         const tests_tests = b.addTest(.{ .root_module = tests_mod });
         test_step.dependOn(&b.addRunArtifact(tests_tests).step);
