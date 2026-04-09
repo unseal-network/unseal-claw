@@ -312,7 +312,9 @@ fn findAssistantReplyAfterTimestamp(
     after_ms: i64,
 ) ?ops_models_mod.HistoryEvent {
     var search_after_ts = after_ms;
-    var search_after_order: i64 = std.math.maxInt(i64);
+    // Regression: on the first pass, same-ms assistant replies must remain eligible
+    // even when the locally sent event is not yet present in history.
+    var search_after_order: i64 = std.math.minInt(i64);
     while (true) {
         var first_assistant_event: ?ops_models_mod.HistoryEvent = null;
         for (history) |event| {
@@ -988,6 +990,54 @@ test "online chat accepts same-ms reply after locally persisted sent event" {
         },
         .{
             .event_order = 11,
+            .room_id = @constCast("!dm:example.com"),
+            .event_id = @constCast("$same-ms-reply"),
+            .sender = @constCast("@agent:example.com"),
+            .event_type = @constCast("m.room.message"),
+            .origin_server_ts = sent_ts,
+            .body = @constCast("same ms reply"),
+            .message_type = @constCast("m.text"),
+            .is_encrypted = false,
+            .is_decrypted = true,
+            .raw_content_json = @constCast("{\"body\":\"same ms reply\"}"),
+            .normalized_content_json = @constCast("{\"body\":\"same ms reply\"}"),
+        },
+    };
+
+    const reply = findAssistantReply(
+        allocator,
+        &history,
+        "@agent:example.com",
+        "$sent-event",
+        sent_ts,
+    ) orelse return error.ExpectedReply;
+
+    try std.testing.expectEqualStrings("$same-ms-reply", reply.event_id);
+    try std.testing.expectEqualStrings("same ms reply", reply.body.?);
+}
+
+test "online chat accepts same-ms reply when sent event is not yet in local history" {
+    const allocator = std.testing.allocator;
+
+    const sent_ts: i64 = 10_000;
+
+    const history = [_]ops_models_mod.HistoryEvent{
+        .{
+            .event_order = 1,
+            .room_id = @constCast("!dm:example.com"),
+            .event_id = @constCast("$old-target"),
+            .sender = @constCast("@agent:example.com"),
+            .event_type = @constCast("m.room.message"),
+            .origin_server_ts = sent_ts - 5,
+            .body = @constCast("older message"),
+            .message_type = @constCast("m.text"),
+            .is_encrypted = false,
+            .is_decrypted = true,
+            .raw_content_json = @constCast("{\"body\":\"older message\"}"),
+            .normalized_content_json = @constCast("{\"body\":\"older message\"}"),
+        },
+        .{
+            .event_order = 2,
             .room_id = @constCast("!dm:example.com"),
             .event_id = @constCast("$same-ms-reply"),
             .sender = @constCast("@agent:example.com"),

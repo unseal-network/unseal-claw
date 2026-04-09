@@ -4,6 +4,7 @@ const c = @cImport({
     @cInclude("stdlib.h");
 });
 
+const api_unseal_mod = @import("matrix/api_unseal.zig");
 const runtime_root = @import("runtime/root.zig");
 const chat_repl_mod = @import("runtime/chat_repl.zig");
 const setup_mod = @import("setup.zig");
@@ -458,6 +459,68 @@ fn credentialsPath(allocator: std.mem.Allocator) ![]u8 {
     return try std.fs.path.join(allocator, &.{ home, ".config", "nullclaw", "credentials.json" });
 }
 
+fn looksLikeMatrixUserId(selector: []const u8) bool {
+    return selector.len > 0 and selector[0] == '@' and std.mem.indexOfScalar(u8, selector, ':') != null;
+}
+
+fn localSelectorResolutionTransport() setup_mod.TransportFn {
+    if (builtin.is_test and test_ingress_transport_state != null) return testIngressTransport;
+    return setup_mod.stdTransport;
+}
+
+fn resolveLocalAgentSelectorWithTransport(
+    allocator: std.mem.Allocator,
+    credentials_path: []const u8,
+    agent_selector: []const u8,
+    transport: setup_mod.TransportFn,
+) ![]u8 {
+    if (looksLikeMatrixUserId(agent_selector)) {
+        return allocator.dupe(u8, agent_selector);
+    }
+
+    const lease_dir = try runtime_root.leaseDirForCredentialsPath(allocator, credentials_path);
+    defer allocator.free(lease_dir);
+    var lease_store = try runtime_root.LeaseStore.init(allocator, lease_dir);
+    defer lease_store.deinit();
+    if (try lease_store.loadActiveForSelector(allocator, agent_selector, std.time.milliTimestamp())) |lease| {
+        var existing_lease = lease;
+        defer existing_lease.deinit(allocator);
+        return allocator.dupe(u8, agent_selector);
+    }
+
+    var creds = (try setup_mod.loadCredentials(allocator, credentials_path)) orelse return error.MissingCredentials;
+    defer creds.deinit(allocator);
+
+    var session = try setup_mod.startMatrixRuntimeSession(
+        allocator,
+        transport,
+        creds.homeserver,
+        creds.access_token,
+        creds.device_id,
+        creds.user_id,
+        credentials_path,
+    );
+    defer session.deinit();
+
+    var api = api_unseal_mod.UnsealApiClient.init(allocator, session.client());
+    const agents_json = try api.listAgents();
+    defer allocator.free(agents_json);
+    return try api_unseal_mod.selectAgentUserId(allocator, agents_json, agent_selector);
+}
+
+fn resolveLocalAgentSelector(
+    allocator: std.mem.Allocator,
+    credentials_path: []const u8,
+    agent_selector: []const u8,
+) ![]u8 {
+    return resolveLocalAgentSelectorWithTransport(
+        allocator,
+        credentials_path,
+        agent_selector,
+        localSelectorResolutionTransport(),
+    );
+}
+
 fn renderSingleTurn(
     allocator: std.mem.Allocator,
     parsed: ParsedCli,
@@ -466,13 +529,19 @@ fn renderSingleTurn(
     const creds_path = try credentialsPath(allocator);
     defer allocator.free(creds_path);
 
+    const local_agent_selector = if (parsed.mode == .local)
+        try resolveLocalAgentSelector(allocator, creds_path, parsed.agent_selector)
+    else
+        try allocator.dupe(u8, parsed.agent_selector);
+    defer allocator.free(local_agent_selector);
+
     var result = switch (parsed.mode) {
         .local => blk: {
             var runner = LocalChatExecutor.init(allocator);
             defer runner.deinit();
             break :blk try runner.executeSingleTurn(
                 creds_path,
-                parsed.agent_selector,
+                local_agent_selector,
                 parsed.message.?,
                 requester_impl.requestContextViaIngress,
             );
@@ -488,6 +557,10 @@ fn renderSingleTurn(
         },
     };
     defer result.deinit(allocator);
+    if (parsed.mode == .local and !std.mem.eql(u8, result.agent_selector, parsed.agent_selector)) {
+        allocator.free(result.agent_selector);
+        result.agent_selector = try allocator.dupe(u8, parsed.agent_selector);
+    }
 
     switch (parsed.output_mode) {
         .text => {
@@ -506,11 +579,13 @@ fn renderLocalRepl(
 ) !void {
     const creds_path = try credentialsPath(allocator);
     defer allocator.free(creds_path);
+    const local_agent_selector = try resolveLocalAgentSelector(allocator, creds_path, parsed.agent_selector);
+    defer allocator.free(local_agent_selector);
 
     var session = chat_repl_mod.LocalReplSession.init(
         allocator,
         creds_path,
-        parsed.agent_selector,
+        local_agent_selector,
         requester_impl.requestContextViaIngress,
     );
     defer session.deinit();
@@ -643,6 +718,67 @@ test "parse chat cli rejects online repl" {
         "--agent", "Cloud Agent",
         "--repl",
     }));
+}
+
+test "resolveLocalAgentSelectorWithTransport keeps an existing lease selector without network" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(root_dir);
+
+    const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
+    defer testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
+    defer testing.allocator.free(creds_path);
+    try makeCredentialsFixture(testing.allocator, creds_path);
+    try makeRuntimeLeaseFixture(testing.allocator, creds_path, "agent-a");
+
+    const resolved = try resolveLocalAgentSelectorWithTransport(
+        testing.allocator,
+        creds_path,
+        "agent-a",
+        testIngressTransport,
+    );
+    defer testing.allocator.free(resolved);
+
+    try testing.expectEqualStrings("agent-a", resolved);
+}
+
+test "resolveLocalAgentSelectorWithTransport resolves display selector to agent user id" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(root_dir);
+
+    const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
+    defer testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
+    defer testing.allocator.free(creds_path);
+    try makeCredentialsFixture(testing.allocator, creds_path);
+
+    var state = TestIngressTransportState.init(testing.allocator);
+    defer state.deinit();
+    test_ingress_transport_state = &state;
+    defer test_ingress_transport_state = null;
+
+    const resolved = try resolveLocalAgentSelectorWithTransport(
+        testing.allocator,
+        creds_path,
+        "Kimi",
+        testIngressTransport,
+    );
+    defer testing.allocator.free(resolved);
+
+    try testing.expectEqualStrings("@kimi:keepsecret.io", resolved);
+    try testing.expectEqual(@as(usize, 1), state.list_agents_calls);
 }
 
 test "run local chat text prints assistant output only" {

@@ -966,25 +966,10 @@ fn renderRecoveryKeyExportOk(
     summary: store_mod.RecoveryKeyBundleSummary,
     bundle_json: []const u8,
 ) !void {
-    const transfer_summary = ops_models_mod.MatrixRecoveryKeyTransferSummary{
-        .format_version = summary.format_version,
-        .has_olm_account = summary.has_olm_account,
-        .olm_session_count = summary.olm_session_count,
-        .pending_olm_session_count = summary.pending_olm_session_count,
-        .megolm_inbound_count = summary.megolm_inbound_count,
-        .megolm_outbound_count = summary.megolm_outbound_count,
-        .device_key_count = summary.device_key_count,
-        .trust_payloads_present = summary.trust_payloads_present,
-    };
-
     switch (mode) {
         .text => {
-            try stdout.print("repair\t{s}\tok\n", .{repairCommandName(repair)});
-            try stdout.writeAll("export.local_state_written\ttrue\n");
-            try stdout.writeAll("export.network_request_sent\tfalse\n");
-            try stdout.writeAll("export.partial_success\tfalse\n");
-            try ops_render_mod.renderMatrixRecoveryKeyTransferSummary(stdout, transfer_summary, .text);
             try stdout.writeAll(bundle_json);
+            try stdout.writeByte('\n');
         },
         .json => {
             try stdout.writeByte('{');
@@ -1927,15 +1912,29 @@ fn openStoreForCredentials(allocator: std.mem.Allocator, creds_path: []const u8)
 
 const MAX_RECOVERY_BUNDLE_BYTES = 64 * 1024 * 1024;
 
+fn normalizeRecoveryBundleJson(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
+    const trimmed = std.mem.trim(u8, source, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidRecoveryBundle;
+    if (trimmed[0] == '{' or trimmed[0] == '[') {
+        if (trimmed.len > MAX_RECOVERY_BUNDLE_BYTES) return error.InvalidRecoveryBundle;
+        return allocator.dupe(u8, trimmed);
+    }
+    const json_start = std.mem.indexOfScalar(u8, trimmed, '{') orelse return error.InvalidRecoveryBundle;
+    const candidate = std.mem.trim(u8, trimmed[json_start..], " \t\r\n");
+    if (candidate.len == 0 or candidate.len > MAX_RECOVERY_BUNDLE_BYTES) return error.InvalidRecoveryBundle;
+    return allocator.dupe(u8, candidate);
+}
+
 fn loadRecoveryBundleSourceJson(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
     const trimmed = std.mem.trim(u8, source, " \t\r\n");
     if (trimmed.len > 0 and (trimmed[0] == '{' or trimmed[0] == '[')) {
-        if (source.len > MAX_RECOVERY_BUNDLE_BYTES) return error.InvalidRecoveryBundle;
-        return allocator.dupe(u8, trimmed);
+        return normalizeRecoveryBundleJson(allocator, trimmed);
     }
 
-    return std.fs.cwd().readFileAlloc(allocator, trimmed, MAX_RECOVERY_BUNDLE_BYTES) catch
+    const file_bytes = std.fs.cwd().readFileAlloc(allocator, trimmed, MAX_RECOVERY_BUNDLE_BYTES) catch
         return error.InvalidRecoveryBundle;
+    defer allocator.free(file_bytes);
+    return normalizeRecoveryBundleJson(allocator, file_bytes);
 }
 
 fn loadRecoveryKeyFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -3297,12 +3296,29 @@ test "repair export-keys renders operator summary and nested bundle payload in t
         text_stdout.writer(std.testing.allocator),
         text_stderr.writer(std.testing.allocator),
     );
-    try std.testing.expect(std.mem.containsAtLeast(u8, text_stdout.items, 1, "repair\texport-keys\tok"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, text_stdout.items, 1, "export.local_state_written\ttrue"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, text_stdout.items, 1, "export.network_request_sent\tfalse"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, text_stdout.items, 1, "export.partial_success\tfalse"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, text_stdout.items, 1, "{\"format\":\"nullclaw.matrix.recovery-keys\""));
+    try std.testing.expect(std.mem.startsWith(u8, text_stdout.items, "{\"format\":\"nullclaw.matrix.recovery-keys\""));
+    try std.testing.expect(std.mem.indexOf(u8, text_stdout.items, "repair\texport-keys\tok") == null);
     try std.testing.expectEqual(@as(usize, 0), text_stderr.items.len);
+
+    var import_stdout: std.ArrayListUnmanaged(u8) = .empty;
+    defer import_stdout.deinit(std.testing.allocator);
+    var import_stderr: std.ArrayListUnmanaged(u8) = .empty;
+    defer import_stderr.deinit(std.testing.allocator);
+    try run(
+        std.testing.allocator,
+        &.{ "repair", "import-keys", text_stdout.items, "--json" },
+        import_stdout.writer(std.testing.allocator),
+        import_stderr.writer(std.testing.allocator),
+    );
+    const import_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, import_stdout.items, .{});
+    defer import_parsed.deinit();
+    const import_root = switch (import_parsed.value) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("import-keys", import_root.get("repair").?.string);
+    try std.testing.expectEqualStrings("ok", import_root.get("status").?.string);
+    try std.testing.expectEqual(@as(usize, 0), import_stderr.items.len);
 
     var json_stdout: std.ArrayListUnmanaged(u8) = .empty;
     defer json_stdout.deinit(std.testing.allocator);
