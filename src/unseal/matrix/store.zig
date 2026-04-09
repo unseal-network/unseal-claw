@@ -339,9 +339,12 @@ fn buildToDeviceReplayKey(
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     hasher.final(&digest);
     const hex = std.fmt.bytesToHex(digest, .lower);
-    const prefix = if (transaction_id) |value| value.len != 0
-        TO_DEVICE_SYNTHETIC_TXN_PREFIX
-    else
+    const prefix = if (transaction_id) |value| blk: {
+        if (value.len != 0) {
+            break :blk TO_DEVICE_SYNTHETIC_TXN_PREFIX;
+        }
+        break :blk TO_DEVICE_SYNTHETIC_NOSYNC_PREFIX;
+    } else
         TO_DEVICE_SYNTHETIC_NOSYNC_PREFIX;
     const key = try std.fmt.bufPrint(buffer, "{s}{s}", .{ prefix, hex[0..] });
     return .{
@@ -3034,7 +3037,9 @@ test "MatrixStore: open skips to-device migration once index is present" {
         null,
     );
     try std.testing.expectEqual(c.SQLITE_OK, open_rc);
-    defer if (db) |handle| _ = c.sqlite3_close(handle);
+    defer if (db) |handle| {
+        _ = c.sqlite3_close(handle);
+    };
     if (db) |handle| {
         try execSql(handle, "BEGIN IMMEDIATE");
         defer _ = c.sqlite3_exec(handle, "ROLLBACK", null, null, null);
