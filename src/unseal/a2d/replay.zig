@@ -1,0 +1,174 @@
+const std = @import("std");
+
+pub const ReplayState = enum {
+    accepted,
+    terminal_reply,
+};
+
+pub const ReplayEntry = struct {
+    state: ReplayState,
+    message_json: ?[]u8,
+};
+
+pub const ReplayTracker = struct {
+    allocator: std.mem.Allocator,
+    entries: std.StringHashMapUnmanaged(ReplayEntry) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) ReplayTracker {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *ReplayTracker) void {
+        var it = self.entries.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            if (entry.value_ptr.message_json) |value| self.allocator.free(value);
+        }
+        self.entries.deinit(self.allocator);
+    }
+
+    fn makeScopedKey(
+        allocator: std.mem.Allocator,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        agent_id: []const u8,
+        message_id: []const u8,
+    ) ![]u8 {
+        return std.fmt.allocPrint(
+            allocator,
+            "{s}\x00{s}\x00{s}\x00{s}",
+            .{ sender_user_id, sender_device_id, agent_id, message_id },
+        );
+    }
+
+    pub fn lookup(
+        self: *const ReplayTracker,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        agent_id: []const u8,
+        message_id: []const u8,
+    ) ?ReplayEntry {
+        const key = makeScopedKey(self.allocator, sender_user_id, sender_device_id, agent_id, message_id) catch return null;
+        defer self.allocator.free(key);
+        const entry = self.entries.get(key) orelse return null;
+        return .{
+            .state = entry.state,
+            .message_json = entry.message_json,
+        };
+    }
+
+    pub fn recordAccepted(
+        self: *ReplayTracker,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        agent_id: []const u8,
+        message_id: []const u8,
+    ) !void {
+        const key = try makeScopedKey(self.allocator, sender_user_id, sender_device_id, agent_id, message_id);
+        errdefer self.allocator.free(key);
+
+        const gop = try self.entries.getOrPut(self.allocator, key);
+        if (gop.found_existing) {
+            self.allocator.free(key);
+            if (gop.value_ptr.state == .terminal_reply) return;
+            gop.value_ptr.* = .{ .state = .accepted, .message_json = null };
+            return;
+        }
+        gop.value_ptr.* = .{ .state = .accepted, .message_json = null };
+    }
+
+    pub fn recordAcceptedReply(
+        self: *ReplayTracker,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        agent_id: []const u8,
+        message_id: []const u8,
+        message_json: []const u8,
+    ) !void {
+        const key = try makeScopedKey(self.allocator, sender_user_id, sender_device_id, agent_id, message_id);
+        errdefer self.allocator.free(key);
+        const owned_message = try self.allocator.dupe(u8, message_json);
+        errdefer self.allocator.free(owned_message);
+
+        const gop = try self.entries.getOrPut(self.allocator, key);
+        if (gop.found_existing) {
+            self.allocator.free(key);
+            if (gop.value_ptr.state == .terminal_reply) {
+                self.allocator.free(owned_message);
+                return;
+            }
+            if (gop.value_ptr.message_json) |value| self.allocator.free(value);
+            gop.value_ptr.* = .{ .state = .accepted, .message_json = owned_message };
+            return;
+        }
+        gop.value_ptr.* = .{ .state = .accepted, .message_json = owned_message };
+    }
+
+    pub fn recordTerminalReply(
+        self: *ReplayTracker,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        agent_id: []const u8,
+        message_id: []const u8,
+        message_json: []const u8,
+    ) !void {
+        const key = try makeScopedKey(self.allocator, sender_user_id, sender_device_id, agent_id, message_id);
+        errdefer self.allocator.free(key);
+        const owned_message = try self.allocator.dupe(u8, message_json);
+        errdefer self.allocator.free(owned_message);
+
+        const gop = try self.entries.getOrPut(self.allocator, key);
+        if (gop.found_existing) {
+            self.allocator.free(key);
+            if (gop.value_ptr.message_json) |value| self.allocator.free(value);
+            gop.value_ptr.* = .{ .state = .terminal_reply, .message_json = owned_message };
+            return;
+        }
+        gop.value_ptr.* = .{ .state = .terminal_reply, .message_json = owned_message };
+    }
+
+    pub fn clearAccepted(
+        self: *ReplayTracker,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        agent_id: []const u8,
+        message_id: []const u8,
+    ) void {
+        const key = makeScopedKey(self.allocator, sender_user_id, sender_device_id, agent_id, message_id) catch return;
+        defer self.allocator.free(key);
+
+        const removed = self.entries.fetchRemove(key) orelse return;
+        if (removed.value.state == .terminal_reply) {
+            const restored_key = self.allocator.dupe(u8, removed.key) catch {
+                if (removed.value.message_json) |value| self.allocator.free(value);
+                self.allocator.free(removed.key);
+                return;
+            };
+            self.entries.put(self.allocator, restored_key, removed.value) catch {
+                self.allocator.free(restored_key);
+                if (removed.value.message_json) |value| self.allocator.free(value);
+            };
+            self.allocator.free(removed.key);
+            return;
+        }
+
+        self.allocator.free(removed.key);
+        if (removed.value.message_json) |value| self.allocator.free(value);
+    }
+};
+
+pub const MessageTracker = ReplayTracker;
+
+test "ReplayTracker reuses terminal reply for duplicate request id" {
+    const testing = std.testing;
+
+    var tracker = ReplayTracker.init(testing.allocator);
+    defer tracker.deinit();
+
+    try tracker.recordAccepted("@sender:hs", "DEV1", "@agent:hs", "req-1");
+    try tracker.recordTerminalReply("@sender:hs", "DEV1", "@agent:hs", "req-1", "{\"msgtype\":\"task.result\"}");
+
+    const replay = tracker.lookup("@sender:hs", "DEV1", "@agent:hs", "req-1") orelse return error.MissingReplay;
+    try testing.expectEqual(.terminal_reply, replay.state);
+    try testing.expectEqualStrings("{\"msgtype\":\"task.result\"}", replay.message_json.?);
+}
