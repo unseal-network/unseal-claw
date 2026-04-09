@@ -1133,6 +1133,16 @@ pub const DeviceRuntimeHost = struct {
         };
 
         for (events.items.items) |event| {
+            if (execution and isTerminalEvent(event)) {
+                try self.message_tracker.recordTerminalReply(
+                    sender_user_id,
+                    sender_device_id,
+                    command.meta.agent_id,
+                    command.meta.message_id,
+                    event,
+                );
+            }
+
             const event_json = try self.emitBusinessEvent(target, event);
             defer self.allocator.free(event_json);
 
@@ -1147,15 +1157,6 @@ pub const DeviceRuntimeHost = struct {
                 );
                 accepted_recorded = true;
                 continue;
-            }
-            if (isTerminalEvent(event)) {
-                try self.message_tracker.recordTerminalReply(
-                    sender_user_id,
-                    sender_device_id,
-                    command.meta.agent_id,
-                    command.meta.message_id,
-                    event,
-                );
             }
         }
     }
@@ -1320,6 +1321,33 @@ pub const DeviceRuntimeHost = struct {
                 return BusinessEventList.init(self.allocator);
             };
 
+            if (!std.mem.eql(u8, lease.agent_id, command.meta.agent_id)) {
+                const details_json = try std.fmt.allocPrint(
+                    self.allocator,
+                    "{{\"expected_agent_id\":{f},\"received_agent_id\":{f}}}",
+                    .{
+                        std.json.fmt(lease.agent_id, .{}),
+                        std.json.fmt(command.meta.agent_id, .{}),
+                    },
+                );
+                defer self.allocator.free(details_json);
+
+                var events = BusinessEventList.init(self.allocator);
+                errdefer events.deinit();
+                try events.append(try buildProtocolErrorEvent(
+                    self.allocator,
+                    &command.meta,
+                    "err",
+                    "agent_mismatch",
+                    "execution agent does not match active runtime lease",
+                    true,
+                    command.meta.message_id,
+                    details_json,
+                    now_ms,
+                ));
+                return events;
+            }
+
             if (command.meta.lease_id) |lease_id| {
                 if (!std.mem.eql(u8, lease.lease_id, lease_id)) {
                     const details_json = try std.fmt.allocPrint(
@@ -1411,6 +1439,7 @@ const TestTransportState = struct {
     room_memory_fetch_count: usize = 0,
     skill_list_fetch_count: usize = 0,
     send_to_device_count: usize = 0,
+    fail_send_to_device_on_count: ?usize = null,
     room_event_count: usize = 0,
 
     fn init(allocator: std.mem.Allocator) TestTransportState {
@@ -1671,6 +1700,9 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
     if (std.mem.indexOf(u8, req.url, "/sendToDevice/") != null) {
         state.send_to_device_count += 1;
         try captureRequest(&state.send_to_device_request, req);
+        if (state.fail_send_to_device_on_count) |count| {
+            if (state.send_to_device_count == count) return error.TestSendToDeviceFailed;
+        }
         if (req.body) |body| try state.send_to_device_history.append(state.allocator, try state.allocator.dupe(u8, body));
         return .{
             .status = 200,
@@ -1872,6 +1904,34 @@ test "DeviceRuntimeHost typed verified helper returns protocol error for lease m
     try testing.expectEqual(@as(usize, 1), events.items.items.len);
     switch (events.items.items[0].payload) {
         .protocol_error => |value| try testing.expectEqualStrings("lease_mismatch", value.code),
+        else => return error.UnexpectedEvent,
+    }
+}
+
+test "DeviceRuntimeHost typed verified helper rejects agent mismatch against active lease" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+    const sender: VerifiedSender = .{
+        .sender_user_id = "@alice:example.com",
+        .sender_device_id = "device-a",
+    };
+
+    var assign = try makeTypedContextAssignCommand(testing.allocator, "assign-typed-agent-mismatch", "lease-current");
+    defer assign.deinit(testing.allocator);
+    var assign_events = try fixture.host.handleCommand(sender, assign, 1_700_000_000_000);
+    defer assign_events.deinit();
+
+    var command = try makeTypedTaskExecuteCommand(testing.allocator, "req-agent-mismatch", "lease-current");
+    defer command.deinit(testing.allocator);
+    testing.allocator.free(command.meta.agent_id);
+    command.meta.agent_id = try testing.allocator.dupe(u8, "agent-b");
+
+    var events = try fixture.host.handleVerifiedCommand("@alice:example.com", "device-a", command, 1_700_000_000_500);
+    defer events.deinit();
+
+    try testing.expectEqual(@as(usize, 1), events.items.items.len);
+    switch (events.items.items[0].payload) {
+        .protocol_error => |value| try testing.expectEqualStrings("agent_mismatch", value.code),
         else => return error.UnexpectedEvent,
     }
 }
@@ -2431,4 +2491,23 @@ test "DeviceRuntimeHost clears accepted replay when execution fails before termi
         "agent-a",
         "req-bad",
     )) == null);
+}
+
+test "DeviceRuntimeHost preserves terminal replay state when terminal send fails" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    fixture.state.fail_send_to_device_on_count = 2;
+
+    try testing.expectError(
+        error.TestSendToDeviceFailed,
+        fixture.handleTaskExecuteRaw("lease-current", "req-terminal-fail"),
+    );
+
+    fixture.state.fail_send_to_device_on_count = null;
+    try fixture.handleTaskExecuteRaw("lease-current", "req-terminal-fail");
+
+    try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_count);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_request.body.?, "\"task.result\"") != null);
 }
