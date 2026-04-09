@@ -1231,6 +1231,14 @@ pub const MatrixDaemon = struct {
     ) !void {
         var room_name_known = room_name;
         var encryption_known = encryption_algorithm;
+        var owns_room_name_known = false;
+        var owns_encryption_known = false;
+        defer if (owns_room_name_known) {
+            if (room_name_known) |value| allocator.free(value);
+        };
+        defer if (owns_encryption_known) {
+            if (encryption_known) |value| allocator.free(value);
+        };
 
         for (timeline_events) |event| {
             var decrypted_json: ?[]u8 = null;
@@ -1311,14 +1319,14 @@ pub const MatrixDaemon = struct {
                 }
             } else if (std.mem.eql(u8, event.event_type, "m.room.name") and room_name_known == null) {
                 if (try extractRoomName(allocator, event.content_json)) |name| {
-                    defer allocator.free(name);
                     room_name_known = name;
+                    owns_room_name_known = true;
                     try self.store.upsertRoomLifecycle(room_id, lifecycle_state, room_name_known, encryption_known);
                 }
             } else if (std.mem.eql(u8, event.event_type, "m.room.encryption") and encryption_known == null) {
                 if (try extractEncryptionAlgorithm(allocator, event.content_json)) |algorithm| {
-                    defer allocator.free(algorithm);
                     encryption_known = algorithm;
+                    owns_encryption_known = true;
                     try self.store.upsertRoomLifecycle(room_id, lifecycle_state, room_name_known, encryption_known);
                 }
             }
@@ -1331,7 +1339,7 @@ pub const MatrixDaemon = struct {
         joined_rooms: []const client_mod.JoinedRoom,
     ) !void {
         for (joined_rooms) |room| {
-            var projection = try self.projectRoomState(allocator, room.room_id, ROOM_LIFECYCLE_JOIN, room.state);
+            const projection = try self.projectRoomState(allocator, room.room_id, ROOM_LIFECYCLE_JOIN, room.state);
             defer if (projection.room_name) |value| allocator.free(value);
             defer if (projection.encryption_algorithm) |value| allocator.free(value);
             try self.processRoomTimeline(
@@ -1351,7 +1359,7 @@ pub const MatrixDaemon = struct {
         invited_rooms: []const client_mod.InvitedRoom,
     ) !void {
         for (invited_rooms) |room| {
-            var projection = try self.projectRoomState(allocator, room.room_id, ROOM_LIFECYCLE_INVITE, room.state);
+            const projection = try self.projectRoomState(allocator, room.room_id, ROOM_LIFECYCLE_INVITE, room.state);
             defer if (projection.room_name) |value| allocator.free(value);
             defer if (projection.encryption_algorithm) |value| allocator.free(value);
         }
@@ -1363,7 +1371,7 @@ pub const MatrixDaemon = struct {
         left_rooms: []const client_mod.JoinedRoom,
     ) !void {
         for (left_rooms) |room| {
-            var projection = try self.projectRoomState(allocator, room.room_id, ROOM_LIFECYCLE_LEAVE, room.state);
+            const projection = try self.projectRoomState(allocator, room.room_id, ROOM_LIFECYCLE_LEAVE, room.state);
             defer if (projection.room_name) |value| allocator.free(value);
             defer if (projection.encryption_algorithm) |value| allocator.free(value);
             try self.processRoomTimeline(
