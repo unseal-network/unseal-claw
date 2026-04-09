@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const a2d_types_mod = @import("../a2d/types.zig");
 const execution_request_mod = @import("execution_request.zig");
 pub const SharedTools = @import("tool_test_compat.zig");
 
@@ -26,6 +27,49 @@ pub const ToolExecutor = struct {
     fn findTool(comptime ToolsApi: type, tools: []const ToolsApi.Tool, name: []const u8) ?ToolsApi.Tool {
         for (tools) |tool| {
             if (std.ascii.eqlIgnoreCase(tool.name(), name)) return tool;
+        }
+        return null;
+    }
+
+    fn getStringField(map: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+        const value = map.get(key) orelse return null;
+        return switch (value) {
+            .string => |slice| slice,
+            else => null,
+        };
+    }
+
+    fn roomIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?a2d_types_mod.D2DPayload) !?[]u8 {
+        if (payload) |value| return try allocator.dupe(u8, value.room_id);
+        return null;
+    }
+
+    fn deriveThreadIdFromD2DPayload(
+        allocator: std.mem.Allocator,
+        payload: ?a2d_types_mod.D2DPayload,
+    ) !?[]u8 {
+        const value = payload orelse return null;
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, value.content_json, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        defer parsed.deinit();
+
+        const obj = switch (parsed.value) {
+            .object => |map| map,
+            else => return null,
+        };
+
+        if (getStringField(obj, "thread_id")) |thread_id| return try allocator.dupe(u8, thread_id);
+        if (getStringField(obj, "threadId")) |thread_id| return try allocator.dupe(u8, thread_id);
+        if (obj.get("m.relates_to")) |relates_to_value| {
+            const relates_to = switch (relates_to_value) {
+                .object => |map| map,
+                else => return null,
+            };
+            if (getStringField(relates_to, "event_id")) |event_id| return try allocator.dupe(u8, event_id);
         }
         return null;
     }
@@ -79,6 +123,33 @@ pub const ToolExecutor = struct {
             .success = execution.success,
             .output = output,
         };
+    }
+
+    pub fn buildToolExecutionRequest(
+        allocator: std.mem.Allocator,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        agent_id: []const u8,
+        payload: a2d_types_mod.ToolExecuteCommand,
+    ) !execution_request_mod.ExecutionRequest {
+        var request = execution_request_mod.ExecutionRequest{
+            .sender_user_id = try allocator.dupe(u8, sender_user_id),
+            .sender_device_id = try allocator.dupe(u8, sender_device_id),
+            .agent_id = try allocator.dupe(u8, agent_id),
+            .mode = .tool_call,
+            .room_id = try roomIdFromD2DPayload(allocator, payload.d2d_payload),
+            .thread_id = try deriveThreadIdFromD2DPayload(allocator, payload.d2d_payload),
+            .payload = .{
+                .tool_call = .{
+                    .call_id = try allocator.dupe(u8, payload.call_id),
+                    .tool_name = try allocator.dupe(u8, payload.tool_name),
+                    .arguments_json = try allocator.dupe(u8, payload.arguments_json),
+                },
+            },
+        };
+        errdefer request.deinit(allocator);
+        try request.validate();
+        return request;
     }
 };
 

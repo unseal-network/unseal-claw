@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const a2d_types_mod = @import("../a2d/types.zig");
 const execution_planner_mod = @import("execution_planner.zig");
 const execution_request_mod = @import("execution_request.zig");
 const runtime_mod = @import("runtime.zig");
@@ -12,6 +13,49 @@ fn updateBytes(hasher: anytype, bytes: []const u8) void {
     std.mem.writeInt(u64, &len_buf, @intCast(bytes.len), .little);
     hasher.update(&len_buf);
     hasher.update(bytes);
+}
+
+fn getStringField(map: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const value = map.get(key) orelse return null;
+    return switch (value) {
+        .string => |slice| slice,
+        else => null,
+    };
+}
+
+fn roomIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?a2d_types_mod.D2DPayload) !?[]u8 {
+    if (payload) |value| return try allocator.dupe(u8, value.room_id);
+    return null;
+}
+
+fn deriveThreadIdFromD2DPayload(
+    allocator: std.mem.Allocator,
+    payload: ?a2d_types_mod.D2DPayload,
+) !?[]u8 {
+    const value = payload orelse return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, value.content_json, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer parsed.deinit();
+
+    const obj = switch (parsed.value) {
+        .object => |map| map,
+        else => return null,
+    };
+
+    if (getStringField(obj, "thread_id")) |thread_id| return try allocator.dupe(u8, thread_id);
+    if (getStringField(obj, "threadId")) |thread_id| return try allocator.dupe(u8, thread_id);
+    if (obj.get("m.relates_to")) |relates_to_value| {
+        const relates_to = switch (relates_to_value) {
+            .object => |map| map,
+            else => return null,
+        };
+        if (getStringField(relates_to, "event_id")) |event_id| return try allocator.dupe(u8, event_id);
+    }
+    return null;
 }
 
 pub const RuntimeManager = struct {
@@ -180,6 +224,32 @@ pub const RuntimeManager = struct {
 
         const runtime = try self.ensureRuntime(runtime_key, spec);
         return try runtime.executeConversationTurn(request);
+    }
+
+    pub fn buildTaskExecutionRequest(
+        allocator: std.mem.Allocator,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        agent_id: []const u8,
+        payload: a2d_types_mod.TaskExecuteCommand,
+    ) !execution_request_mod.ExecutionRequest {
+        var request = execution_request_mod.ExecutionRequest{
+            .sender_user_id = try allocator.dupe(u8, sender_user_id),
+            .sender_device_id = try allocator.dupe(u8, sender_device_id),
+            .agent_id = try allocator.dupe(u8, agent_id),
+            .mode = .conversational_turn,
+            .room_id = try roomIdFromD2DPayload(allocator, payload.d2d_payload),
+            .thread_id = try deriveThreadIdFromD2DPayload(allocator, payload.d2d_payload),
+            .payload = .{
+                .conversational_turn = .{
+                    .task_id = if (payload.task_id) |value| try allocator.dupe(u8, value) else null,
+                    .prompt = try allocator.dupe(u8, payload.prompt),
+                },
+            },
+        };
+        errdefer request.deinit(allocator);
+        try request.validate();
+        return request;
     }
 };
 

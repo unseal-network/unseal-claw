@@ -3,8 +3,12 @@ const std = @import("std");
 const config_paths_mod = @import("../../config_paths.zig");
 const skills_mod = @import("../../skills.zig");
 const tools_mod = @import("../../tools/root.zig");
+const a2d_envelope_mod = @import("../a2d/envelope.zig");
+const a2d_reply_mod = @import("../a2d/reply.zig");
+const a2d_types_mod = @import("../a2d/types.zig");
 const a2d_entry_mod = @import("a2d_entry.zig");
 const a2d_protocol_mod = @import("a2d_protocol.zig");
+const execution_request_mod = @import("execution_request.zig");
 const executor_mod = @import("executor.zig");
 const lease_mod = @import("lease.zig");
 const lease_store_mod = @import("lease_store.zig");
@@ -12,7 +16,9 @@ const message_tracker_mod = @import("message_tracker.zig");
 const memory_client_mod = @import("memory_client.zig");
 const reply_bridge_mod = @import("reply_bridge.zig");
 const skill_client_mod = @import("skill_client.zig");
+const runtime_manager_mod = @import("runtime_manager.zig");
 const runtime_spec_mod = @import("runtime_spec.zig");
+const tool_executor_mod = @import("tool_executor.zig");
 const api_unseal_mod = @import("../matrix/api_unseal.zig");
 const client_mod = @import("../matrix/client.zig");
 const events_mod = @import("../matrix/events.zig");
@@ -20,6 +26,33 @@ const key_manager_mod = @import("../crypto/key_manager.zig");
 
 const MAX_HYDRATED_ROOMS: usize = 32;
 const log = std.log.scoped(.unseal_runtime);
+
+const VerifiedSenderContext = struct {
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+};
+
+pub const BusinessEventList = struct {
+    allocator: std.mem.Allocator,
+    items: std.ArrayListUnmanaged(a2d_types_mod.BusinessEvent) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) BusinessEventList {
+        return .{
+            .allocator = allocator,
+            .items = .empty,
+        };
+    }
+
+    pub fn deinit(self: *BusinessEventList) void {
+        for (self.items.items) |*event| event.deinit(self.allocator);
+        self.items.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn append(self: *BusinessEventList, event: a2d_types_mod.BusinessEvent) !void {
+        try self.items.append(self.allocator, event);
+    }
+};
 
 fn buildTargetedMessagesJson(
     allocator: std.mem.Allocator,
@@ -177,6 +210,200 @@ fn makeSkillCapabilityDescriptor(
 
 fn makeResponseId(allocator: std.mem.Allocator, prefix: []const u8, request_id: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}-{s}", .{ prefix, request_id });
+}
+
+fn makeOwnedCapabilityDescriptor(
+    allocator: std.mem.Allocator,
+    tool: tools_mod.Tool,
+) !a2d_types_mod.CapabilityDescriptor {
+    return .{
+        .name = try allocator.dupe(u8, tool.name()),
+        .kind = .tool,
+        .summary = try allocator.dupe(u8, tool.description()),
+        .direct_callable = true,
+        .requires_agent = false,
+        .parameters_json = try allocator.dupe(u8, tool.parametersJson()),
+    };
+}
+
+fn makeOwnedSkillCapabilityDescriptor(
+    allocator: std.mem.Allocator,
+    origin: []const u8,
+    entry: tools_mod.unseal_skill_discovery.SkillCatalogEntry,
+) !a2d_types_mod.CapabilityDescriptor {
+    return .{
+        .name = try allocator.dupe(u8, entry.name),
+        .kind = .skill,
+        .summary = try allocator.dupe(
+            u8,
+            if (std.mem.eql(u8, origin, "cloud"))
+                "Visible cloud skill available to this device runtime"
+            else
+                "Visible local skill available to this device runtime",
+        ),
+        .direct_callable = false,
+        .requires_agent = true,
+        .parameters_json = null,
+    };
+}
+
+fn buildEventMeta(
+    allocator: std.mem.Allocator,
+    prefix: []const u8,
+    command_meta: *const a2d_types_mod.CommandMeta,
+    now_ms: i64,
+) !a2d_types_mod.EventMeta {
+    const message_id = try makeResponseId(allocator, prefix, command_meta.message_id);
+    errdefer allocator.free(message_id);
+    const agent_id = try allocator.dupe(u8, command_meta.agent_id);
+    errdefer allocator.free(agent_id);
+    const lease_id = try dupeOptional(allocator, command_meta.lease_id);
+    errdefer if (lease_id) |value| allocator.free(value);
+    const reply_to = try allocator.dupe(u8, command_meta.message_id);
+    errdefer allocator.free(reply_to);
+    const causation_id = try allocator.dupe(u8, command_meta.message_id);
+    errdefer allocator.free(causation_id);
+
+    return .{
+        .message_id = message_id,
+        .agent_id = agent_id,
+        .lease_id = lease_id,
+        .reply_to = reply_to,
+        .causation_id = causation_id,
+        .ts = now_ms,
+        .attempt = command_meta.attempt,
+        .deadline_ms = null,
+    };
+}
+
+fn buildTaskAcceptedEvent(
+    allocator: std.mem.Allocator,
+    command_meta: *const a2d_types_mod.CommandMeta,
+    task_id: []const u8,
+    now_ms: i64,
+) !a2d_types_mod.BusinessEvent {
+    return .{
+        .meta = try buildEventMeta(allocator, "task-accepted", command_meta, now_ms),
+        .payload = .{
+            .task_accepted = .{
+                .task_id = try allocator.dupe(u8, task_id),
+            },
+        },
+    };
+}
+
+fn buildToolAcceptedEvent(
+    allocator: std.mem.Allocator,
+    command_meta: *const a2d_types_mod.CommandMeta,
+    call_id: []const u8,
+    now_ms: i64,
+) !a2d_types_mod.BusinessEvent {
+    return .{
+        .meta = try buildEventMeta(allocator, "tool-accepted", command_meta, now_ms),
+        .payload = .{
+            .tool_accepted = .{
+                .call_id = try allocator.dupe(u8, call_id),
+            },
+        },
+    };
+}
+
+fn buildTaskResultEvent(
+    allocator: std.mem.Allocator,
+    command_meta: *const a2d_types_mod.CommandMeta,
+    task_id: []const u8,
+    status: a2d_types_mod.TaskResultStatus,
+    output_text: ?[]const u8,
+    structured_output: ?[]const u8,
+    error_code: ?[]const u8,
+    error_message: ?[]const u8,
+    now_ms: i64,
+) !a2d_types_mod.BusinessEvent {
+    var event = try a2d_types_mod.BusinessEvent.initTaskResult(
+        allocator,
+        command_meta.message_id,
+        command_meta.agent_id,
+        task_id,
+        status,
+        output_text,
+        structured_output,
+        error_code,
+        error_message,
+    );
+    errdefer event.deinit(allocator);
+
+    allocator.free(event.meta.message_id);
+    allocator.free(event.meta.agent_id);
+    if (event.meta.lease_id) |value| allocator.free(value);
+    if (event.meta.reply_to) |value| allocator.free(value);
+    if (event.meta.causation_id) |value| allocator.free(value);
+    event.meta = try buildEventMeta(allocator, "task-result", command_meta, now_ms);
+    return event;
+}
+
+fn buildToolResultEvent(
+    allocator: std.mem.Allocator,
+    command_meta: *const a2d_types_mod.CommandMeta,
+    call_id: []const u8,
+    status: a2d_types_mod.ToolResultStatus,
+    output_text: ?[]const u8,
+    structured_output: ?[]const u8,
+    error_code: ?[]const u8,
+    error_message: ?[]const u8,
+    now_ms: i64,
+) !a2d_types_mod.BusinessEvent {
+    return .{
+        .meta = try buildEventMeta(allocator, "tool-result", command_meta, now_ms),
+        .payload = .{
+            .tool_result = .{
+                .call_id = try allocator.dupe(u8, call_id),
+                .status = status,
+                .output_text = try dupeOptional(allocator, output_text),
+                .structured_output = try dupeOptional(allocator, structured_output),
+                .error_code = try dupeOptional(allocator, error_code),
+                .error_message = try dupeOptional(allocator, error_message),
+            },
+        },
+    };
+}
+
+fn buildProtocolErrorEvent(
+    allocator: std.mem.Allocator,
+    command_meta: *const a2d_types_mod.CommandMeta,
+    prefix: []const u8,
+    code: []const u8,
+    message: []const u8,
+    retryable: bool,
+    related_id: ?[]const u8,
+    details_json: ?[]const u8,
+    now_ms: i64,
+) !a2d_types_mod.BusinessEvent {
+    return .{
+        .meta = try buildEventMeta(allocator, prefix, command_meta, now_ms),
+        .payload = .{
+            .protocol_error = .{
+                .code = try allocator.dupe(u8, code),
+                .message = try allocator.dupe(u8, message),
+                .retryable = retryable,
+                .related_id = try dupeOptional(allocator, related_id),
+                .details_json = try dupeOptional(allocator, details_json),
+            },
+        },
+    };
+}
+
+fn isAcceptedEvent(event: a2d_types_mod.BusinessEvent) bool {
+    return switch (event.payload) {
+        .task_accepted, .tool_accepted => true,
+        else => false,
+    };
+}
+
+fn isTerminalEvent(event: a2d_types_mod.BusinessEvent) bool {
+    return switch (event.payload) {
+        .task_result, .tool_result, .protocol_error => true,
+        else => false,
+    };
 }
 
 fn buildErrorMeta(
@@ -347,6 +574,7 @@ pub const DeviceRuntimeHost = struct {
     agent_memory_cache: std.StringHashMapUnmanaged([]u8) = .empty,
     room_memory_cache: std.StringHashMapUnmanaged([]u8) = .empty,
     room_memory_order: std.ArrayListUnmanaged([]const u8) = .empty,
+    verified_sender: ?VerifiedSenderContext = null,
     txn_counter: u64 = 0,
 
     pub fn init(
@@ -382,6 +610,7 @@ pub const DeviceRuntimeHost = struct {
             .agent_memory_cache = .empty,
             .room_memory_cache = .empty,
             .room_memory_order = .empty,
+            .verified_sender = null,
             .txn_counter = 0,
         };
         host.entry = a2d_entry_mod.A2DEntry.init(&host.lease_store);
@@ -398,6 +627,25 @@ pub const DeviceRuntimeHost = struct {
         self.allocator.free(self.local_user_id);
         self.allocator.free(self.workspace_dir);
         self.allocator.destroy(self);
+    }
+
+    fn pushVerifiedSenderContext(
+        self: *DeviceRuntimeHost,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+    ) void {
+        self.verified_sender = .{
+            .sender_user_id = sender_user_id,
+            .sender_device_id = sender_device_id,
+        };
+    }
+
+    fn clearVerifiedSenderContext(self: *DeviceRuntimeHost) void {
+        self.verified_sender = null;
+    }
+
+    fn requireVerifiedSenderContext(self: *DeviceRuntimeHost) !VerifiedSenderContext {
+        return self.verified_sender orelse error.MissingVerifiedSenderContext;
     }
 
     fn nextTxnId(self: *DeviceRuntimeHost, prefix: []const u8) ![]u8 {
@@ -591,34 +839,28 @@ pub const DeviceRuntimeHost = struct {
         return entries;
     }
 
-    fn cloneConversationRequestWithPrompt(
+    fn cloneExecutionRequestWithPrompt(
         self: *DeviceRuntimeHost,
-        request: *const a2d_entry_mod.ExecutionOutcome,
+        request: execution_request_mod.ExecutionRequest,
         prompt: []const u8,
-    ) !a2d_entry_mod.ExecutionOutcome {
-        var next = a2d_entry_mod.ExecutionOutcome{
-            .runtime_spec = try request.runtime_spec.clone(self.allocator),
-            .execution_request = try request.execution_request.clone(self.allocator),
-            .transport_context = if (request.transport_context) |value| .{
-                .event_type = try self.allocator.dupe(u8, value.event_type),
-                .content_json = try self.allocator.dupe(u8, value.content_json),
-            } else null,
-        };
+    ) !execution_request_mod.ExecutionRequest {
+        var next = try request.clone(self.allocator);
         errdefer next.deinit(self.allocator);
 
-        self.allocator.free(next.execution_request.payload.conversational_turn.prompt);
-        next.execution_request.payload.conversational_turn.prompt = try self.allocator.dupe(u8, prompt);
+        self.allocator.free(next.payload.conversational_turn.prompt);
+        next.payload.conversational_turn.prompt = try self.allocator.dupe(u8, prompt);
         return next;
     }
 
     fn executeTask(
         self: *DeviceRuntimeHost,
-        execution: *const a2d_entry_mod.ExecutionOutcome,
-        tracker_agent_id: ?[]const u8,
-        tracker_message_id: ?[]const u8,
-    ) !void {
-        const agent_memory = self.agent_memory_cache.get(execution.execution_request.agent_id);
-        const room_memory = if (execution.execution_request.room_id) |room_id| blk: {
+        command_meta: *const a2d_types_mod.CommandMeta,
+        spec: runtime_spec_mod.RuntimeSpec,
+        request: execution_request_mod.ExecutionRequest,
+        now_ms: i64,
+    ) !a2d_types_mod.BusinessEvent {
+        const agent_memory = self.agent_memory_cache.get(request.agent_id);
+        const room_memory = if (request.room_id) |room_id| blk: {
             self.hydrateRoomWorkingMemory(room_id) catch |err| {
                 log.warn("unseal_runtime: room working memory hydrate failed for {s}: {}", .{ room_id, err });
             };
@@ -627,59 +869,41 @@ pub const DeviceRuntimeHost = struct {
 
         const enriched_prompt = try buildMemoryAwarePrompt(
             self.allocator,
-            execution.execution_request.payload.conversational_turn.prompt,
+            request.payload.conversational_turn.prompt,
             agent_memory,
             room_memory,
         );
         defer self.allocator.free(enriched_prompt);
 
-        var enriched = try self.cloneConversationRequestWithPrompt(execution, enriched_prompt);
-        defer enriched.deinit(self.allocator);
+        var enriched_request = try self.cloneExecutionRequestWithPrompt(request, enriched_prompt);
+        defer enriched_request.deinit(self.allocator);
 
-        var result = try self.executor.executeConversationTurn(enriched.runtime_spec, enriched.execution_request);
+        var result = try self.executor.executeConversationTurn(spec, enriched_request);
         defer result.deinit();
 
-        const task_id = execution.execution_request.payload.conversational_turn.task_id orelse tracker_message_id orelse "task";
-        const reply_target: reply_bridge_mod.ReplyTarget = .{
-            .user_id = execution.execution_request.sender_user_id,
-            .device_id = execution.execution_request.sender_device_id,
-        };
-        var bridge = reply_bridge_mod.ReplyBridge.init(
+        const task_id = request.payload.conversational_turn.task_id orelse command_meta.message_id;
+        return try buildTaskResultEvent(
             self.allocator,
-            @ptrCast(self),
-            sendReply,
-            persistRoomEvent,
+            command_meta,
+            task_id,
+            .completed,
+            result.assistant_output,
+            null,
+            null,
+            null,
+            now_ms,
         );
-        const reply_content: a2d_protocol_mod.TaskResultContent = .{
-            .task_id = task_id,
-            .status = .completed,
-            .message = result.assistant_output,
-            .err = null,
-        };
-        try bridge.sendTaskResult(reply_target, reply_content);
-        if (tracker_agent_id) |agent_id| {
-            if (tracker_message_id) |message_id| {
-                const reply_json = try a2d_protocol_mod.serializeTaskResult(self.allocator, reply_content);
-                defer self.allocator.free(reply_json);
-                try self.message_tracker.recordTerminalReply(
-                    execution.execution_request.sender_user_id,
-                    execution.execution_request.sender_device_id,
-                    agent_id,
-                    message_id,
-                    reply_json,
-                );
-            }
-        }
     }
 
     fn executeTool(
         self: *DeviceRuntimeHost,
-        envelope: *const a2d_protocol_mod.ParsedEnvelope,
-        execution: *const a2d_entry_mod.ExecutionOutcome,
-        tracker_agent_id: ?[]const u8,
-        tracker_message_id: ?[]const u8,
-    ) !void {
-        const cloud_skills = try self.buildCloudSkillEntries(execution.execution_request.agent_id);
+        command_meta: *const a2d_types_mod.CommandMeta,
+        spec: runtime_spec_mod.RuntimeSpec,
+        request: execution_request_mod.ExecutionRequest,
+        payload: a2d_types_mod.ToolExecuteCommand,
+        now_ms: i64,
+    ) !a2d_types_mod.BusinessEvent {
+        const cloud_skills = try self.buildCloudSkillEntries(request.agent_id);
         defer freeSkillEntries(self.allocator, cloud_skills);
         const local_skills = try self.buildLocalSkillEntries();
         defer freeSkillEntries(self.allocator, local_skills);
@@ -697,82 +921,47 @@ pub const DeviceRuntimeHost = struct {
         });
         defer tools_mod.deinitTools(self.allocator, tools);
 
-        var result = try self.executor.executeDelegatedTask(tools_mod, execution.runtime_spec, execution.execution_request, tools);
+        var result = try self.executor.executeDelegatedTask(tools_mod, spec, request, tools);
         defer result.deinit();
 
-        const call_id = execution.execution_request.payload.tool_call.call_id orelse execution.execution_request.payload.tool_call.tool_name;
-        const reply_target: reply_bridge_mod.ReplyTarget = .{
-            .user_id = execution.execution_request.sender_user_id,
-            .device_id = execution.execution_request.sender_device_id,
-        };
-        var meta = try buildReplyMeta(self.allocator, "tool-result", envelope, execution.execution_request.sender_user_id);
-        defer meta.deinit(self.allocator);
-        const reply_content: a2d_protocol_mod.ToolResultContent = .{
-            .meta = .{
-                .id = meta.id,
-                .agent_id = meta.agent_id,
-                .lease_id = meta.lease_id,
-                .reply_to = meta.reply_to,
-                .causation_id = meta.causation_id,
-                .ts = meta.ts,
-                .attempt = meta.attempt,
-                .deadline_ms = meta.deadline_ms,
-            },
-            .call_id = call_id,
-            .status = toToolResultStatus(result.success),
-            .output_text = if (result.success) result.output else null,
-            .structured_output = null,
-            .error_code = if (!result.success) "tool_execution_failed" else null,
-            .error_message = if (!result.success) result.output else null,
-        };
-        try bridge.sendToolResult(reply_target, reply_content);
-        if (tracker_agent_id) |agent_id| {
-            if (tracker_message_id) |message_id| {
-                const reply_json = try a2d_protocol_mod.serializeToolResult(self.allocator, reply_content);
-                defer self.allocator.free(reply_json);
-                try self.message_tracker.recordTerminalReply(
-                    execution.execution_request.sender_user_id,
-                    execution.execution_request.sender_device_id,
-                    agent_id,
-                    message_id,
-                    reply_json,
-                );
-            }
-        }
-
-        if (execution.transport_context) |transport| {
-            const room_id = execution.execution_request.room_id orelse return;
-            var payload = a2d_protocol_mod.D2DPayload{
-                .room_id = try self.allocator.dupe(u8, room_id),
+        if (payload.d2d_payload) |transport| {
+            var room_payload = a2d_protocol_mod.D2DPayload{
+                .room_id = try self.allocator.dupe(u8, transport.room_id),
                 .event_type = try self.allocator.dupe(u8, transport.event_type),
                 .content_json = try self.allocator.dupe(u8, transport.content_json),
             };
-            defer payload.deinit(self.allocator);
-            try bridge.persistRoomPayload(&payload);
+            defer room_payload.deinit(self.allocator);
+            try bridge.persistRoomPayload(&room_payload);
         }
+
+        const call_id = request.payload.tool_call.call_id orelse request.payload.tool_call.tool_name;
+        return try buildToolResultEvent(
+            self.allocator,
+            command_meta,
+            call_id,
+            toToolResultStatus(result.success),
+            if (result.success) result.output else null,
+            null,
+            if (!result.success) "tool_execution_failed" else null,
+            if (!result.success) result.output else null,
+            now_ms,
+        );
     }
 
     fn handleCapabilityList(
         self: *DeviceRuntimeHost,
-        envelope: *const a2d_protocol_mod.ParsedEnvelope,
-        sender_user_id: []const u8,
-        sender_device_id: []const u8,
-    ) !void {
-        const request = try a2d_protocol_mod.parseCapabilityListContent(self.allocator, envelope.inner_content_json);
-        var meta = try buildReplyMeta(self.allocator, "capability-list-result", envelope, sender_user_id);
-        defer meta.deinit(self.allocator);
+        command_meta: *const a2d_types_mod.CommandMeta,
+        request: a2d_types_mod.CapabilityListCommand,
+        now_ms: i64,
+    ) !BusinessEventList {
+        var events = BusinessEventList.init(self.allocator);
+        errdefer events.deinit();
 
-        var bridge = reply_bridge_mod.ReplyBridge.init(
-            self.allocator,
-            @ptrCast(self),
-            sendReply,
-            persistRoomEvent,
-        );
         const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{});
         defer tools_mod.deinitTools(self.allocator, tools);
 
         const cloud_skills = if (request.include_skills)
-            try self.buildCloudSkillEntries(envelope.agent_id orelse sender_user_id)
+            try self.buildCloudSkillEntries(command_meta.agent_id)
         else
             try self.allocator.alloc(tools_mod.unseal_skill_discovery.SkillCatalogEntry, 0);
         defer freeSkillEntries(self.allocator, cloud_skills);
@@ -787,170 +976,123 @@ pub const DeviceRuntimeHost = struct {
         if (request.include_tools) capability_count += tools.len;
         capability_count += cloud_skills.len + local_skills.len;
 
-        const capabilities = try self.allocator.alloc(a2d_protocol_mod.CapabilityDescriptor, capability_count);
-        defer self.allocator.free(capabilities);
+        const capabilities = try self.allocator.alloc(a2d_types_mod.CapabilityDescriptor, capability_count);
+        var initialized: usize = 0;
+        errdefer {
+            for (capabilities[0..initialized]) |*descriptor| descriptor.deinit(self.allocator);
+            self.allocator.free(capabilities);
+        }
 
-        var index: usize = 0;
         if (request.include_tools) {
             for (tools) |tool| {
-                capabilities[index] = makeCapabilityDescriptor(tool);
-                index += 1;
+                capabilities[initialized] = try makeOwnedCapabilityDescriptor(self.allocator, tool);
+                initialized += 1;
             }
         }
         for (cloud_skills) |entry| {
-            capabilities[index] = makeSkillCapabilityDescriptor("cloud", entry);
-            index += 1;
+            capabilities[initialized] = try makeOwnedSkillCapabilityDescriptor(self.allocator, "cloud", entry);
+            initialized += 1;
         }
         for (local_skills) |entry| {
-            capabilities[index] = makeSkillCapabilityDescriptor("local", entry);
-            index += 1;
+            capabilities[initialized] = try makeOwnedSkillCapabilityDescriptor(self.allocator, "local", entry);
+            initialized += 1;
         }
 
-        try bridge.sendCapabilityListResult(.{
-            .user_id = sender_user_id,
-            .device_id = sender_device_id,
-        }, .{
-            .meta = .{
-                .id = meta.id,
-                .agent_id = meta.agent_id,
-                .lease_id = meta.lease_id,
-                .reply_to = meta.reply_to,
-                .causation_id = meta.causation_id,
-                .ts = meta.ts,
-                .attempt = meta.attempt,
-                .deadline_ms = meta.deadline_ms,
+        try events.append(.{
+            .meta = try buildEventMeta(self.allocator, "capability-list-result", command_meta, now_ms),
+            .payload = .{
+                .capability_list_result = .{
+                    .capabilities = capabilities,
+                },
             },
-            .capabilities = capabilities,
         });
+        return events;
     }
 
     fn handleCapabilityDescribe(
         self: *DeviceRuntimeHost,
-        envelope: *const a2d_protocol_mod.ParsedEnvelope,
-        sender_user_id: []const u8,
-        sender_device_id: []const u8,
-    ) !void {
-        var request = try a2d_protocol_mod.parseCapabilityDescribeContent(self.allocator, envelope.inner_content_json);
-        defer request.deinit(self.allocator);
+        command_meta: *const a2d_types_mod.CommandMeta,
+        request: a2d_types_mod.CapabilityDescribeCommand,
+        now_ms: i64,
+    ) !BusinessEventList {
+        var events = BusinessEventList.init(self.allocator);
+        errdefer events.deinit();
 
-        var meta = try buildReplyMeta(self.allocator, "capability-describe-result", envelope, sender_user_id);
-        defer meta.deinit(self.allocator);
-
-        var bridge = reply_bridge_mod.ReplyBridge.init(
-            self.allocator,
-            @ptrCast(self),
-            sendReply,
-            persistRoomEvent,
-        );
         const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{});
         defer tools_mod.deinitTools(self.allocator, tools);
 
         for (tools) |tool| {
             if (!std.ascii.eqlIgnoreCase(tool.name(), request.name)) continue;
-            try bridge.sendCapabilityDescribeResult(.{
-                .user_id = sender_user_id,
-                .device_id = sender_device_id,
-            }, .{
-                .meta = .{
-                    .id = meta.id,
-                    .agent_id = meta.agent_id,
-                    .lease_id = meta.lease_id,
-                    .reply_to = meta.reply_to,
-                    .causation_id = meta.causation_id,
-                    .ts = meta.ts,
-                    .attempt = meta.attempt,
-                    .deadline_ms = meta.deadline_ms,
+            try events.append(.{
+                .meta = try buildEventMeta(self.allocator, "capability-describe-result", command_meta, now_ms),
+                .payload = .{
+                    .capability_describe_result = .{
+                        .capability = try makeOwnedCapabilityDescriptor(self.allocator, tool),
+                    },
                 },
-                .capability = makeCapabilityDescriptor(tool),
             });
-            return;
+            return events;
         }
 
-        const cloud_skills = try self.buildCloudSkillEntries(envelope.agent_id orelse sender_user_id);
+        const cloud_skills = try self.buildCloudSkillEntries(command_meta.agent_id);
         defer freeSkillEntries(self.allocator, cloud_skills);
         for (cloud_skills) |entry| {
             if (!std.ascii.eqlIgnoreCase(entry.name, request.name) and !std.ascii.eqlIgnoreCase(entry.id, request.name)) continue;
-            try bridge.sendCapabilityDescribeResult(.{
-                .user_id = sender_user_id,
-                .device_id = sender_device_id,
-            }, .{
-                .meta = .{
-                    .id = meta.id,
-                    .agent_id = meta.agent_id,
-                    .lease_id = meta.lease_id,
-                    .reply_to = meta.reply_to,
-                    .causation_id = meta.causation_id,
-                    .ts = meta.ts,
-                    .attempt = meta.attempt,
-                    .deadline_ms = meta.deadline_ms,
+            try events.append(.{
+                .meta = try buildEventMeta(self.allocator, "capability-describe-result", command_meta, now_ms),
+                .payload = .{
+                    .capability_describe_result = .{
+                        .capability = try makeOwnedSkillCapabilityDescriptor(self.allocator, "cloud", entry),
+                    },
                 },
-                .capability = makeSkillCapabilityDescriptor("cloud", entry),
             });
-            return;
+            return events;
         }
 
         const local_skills = try self.buildLocalSkillEntries();
         defer freeSkillEntries(self.allocator, local_skills);
         for (local_skills) |entry| {
             if (!std.ascii.eqlIgnoreCase(entry.name, request.name) and !std.ascii.eqlIgnoreCase(entry.id, request.name)) continue;
-            try bridge.sendCapabilityDescribeResult(.{
-                .user_id = sender_user_id,
-                .device_id = sender_device_id,
-            }, .{
-                .meta = .{
-                    .id = meta.id,
-                    .agent_id = meta.agent_id,
-                    .lease_id = meta.lease_id,
-                    .reply_to = meta.reply_to,
-                    .causation_id = meta.causation_id,
-                    .ts = meta.ts,
-                    .attempt = meta.attempt,
-                    .deadline_ms = meta.deadline_ms,
+            try events.append(.{
+                .meta = try buildEventMeta(self.allocator, "capability-describe-result", command_meta, now_ms),
+                .payload = .{
+                    .capability_describe_result = .{
+                        .capability = try makeOwnedSkillCapabilityDescriptor(self.allocator, "local", entry),
+                    },
                 },
-                .capability = makeSkillCapabilityDescriptor("local", entry),
             });
-            return;
+            return events;
         }
 
-        const error_content = a2d_protocol_mod.ErrorContent{
-            .meta = .{
-                .id = meta.id,
-                .agent_id = meta.agent_id,
-                .lease_id = meta.lease_id,
-                .reply_to = meta.reply_to,
-                .causation_id = meta.causation_id,
-                .ts = meta.ts,
-                .attempt = meta.attempt,
-                .deadline_ms = meta.deadline_ms,
-            },
-            .code = "capability_not_found",
-            .message = "requested capability is not available on this device",
-            .retryable = false,
-            .related_id = envelope.id,
-            .details_json = null,
-        };
-        try bridge.sendError(.{
-            .user_id = sender_user_id,
-            .device_id = sender_device_id,
-        }, error_content);
+        try events.append(try buildProtocolErrorEvent(
+            self.allocator,
+            command_meta,
+            "capability-describe-error",
+            "capability_not_found",
+            "requested capability is not available on this device",
+            false,
+            command_meta.message_id,
+            null,
+            now_ms,
+        ));
+        return events;
     }
 
     fn handleContextInvalidate(
         self: *DeviceRuntimeHost,
-        envelope: *const a2d_protocol_mod.ParsedEnvelope,
-        sender_user_id: []const u8,
-        sender_device_id: []const u8,
+        command_meta: *const a2d_types_mod.CommandMeta,
+        payload: a2d_types_mod.ContextInvalidateCommand,
         now_ms: i64,
-    ) !void {
-        const agent_id = envelope.agent_id orelse sender_user_id;
-        var content = try a2d_protocol_mod.parseContextInvalidateContent(self.allocator, envelope.inner_content_json);
-        defer content.deinit(self.allocator);
-        const target_lease_id = content.lease_id orelse envelope.lease_id orelse return;
+    ) !BusinessEventList {
+        const sender = try self.requireVerifiedSenderContext();
+        const target_lease_id = payload.lease_id orelse command_meta.lease_id orelse {
+            return BusinessEventList.init(self.allocator);
+        };
 
         const key = lease_mod.RuntimeLeaseKey{
-            .sender_user_id = sender_user_id,
-            .sender_device_id = sender_device_id,
-            .agent_id = agent_id,
+            .sender_user_id = sender.sender_user_id,
+            .sender_device_id = sender.sender_device_id,
+            .agent_id = command_meta.agent_id,
         };
         var active_lease = try self.lease_store.load(self.allocator, key, now_ms);
         defer if (active_lease) |*value| value.deinit(self.allocator);
@@ -958,92 +1100,134 @@ pub const DeviceRuntimeHost = struct {
         if (active_lease) |lease| {
             if (std.mem.eql(u8, lease.lease_id, target_lease_id)) {
                 try self.lease_store.invalidate(key);
-                removeOwnedString(self.allocator, &self.agent_memory_cache, agent_id);
+                removeOwnedString(self.allocator, &self.agent_memory_cache, command_meta.agent_id);
             }
         }
+
+        return BusinessEventList.init(self.allocator);
     }
 
-    fn sendAcceptedReply(
+    fn emitBusinessEvent(
         self: *DeviceRuntimeHost,
-        envelope: *const a2d_protocol_mod.ParsedEnvelope,
-        sender_user_id: []const u8,
-        sender_device_id: []const u8,
-    ) !void {
-        const agent_id = envelope.agent_id orelse sender_user_id;
-        const message_id = envelope.id orelse return;
+        target: reply_bridge_mod.ReplyTarget,
+        event: a2d_types_mod.BusinessEvent,
+    ) ![]u8 {
+        const message_json = try a2d_reply_mod.serializeEvent(self.allocator, event);
+        errdefer self.allocator.free(message_json);
+        try self.sendToDevice(target, message_json);
+        return message_json;
+    }
 
-        var meta = try buildReplyMeta(
-            self.allocator,
-            switch (envelope.msgtype) {
-                .task_execute => "task-accepted",
-                .tool_execute => "tool-accepted",
-                else => return,
-            },
-            envelope,
-            sender_user_id,
-        );
-        defer meta.deinit(self.allocator);
+    pub fn handleCommand(
+        self: *DeviceRuntimeHost,
+        command: a2d_types_mod.A2DCommand,
+        now_ms: i64,
+    ) !BusinessEventList {
+        const sender = try self.requireVerifiedSenderContext();
 
-        const target: reply_bridge_mod.ReplyTarget = .{
-            .user_id = sender_user_id,
-            .device_id = sender_device_id,
-        };
-        var bridge = reply_bridge_mod.ReplyBridge.init(
-            self.allocator,
-            @ptrCast(self),
-            sendReply,
-            persistRoomEvent,
-        );
+        switch (command.payload) {
+            .context_assign => |payload| {
+                var lease = try lease_store_mod.LeaseStore.buildLeaseFromContextAssign(
+                    self.allocator,
+                    sender.sender_user_id,
+                    sender.sender_device_id,
+                    command.meta.lease_id,
+                    payload,
+                    now_ms,
+                );
+                defer lease.deinit(self.allocator);
 
-        const accepted_json = switch (envelope.msgtype) {
-            .task_execute => blk: {
-                var content_value = try a2d_protocol_mod.parseTaskExecuteContent(self.allocator, envelope.inner_content_json);
-                defer content_value.deinit(self.allocator);
-                const task_id = if (content_value.task_id) |value| value else message_id;
-                const content: a2d_protocol_mod.TaskAcceptedContent = .{
-                    .meta = .{
-                        .id = meta.id,
-                        .agent_id = meta.agent_id,
-                        .lease_id = meta.lease_id,
-                        .reply_to = meta.reply_to,
-                        .causation_id = meta.causation_id,
-                        .ts = meta.ts,
-                        .attempt = meta.attempt,
-                    },
-                    .task_id = task_id,
+                _ = try self.lease_store.save(lease);
+
+                var active_lease = (try self.lease_store.loadActiveForSender(
+                    self.allocator,
+                    sender.sender_user_id,
+                    sender.sender_device_id,
+                    now_ms,
+                )) orelse return error.MissingActiveLeaseAfterAssign;
+                defer active_lease.deinit(self.allocator);
+
+                self.hydrateAgentWorkingMemory(active_lease.agent_id) catch |err| {
+                    log.warn("unseal_runtime: agent working memory hydrate failed for {s}: {}", .{ active_lease.agent_id, err });
                 };
-                try bridge.sendTaskAccepted(target, content);
-                break :blk try a2d_protocol_mod.serializeTaskAccepted(self.allocator, content);
+
+                var spec = try runtime_spec_mod.RuntimeSpec.fromLease(self.allocator, active_lease);
+                defer spec.deinit(self.allocator);
+                try self.executor.warmRuntime(spec, sender.sender_user_id, sender.sender_device_id, active_lease.agent_id);
+                log.info("unseal_runtime: runtime warmed for {s} via {s}/{s}", .{
+                    active_lease.agent_id,
+                    sender.sender_user_id,
+                    sender.sender_device_id,
+                });
+                return BusinessEventList.init(self.allocator);
             },
-            .tool_execute => blk: {
-                var content_value = try a2d_protocol_mod.parseToolExecuteContent(self.allocator, envelope.inner_content_json);
-                defer content_value.deinit(self.allocator);
-                const call_id = content_value.call_id;
-                const content: a2d_protocol_mod.ToolAcceptedContent = .{
-                    .meta = .{
-                        .id = meta.id,
-                        .agent_id = meta.agent_id,
-                        .lease_id = meta.lease_id,
-                        .reply_to = meta.reply_to,
-                        .causation_id = meta.causation_id,
-                        .ts = meta.ts,
-                        .attempt = meta.attempt,
-                    },
-                    .call_id = call_id,
-                };
-                try bridge.sendToolAccepted(target, content);
-                break :blk try a2d_protocol_mod.serializeToolAccepted(self.allocator, content);
+            .task_execute => |payload| {
+                var active_lease = (try self.lease_store.loadActiveForSender(
+                    self.allocator,
+                    sender.sender_user_id,
+                    sender.sender_device_id,
+                    now_ms,
+                )) orelse return error.MissingActiveLease;
+                defer active_lease.deinit(self.allocator);
+
+                var spec = try runtime_spec_mod.RuntimeSpec.fromLease(self.allocator, active_lease);
+                defer spec.deinit(self.allocator);
+                var request = try runtime_manager_mod.RuntimeManager.buildTaskExecutionRequest(
+                    self.allocator,
+                    sender.sender_user_id,
+                    sender.sender_device_id,
+                    active_lease.agent_id,
+                    payload,
+                );
+                defer request.deinit(self.allocator);
+
+                var events = BusinessEventList.init(self.allocator);
+                errdefer events.deinit();
+                try events.append(try buildTaskAcceptedEvent(
+                    self.allocator,
+                    &command.meta,
+                    payload.task_id orelse command.meta.message_id,
+                    now_ms,
+                ));
+                try events.append(try self.executeTask(&command.meta, spec, request, now_ms));
+                return events;
             },
-            else => return,
-        };
-        defer self.allocator.free(accepted_json);
-        try self.message_tracker.recordAcceptedReply(
-            sender_user_id,
-            sender_device_id,
-            agent_id,
-            message_id,
-            accepted_json,
-        );
+            .tool_execute => |payload| {
+                var active_lease = (try self.lease_store.loadActiveForSender(
+                    self.allocator,
+                    sender.sender_user_id,
+                    sender.sender_device_id,
+                    now_ms,
+                )) orelse return error.MissingActiveLease;
+                defer active_lease.deinit(self.allocator);
+
+                var spec = try runtime_spec_mod.RuntimeSpec.fromLease(self.allocator, active_lease);
+                defer spec.deinit(self.allocator);
+                var request = try tool_executor_mod.ToolExecutor.buildToolExecutionRequest(
+                    self.allocator,
+                    sender.sender_user_id,
+                    sender.sender_device_id,
+                    active_lease.agent_id,
+                    payload,
+                );
+                defer request.deinit(self.allocator);
+
+                var events = BusinessEventList.init(self.allocator);
+                errdefer events.deinit();
+                try events.append(try buildToolAcceptedEvent(
+                    self.allocator,
+                    &command.meta,
+                    payload.call_id,
+                    now_ms,
+                ));
+                try events.append(try self.executeTool(&command.meta, spec, request, payload, now_ms));
+                return events;
+            },
+            .capability_list => |payload| return self.handleCapabilityList(&command.meta, payload, now_ms),
+            .capability_describe => |payload| return self.handleCapabilityDescribe(&command.meta, payload, now_ms),
+            .context_invalidate => |payload| return self.handleContextInvalidate(&command.meta, payload, now_ms),
+            else => return error.UnsupportedA2DMsgtype,
+        }
     }
 
     pub fn handleVerifiedA2D(
@@ -1053,140 +1237,148 @@ pub const DeviceRuntimeHost = struct {
         content_json: []const u8,
         now_ms: i64,
     ) !void {
-        var envelope = try a2d_protocol_mod.parseEnvelope(self.allocator, content_json);
-        defer envelope.deinit(self.allocator);
+        var command = try a2d_envelope_mod.parseCommand(self.allocator, content_json);
+        defer command.deinit(self.allocator);
 
-        switch (envelope.msgtype) {
-            .capability_list => {
-                try self.handleCapabilityList(&envelope, sender_user_id, sender_device_id);
+        const target: reply_bridge_mod.ReplyTarget = .{
+            .user_id = sender_user_id,
+            .device_id = sender_device_id,
+        };
+
+        const is_execution = switch (command.payload) {
+            .task_execute, .tool_execute => true,
+            else => false,
+        };
+
+        var accepted_recorded = false;
+        errdefer if (accepted_recorded) {
+            self.message_tracker.clearAccepted(
+                sender_user_id,
+                sender_device_id,
+                command.meta.agent_id,
+                command.meta.message_id,
+            );
+        };
+
+        if (is_execution) {
+            if (self.message_tracker.lookup(
+                sender_user_id,
+                sender_device_id,
+                command.meta.agent_id,
+                command.meta.message_id,
+            )) |replay| {
+                try self.sendToDevice(target, replay.message_json.?);
                 return;
-            },
-            .capability_describe => {
-                try self.handleCapabilityDescribe(&envelope, sender_user_id, sender_device_id);
+            }
+
+            var active_lease = try self.lease_store.loadActiveForSender(
+                self.allocator,
+                sender_user_id,
+                sender_device_id,
+                now_ms,
+            );
+            defer if (active_lease) |*value| value.deinit(self.allocator);
+
+            const lease = active_lease orelse {
+                try self.sendContextRequest(sender_user_id, sender_device_id, switch (command.payload) {
+                    .task_execute => "request context.assign before task.execute",
+                    .tool_execute => "request context.assign before tool.execute",
+                    else => unreachable,
+                });
                 return;
-            },
-            .context_invalidate => {
-                try self.handleContextInvalidate(&envelope, sender_user_id, sender_device_id, now_ms);
-                return;
-            },
-            else => {},
+            };
+
+            if (command.meta.lease_id) |lease_id| {
+                if (!std.mem.eql(u8, lease.lease_id, lease_id)) {
+                    const details_json = try std.fmt.allocPrint(
+                        self.allocator,
+                        "{{\"expected_lease_id\":{f},\"received_lease_id\":{f}}}",
+                        .{
+                            std.json.fmt(lease.lease_id, .{}),
+                            std.json.fmt(lease_id, .{}),
+                        },
+                    );
+                    defer self.allocator.free(details_json);
+
+                    var mismatch_event = try buildProtocolErrorEvent(
+                        self.allocator,
+                        &command.meta,
+                        "err",
+                        "lease_mismatch",
+                        "execution lease does not match active runtime lease",
+                        true,
+                        command.meta.message_id,
+                        details_json,
+                        now_ms,
+                    );
+                    defer mismatch_event.deinit(self.allocator);
+
+                    const reply_json = try self.emitBusinessEvent(target, mismatch_event);
+                    defer self.allocator.free(reply_json);
+                    try self.message_tracker.recordTerminalReply(
+                        sender_user_id,
+                        sender_device_id,
+                        command.meta.agent_id,
+                        command.meta.message_id,
+                        reply_json,
+                    );
+                    return;
+                }
+            }
+
+            var accepted_event = switch (command.payload) {
+                .task_execute => |payload| try buildTaskAcceptedEvent(
+                    self.allocator,
+                    &command.meta,
+                    payload.task_id orelse command.meta.message_id,
+                    now_ms,
+                ),
+                .tool_execute => |payload| try buildToolAcceptedEvent(
+                    self.allocator,
+                    &command.meta,
+                    payload.call_id,
+                    now_ms,
+                ),
+                else => unreachable,
+            };
+            defer accepted_event.deinit(self.allocator);
+
+            const accepted_json = try self.emitBusinessEvent(target, accepted_event);
+            defer self.allocator.free(accepted_json);
+            try self.message_tracker.recordAcceptedReply(
+                sender_user_id,
+                sender_device_id,
+                command.meta.agent_id,
+                command.meta.message_id,
+                accepted_json,
+            );
+            accepted_recorded = true;
         }
 
-        switch (envelope.msgtype) {
-            .task_execute, .tool_execute => {
-                const tracker_agent_id = envelope.agent_id orelse sender_user_id;
-                const tracker_message_id = envelope.id;
-                var accepted_tracker_agent_id: ?[]const u8 = null;
-                var accepted_tracker_message_id: ?[]const u8 = null;
-                errdefer if (accepted_tracker_agent_id) |agent_id| {
-                    if (accepted_tracker_message_id) |message_id| {
-                        self.message_tracker.clearAccepted(sender_user_id, sender_device_id, agent_id, message_id);
-                    }
-                };
-                if (tracker_message_id) |message_id| {
-                    if (self.message_tracker.lookup(sender_user_id, sender_device_id, tracker_agent_id, message_id)) |replay| {
-                        switch (replay.state) {
-                            .terminal_reply, .accepted => {
-                                try self.sendToDevice(.{
-                                    .user_id = sender_user_id,
-                                    .device_id = sender_device_id,
-                                }, replay.message_json.?);
-                            },
-                        }
-                        return;
-                    }
-                }
+        self.pushVerifiedSenderContext(sender_user_id, sender_device_id);
+        defer self.clearVerifiedSenderContext();
 
-                var active_lease = try self.lease_store.loadActiveForSender(
-                    self.allocator,
+        var events = try self.handleCommand(command, now_ms);
+        defer events.deinit();
+
+        var start_index: usize = 0;
+        if (is_execution and events.items.items.len > 0 and isAcceptedEvent(events.items.items[0])) {
+            start_index = 1;
+        }
+
+        for (events.items.items[start_index..]) |event| {
+            const event_json = try self.emitBusinessEvent(target, event);
+            defer self.allocator.free(event_json);
+
+            if (is_execution and isTerminalEvent(event)) {
+                try self.message_tracker.recordTerminalReply(
                     sender_user_id,
                     sender_device_id,
-                    now_ms,
+                    command.meta.agent_id,
+                    command.meta.message_id,
+                    event_json,
                 );
-                defer if (active_lease) |*value| value.deinit(self.allocator);
-
-                if (active_lease) |lease| {
-                    if (envelope.lease_id) |lease_id| {
-                        if (!std.mem.eql(u8, lease.lease_id, lease_id)) {
-                            var bridge = reply_bridge_mod.ReplyBridge.init(
-                                self.allocator,
-                                @ptrCast(self),
-                                sendReply,
-                                persistRoomEvent,
-                            );
-                            const error_content = try buildLeaseMismatchError(self.allocator, &envelope, sender_user_id, lease.lease_id);
-                            defer self.allocator.free(error_content.meta.id);
-                            defer self.allocator.free(error_content.meta.agent_id);
-                            if (error_content.meta.lease_id) |value| self.allocator.free(value);
-                            if (error_content.meta.reply_to) |value| self.allocator.free(value);
-                            if (error_content.meta.causation_id) |value| self.allocator.free(value);
-                            self.allocator.free(error_content.details_json.?);
-
-                            const reply_json = try a2d_protocol_mod.serializeError(self.allocator, error_content);
-                            defer self.allocator.free(reply_json);
-                            try bridge.sendError(.{
-                                .user_id = sender_user_id,
-                                .device_id = sender_device_id,
-                            }, error_content);
-                            if (tracker_message_id) |message_id| {
-                                try self.message_tracker.recordTerminalReply(
-                                    sender_user_id,
-                                    sender_device_id,
-                                    tracker_agent_id,
-                                    message_id,
-                                    reply_json,
-                                );
-                            }
-                            return;
-                        }
-                    }
-
-                    try self.sendAcceptedReply(&envelope, sender_user_id, sender_device_id);
-                    if (tracker_message_id) |message_id| {
-                        accepted_tracker_agent_id = tracker_agent_id;
-                        accepted_tracker_message_id = message_id;
-                    }
-                }
-            },
-            else => {},
-        }
-
-        var outcome = try self.entry.handle(
-            self.allocator,
-            .{
-                .sender_user_id = sender_user_id,
-                .sender_device_id = sender_device_id,
-            },
-            content_json,
-            now_ms,
-        );
-        defer outcome.deinit(self.allocator);
-
-        switch (outcome) {
-            .lease_assigned => |lease| {
-                self.hydrateAgentWorkingMemory(lease.agent_id) catch |err| {
-                    log.warn("unseal_runtime: agent working memory hydrate failed for {s}: {}", .{ lease.agent_id, err });
-                };
-                var active_lease = (try self.lease_store.loadActiveForSender(
-                    self.allocator,
-                    sender_user_id,
-                    sender_device_id,
-                    now_ms,
-                )) orelse return error.MissingActiveLeaseAfterAssign;
-                defer active_lease.deinit(self.allocator);
-
-                var spec = try runtime_spec_mod.RuntimeSpec.fromLease(self.allocator, active_lease);
-                defer spec.deinit(self.allocator);
-                try self.executor.warmRuntime(spec, sender_user_id, sender_device_id, lease.agent_id);
-                log.info("unseal_runtime: runtime warmed for {s} via {s}/{s}", .{ lease.agent_id, sender_user_id, sender_device_id });
-            },
-            .context_request_needed => |value| {
-                try self.sendContextRequest(value.sender_user_id, value.sender_device_id, value.reason);
-            },
-            .execution_ready => |execution| switch (execution.execution_request.mode) {
-                .conversational_turn => try self.executeTask(&execution, envelope.agent_id, envelope.id),
-                .tool_call => try self.executeTool(&envelope, &execution, envelope.agent_id, envelope.id),
-            },
+            }
         }
     }
 };
@@ -1544,6 +1736,122 @@ fn writeLocalSkillFixture(workspace_dir: []const u8, skill_name: []const u8) !vo
     );
 }
 
+fn makeTypedContextAssignCommand(allocator: std.mem.Allocator, message_id: []const u8, lease_id: []const u8) !a2d_types_mod.A2DCommand {
+    return .{
+        .meta = .{
+            .message_id = try allocator.dupe(u8, message_id),
+            .agent_id = try allocator.dupe(u8, "agent-a"),
+            .lease_id = try allocator.dupe(u8, lease_id),
+            .reply_to = null,
+            .causation_id = null,
+            .ts = 1,
+            .attempt = 1,
+            .deadline_ms = null,
+        },
+        .payload = .{
+            .context_assign = .{
+                .agent_id = try allocator.dupe(u8, "agent-a"),
+                .api_key = try allocator.dupe(u8, "sk-test"),
+                .base_url = try allocator.dupe(u8, "https://api.example.com"),
+                .provider = try allocator.dupe(u8, "openai"),
+                .model = try allocator.dupe(u8, "gpt-4.1"),
+                .soul = try allocator.dupe(u8, "Be helpful."),
+                .sts = null,
+                .expires_at_ms = 1_900_000_000_000,
+            },
+        },
+    };
+}
+
+fn makeTypedTaskExecuteCommand(allocator: std.mem.Allocator, message_id: []const u8, lease_id: []const u8) !a2d_types_mod.A2DCommand {
+    return .{
+        .meta = .{
+            .message_id = try allocator.dupe(u8, message_id),
+            .agent_id = try allocator.dupe(u8, "agent-a"),
+            .lease_id = try allocator.dupe(u8, lease_id),
+            .reply_to = null,
+            .causation_id = null,
+            .ts = 2,
+            .attempt = 1,
+            .deadline_ms = null,
+        },
+        .payload = .{
+            .task_execute = .{
+                .task_id = try allocator.dupe(u8, "task-1"),
+                .prompt = try allocator.dupe(u8, "hello typed host"),
+                .d2d_payload = null,
+            },
+        },
+    };
+}
+
+test "DeviceRuntimeHost typed context.assign works without raw JSON parsing in host logic" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    var command = try makeTypedContextAssignCommand(testing.allocator, "assign-typed-1", "lease-typed-1");
+    defer command.deinit(testing.allocator);
+
+    fixture.host.pushVerifiedSenderContext("@alice:example.com", "device-a");
+    defer fixture.host.clearVerifiedSenderContext();
+
+    var events = try fixture.host.handleCommand(command, 1_700_000_000_000);
+    defer events.deinit();
+
+    try testing.expectEqual(@as(usize, 0), events.items.items.len);
+    try testing.expectEqual(@as(usize, 0), fixture.state.send_to_device_count);
+    try testing.expectEqual(@as(usize, 1), fixture.state.agent_memory_fetch_count);
+
+    var active_lease = (try fixture.host.lease_store.loadActiveForSender(
+        testing.allocator,
+        "@alice:example.com",
+        "device-a",
+        1_700_000_000_000,
+    )) orelse return error.MissingActiveLeaseAfterAssign;
+    defer active_lease.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("agent-a", active_lease.agent_id);
+    try testing.expectEqualStrings("lease-typed-1", active_lease.lease_id);
+    try testing.expectEqualStrings("agent memory", fixture.host.agent_memory_cache.get("agent-a").?);
+}
+
+test "DeviceRuntimeHost typed task.execute returns accepted and result events" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    fixture.host.pushVerifiedSenderContext("@alice:example.com", "device-a");
+    defer fixture.host.clearVerifiedSenderContext();
+
+    var assign = try makeTypedContextAssignCommand(testing.allocator, "assign-typed-2", "lease-typed-2");
+    defer assign.deinit(testing.allocator);
+    var assign_events = try fixture.host.handleCommand(assign, 1_700_000_000_000);
+    defer assign_events.deinit();
+
+    var command = try makeTypedTaskExecuteCommand(testing.allocator, "req-typed-1", "lease-typed-2");
+    defer command.deinit(testing.allocator);
+
+    var events = try fixture.host.handleCommand(command, 1_700_000_000_500);
+    defer events.deinit();
+
+    try testing.expectEqual(@as(usize, 2), events.items.items.len);
+    try testing.expectEqual(@as(usize, 0), fixture.state.send_to_device_count);
+
+    switch (events.items.items[0].payload) {
+        .task_accepted => |value| try testing.expectEqualStrings("task-1", value.task_id),
+        else => return error.UnexpectedFirstEvent,
+    }
+
+    switch (events.items.items[1].payload) {
+        .task_result => |value| {
+            try testing.expectEqual(a2d_types_mod.TaskResultStatus.completed, value.status);
+            try testing.expectEqualStrings("task-1", value.task_id);
+            try testing.expect(value.output_text != null);
+            try testing.expect(std.mem.containsAtLeast(u8, value.output_text.?, 1, "hello typed host"));
+        },
+        else => return error.UnexpectedSecondEvent,
+    }
+}
+
 test "context.assign hydrates agent working memory cache" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
@@ -1674,10 +1982,10 @@ test "task.execute includes agent and room memory in prompt" {
     );
     defer testing.allocator.free(prompt);
 
-    var cloned = try host.cloneConversationRequestWithPrompt(&execution, prompt);
+    var cloned = try host.cloneExecutionRequestWithPrompt(execution.execution_request, prompt);
     defer cloned.deinit(testing.allocator);
 
-    var result = try host.executor.executeConversationTurn(cloned.runtime_spec, cloned.execution_request);
+    var result = try host.executor.executeConversationTurn(execution.runtime_spec, cloned);
     defer result.deinit();
 
     try testing.expect(std.mem.containsAtLeast(u8, result.assistant_output, 1, "[agent_working_memory]"));
