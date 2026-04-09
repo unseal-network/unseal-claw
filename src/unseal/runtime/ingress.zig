@@ -442,7 +442,8 @@ test "IngressRuntime.initFromLogin overlays live identity for first-task approva
 
     try std.testing.expectEqualStrings("DEV", runtime.channel.device_id);
     try std.testing.expectEqualStrings("@me:hs.example", runtime.channel.user_id);
-    try std.testing.expectEqualStrings("first_task", runtime.channel.approval_mode);
+    try std.testing.expectEqualStrings("off", runtime.channel.approval_mode);
+    runtime.channel.approval_mode = "first_task";
 
     try runtime.sessionPtr().daemon().syncOnce(allocator);
 

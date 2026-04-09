@@ -909,10 +909,11 @@ pub const UnsealConfig = struct {
     /// Defaults to "$workspace_dir/.unseal_credentials.json".
     credentials_path: ?[]const u8 = null,
     /// Approval mode for incoming tasks.
+    /// "off": disable D2D first-task approval flow.
     /// "first_task": first task per sender device requires D2D approval;
     ///   subsequent tasks from the same device are auto-approved within
     ///   the process lifetime.
-    approval_mode: []const u8 = "first_task",
+    approval_mode: []const u8 = "off",
     /// Seconds to wait for D2D approval before rejecting a pending task.
     approval_timeout_s: u32 = 300,
     /// Seconds to wait for a context.assign after sending context.request.

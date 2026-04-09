@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Complete the missing A2D capability surfaces in `nullclaw` so tools and callable skills can both be discovered and invoked correctly, while bringing task replies and control messages into line with the current A2D protocol.
+**Goal:** Complete the missing A2D capability surfaces in `nullclaw` so tools and callable skills can both be discovered and invoked correctly, while bringing task replies, routing metadata, and control messages into line with the current A2D protocol.
 
-**Architecture:** Keep the existing Matrix transport/session path unchanged and finish the protocol/business layer in `src/unseal/runtime/**`. Extend capability descriptors with explicit routing metadata, add a runtime-mediated callable-skill execution path behind `tool.execute`, and upgrade task replies plus remaining control surfaces to the v1 envelope model.
+**Architecture:** Keep the existing Matrix transport/session path unchanged and finish the protocol/business layer in `src/unseal/runtime/**`. Normalize cloud/local callable-skill metadata into one routing model, extend capability descriptors with explicit routing metadata, add a runtime-mediated callable-skill execution path behind `tool.execute`, and upgrade task replies plus remaining control surfaces to the v1 envelope model.
 
 **Tech Stack:** Zig 0.15.2, Matrix to-device APIs, libolm-backed Olm/Megolm, existing nullclaw runtime/tool system, local and cloud skill catalogs.
 
@@ -38,7 +38,7 @@
 - `src/unseal/runtime/skill_client.zig`
   - Parse callable-skill metadata from cloud skill records.
 - `src/skills.zig`
-  - Expose minimal local skill invocation metadata needed for callable-skill discovery.
+  - Expose minimal local skill invocation metadata needed for callable-skill discovery from `SKILL.toml`, `skill.json`, or `SKILL.md` frontmatter.
 - `src/tools/unseal_a2d_reply.zig`
   - Emit v1 task reply envelopes once task replies are upgraded.
 - `src/tools/unseal_skill_discovery.zig`
@@ -74,9 +74,13 @@
   - `agent_id`
   - `reply_to`
   - `causation_id`
+- [ ] Add failing tests proving task replies currently:
+  - can substitute the Matrix sender user for the logical cloud `agent_id`
+  - can reuse a deterministic reply `id` across repeated `task.progress` updates
 - [ ] Replace the legacy `TaskResultContent` / `TaskProgressContent` serializers with v1-envelope serializers aligned to the same `MessageMetaView` model already used by `tool.*` and `capability.*`.
 - [ ] Update `ReplyBridge.sendTaskProgress(...)` and `ReplyBridge.sendTaskResult(...)` to use the new content types.
 - [ ] Update `unseal_a2d_reply` so the local runtime can still emit task replies with enough metadata for the cloud to correlate them.
+- [ ] Ensure task replies preserve the logical inbound `agent_id` and generate a unique reply envelope `id` for each emitted event while keeping correlation in `reply_to` / `causation_id`.
 - [ ] Run focused tests:
   - `zig test src/unseal/runtime/a2d_protocol.zig`
   - `zig test src/unseal/runtime/reply_bridge.zig`
@@ -134,7 +138,8 @@ git commit -m "feat(unseal): add a2d capability routing metadata"
   - what is its stable `invoke_name`
   - should it route via `tool.execute` or `task.execute`
 - [ ] Parse cloud-skill invocation metadata from `SkillRecord.metadata_json`.
-- [ ] Expose matching local-skill invocation metadata from local skill manifests/frontmatter without requiring full skill body loading.
+- [ ] Expose matching local-skill invocation metadata from `SKILL.toml`, `skill.json`, or `SKILL.md` frontmatter without requiring full skill body loading.
+- [ ] Default direct-callable skills without an explicit invocation name to `skill:<skill-id>`.
 - [ ] Centralize the conversion from skill metadata to capability descriptors in `skill_capability.zig`.
 - [ ] Ensure the default remains safe:
   - skills are discovery-only unless metadata explicitly marks them callable
@@ -240,6 +245,10 @@ git commit -m "feat(unseal): complete remaining a2d control surfaces"
   - direct tool discovery -> `tool.execute`
   - callable skill discovery -> `tool.execute`
   - discovery-only skill discovery -> `task.execute` routing expectation
+- [ ] Add protocol-facing assertions that callable skill discovery emits:
+  - `kind = "skill"`
+  - `invoke_via = "tool.execute"`
+  - `invoke_name = "skill:<skill-id>"` when no explicit name is provided
 - [ ] Re-run the focused A2D/runtime suite plus repo build:
   - `zig build`
   - `zig test src/unseal/runtime/device_host.zig`

@@ -25,6 +25,8 @@ The current code can:
 But it cannot yet fully satisfy the updated A2D protocol and execution-routing model because:
 
 - `task.progress` and `task.result` still use legacy flat payloads instead of the v1 envelope
+- task replies do not yet preserve the logical cloud `agent_id` consistently or
+  guarantee unique per-event reply ids
 - `task.cancel`, `tool.progress`, `tool.output`, and `tool.cancel` are declared in the protocol parser but not implemented in business logic
 - `include_device_caps` is parsed but ignored
 - skills are discoverable but not callable through `tool.execute`
@@ -100,7 +102,29 @@ Callable skill invocation must use a collision-safe name such as:
 
 This avoids collisions with ordinary tools such as `shell` or `delegate`.
 
-### Decision 5: Callable skill execution is a runtime-mediated boundary
+If explicit metadata omits the invocation name, the runtime should synthesize
+this default route rather than leaving callable discovery incomplete.
+
+### Decision 5: Callable skill metadata must normalize cloud and local sources
+
+The runtime cannot assume cloud and local skills arrive with identical raw
+metadata.
+
+It needs a small normalized callable-skill view that answers:
+
+- is the skill direct-callable
+- what `invoke_name` should the cloud use
+- whether the skill still requires the local agent runtime
+
+Metadata sources should be:
+
+- local skills: `SKILL.toml`, `skill.json`, or `SKILL.md` frontmatter
+- cloud skills: structured metadata on the skill record payload
+
+If callable metadata is missing, the safe default remains discovery-only
+routing through `task.execute`.
+
+### Decision 6: Callable skill execution is a runtime-mediated boundary
 
 In `nullclaw`, a skill is not a native tool implementation. It is a higher-level instruction surface.
 
@@ -115,13 +139,17 @@ Instead, skill execution should be handled by runtime business logic that:
 
 This preserves the tool protocol while keeping the actual execution model aligned with how skills work in `nullclaw`.
 
-### Decision 6: Task replies must move to the v1 envelope
+### Decision 7: Task replies must move to the v1 envelope
 
 `tool.*`, `capability.*`, and `error` already use v1 envelope metadata. `task.progress` and `task.result` must be upgraded to match.
 
 Without this, the protocol surface remains internally inconsistent and cloud implementations must special-case task replies.
 
-### Decision 7: Device capabilities require an explicit inventory
+Task replies must also preserve the logical cloud `agent_id` from the inbound
+request and produce a unique reply envelope `id` per emitted event. Correlation
+belongs in `reply_to` and `causation_id`, not in reused reply ids.
+
+### Decision 8: Device capabilities require an explicit inventory
 
 `include_device_caps` should not remain a no-op. But device capabilities must come from a small explicit registry rather than ad hoc reflection over unrelated runtime internals.
 
@@ -131,9 +159,10 @@ The first implementation can expose a bounded set of device-local capabilities w
 
 The work should be implemented in this order:
 
-1. Upgrade task replies to v1 envelope metadata
+1. Normalize callable-skill metadata for cloud and local sources
 2. Extend capability descriptors with routing fields
-3. Add a callable-skill metadata model for cloud and local skills
+3. Upgrade task replies to v1 envelope metadata, logical `agent_id`
+   preservation, and unique per-event ids
 4. Implement `tool.execute` callable skill dispatch
 5. Implement `include_device_caps`
 6. Add remaining control/lifecycle surfaces:

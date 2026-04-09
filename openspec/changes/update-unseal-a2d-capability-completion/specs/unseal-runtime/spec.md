@@ -46,6 +46,30 @@ explicit callable skill boundary.
 - **AND** emits `tool.accepted`
 - **AND** emits terminal `tool.result`
 
+#### Scenario: Callable skill without explicit invoke name gets default namespaced route
+
+- **GIVEN** a skill is marked direct-callable
+- **AND** the skill does not provide an explicit invocation name
+- **WHEN** the device exposes that capability
+- **THEN** the descriptor includes a stable default `invoke_name`
+- **AND** the default name is `skill:<skill-id>`
+
+#### Scenario: Local skill callable metadata comes from manifest or frontmatter
+
+- **GIVEN** a local skill directory includes callable A2D metadata in `SKILL.toml`,
+  `skill.json`, or `SKILL.md` frontmatter
+- **WHEN** the device builds local skill capability descriptors
+- **THEN** it uses that metadata to decide whether the skill is
+  discovery-only or direct-callable
+
+#### Scenario: Cloud skill callable metadata comes from skill record metadata
+
+- **GIVEN** a cloud skill record contains callable A2D metadata in the skill
+  metadata payload
+- **WHEN** the device builds cloud skill capability descriptors
+- **THEN** it uses that metadata to decide whether the skill is
+  discovery-only or direct-callable
+
 ### Requirement: Task Replies Must Use The V1 A2D Envelope
 
 The system SHALL emit `task.progress` and `task.result` using the same v1 A2D
@@ -64,6 +88,21 @@ envelope model used by other reply messages.
 - **WHEN** the message is serialized
 - **THEN** it includes the v1 reply envelope fields
 - **AND** it is not emitted as a legacy flat payload
+
+#### Scenario: Task replies preserve the logical cloud agent id
+
+- **GIVEN** a `task.execute` request identifies a logical `agent_id`
+- **WHEN** the device emits `task.accepted`, `task.progress`, or `task.result`
+- **THEN** every reply envelope uses that same logical `agent_id`
+- **AND** it does not substitute the sender Matrix user id for the logical
+  agent id
+
+#### Scenario: Repeated task progress updates use unique envelope ids
+
+- **GIVEN** a single task emits more than one `task.progress` update
+- **WHEN** the device serializes those replies
+- **THEN** each emitted reply has its own unique envelope `id`
+- **AND** correlation remains anchored by `reply_to` and `causation_id`
 
 ### Requirement: Device Capability Discovery Must Be Explicit
 

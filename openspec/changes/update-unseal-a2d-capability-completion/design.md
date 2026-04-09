@@ -73,6 +73,30 @@ be stable and namespaced. The recommended form is:
 
 This avoids collisions with ordinary tools such as `shell` or `delegate`.
 
+If callable metadata does not provide an explicit invocation name, the runtime
+must synthesize this default form rather than leaving the callable route
+undefined.
+
+### Decision: Callable Skill Metadata Is Normalized From Source-Specific Inputs
+
+Cloud and local skill catalogs do not expose identical raw metadata today, so
+the runtime must normalize them into one routing model before discovery or
+execution.
+
+The normalized callable-skill view must answer:
+
+- whether the skill is direct-callable
+- whether the skill still requires the local agent runtime
+- which stable `invoke_name` should be used
+
+Metadata sources are:
+
+- local skills: `SKILL.toml`, `skill.json`, or `SKILL.md` frontmatter
+- cloud skills: structured metadata attached to the skill record payload
+
+If direct-callable metadata is absent, the safe default remains
+discovery-only routing through `task.execute`.
+
 ### Decision: Callable Skill Execution Is A Runtime-Mediated Boundary
 
 Skills are not native `Tool` vtable implementations today. They are higher
@@ -97,6 +121,11 @@ The reply model is inconsistent if:
 
 This change moves task replies onto the same v1 envelope model.
 
+Task replies must also preserve the logical cloud `agent_id` from the inbound
+request and generate a unique reply envelope `id` for each emitted
+`task.progress` or `task.result` event. Correlation belongs in `reply_to` and
+`causation_id`, not in reused reply ids.
+
 ### Decision: Device Capabilities Use An Explicit Inventory
 
 `include_device_caps` must not be an inert flag.
@@ -110,25 +139,29 @@ rather than reflecting arbitrary internal state.
   `tool.execute`, so the runtime must keep direct tool lookup and callable
   skill lookup clearly separated
 - Cloud/local skill metadata may not yet encode callable routing consistently,
-  so the first version must default to discovery-only unless callable metadata
-  is explicit
+  so normalization must default to discovery-only unless callable metadata is
+  explicit
 - Task cancellation may initially require a deterministic rejection or a best-
   effort path before full runtime cancellation support exists
+- Reply correlation bugs become more visible once task replies move onto v1
+  metadata, so tests must assert both logical `agent_id` preservation and
+  unique per-event reply ids
 
 ## Migration Plan
 
 1. Standardize callable skill routing in the shared A2D protocol
-2. Add capability routing metadata to `nullclaw`
-3. Upgrade task replies to v1 envelopes
-4. Add callable skill metadata and runtime-mediated execution
-5. Implement explicit device capability inventory
-6. Implement or deterministically reject the remaining declared lifecycle
+2. Normalize cloud and local callable-skill metadata into one routing model
+3. Add capability routing metadata to `nullclaw`
+4. Upgrade task replies to v1 envelopes with logical `agent_id` preservation
+   and unique per-event ids
+5. Add callable skill runtime-mediated execution behind `tool.execute`
+6. Implement explicit device capability inventory
+7. Implement or deterministically reject the remaining declared lifecycle
    surfaces
 
 ## Open Questions
 
 - Which concrete device-local capabilities should be included in the first
   explicit `include_device_caps` inventory
-- Whether callable skill metadata should come entirely from manifest metadata
-  for local skills or whether some callable skills should be hard-coded in the
-  first version
+- Whether callable skill metadata should be exposed uniformly in the enhanced
+  `unseal_skill_discovery` payload or remain a capability-only contract
