@@ -599,7 +599,7 @@ pub const MatrixStore = struct {
         return error.StepFailed;
     }
 
-fn queryHasRow(self: *MatrixStore, sql: []const u8) !bool {
+fn queryHasRow(self: *MatrixStore, sql: [*:0]const u8) !bool {
     var stmt: ?*c.sqlite3_stmt = null;
     const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
     if (rc != c.SQLITE_OK) return error.PrepareFailed;
@@ -611,7 +611,7 @@ fn queryHasRow(self: *MatrixStore, sql: []const u8) !bool {
     return error.StepFailed;
 }
 
-fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
+fn queryCount(self: *MatrixStore, sql: [*:0]const u8) !u32 {
     var stmt: ?*c.sqlite3_stmt = null;
     const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
     if (rc != c.SQLITE_OK) return error.PrepareFailed;
