@@ -71,7 +71,6 @@ pub const Command = union(enum) {
 };
 
 pub const RepairCommand = union(enum) {
-    retry_pending_a2d,
     refresh_device_keys,
     request_room_key,
     export_keys,
@@ -139,11 +138,6 @@ pub fn parseCli(allocator: std.mem.Allocator, args: []const []const u8) !ParsedC
     if (std.mem.eql(u8, cmd, "repair")) {
         if (args.len < 2) return error.InvalidArguments;
         const repair_cmd = args[1];
-        if (std.mem.eql(u8, repair_cmd, "retry-pending-a2d")) {
-            const parsed = parseOutputModeArgs(args[2..]);
-            if (parsed.args.len != 0) return error.InvalidArguments;
-            return .{ .command = .{ .repair = .retry_pending_a2d }, .output_mode = parsed.output_mode };
-        }
         if (std.mem.eql(u8, repair_cmd, "refresh-device-keys")) {
             const parsed = parseOutputModeArgs(args[2..]);
             if (parsed.args.len != 0) return error.InvalidArguments;
@@ -670,7 +664,6 @@ fn collectRefreshDeviceKeyTargets(
 
 fn repairCommandName(repair: RepairCommand) []const u8 {
     return switch (repair) {
-        .retry_pending_a2d => "retry-pending-a2d",
         .refresh_device_keys => "refresh-device-keys",
         .request_room_key => "request-room-key",
         .export_keys => "export-keys",
@@ -1144,10 +1137,6 @@ fn runRepairCommand(
     mode: ops_render_mod.OutputMode,
 ) !void {
     switch (repair) {
-        .retry_pending_a2d => {
-            try renderRepairNotSupported(stdout, stderr, repair, mode, "pending A2D dispatches are in-memory daemon state");
-            return error.NotSupported;
-        },
         .export_keys => {
             var store = try openStoreForCredentials(allocator, creds_path);
             defer store.close();
@@ -1320,20 +1309,46 @@ fn runRepairCommand(
             var saw_failure: bool = false;
             var success_count: u32 = 0;
             var failure_count: u32 = 0;
-            for (targets) |target_user_id| {
+            const REFRESH_DEVICE_KEYS_BATCH_SIZE: usize = 64;
+            var start: usize = 0;
+            while (start < targets.len) {
+                const end = @min(start + REFRESH_DEVICE_KEYS_BATCH_SIZE, targets.len);
+                const batch = targets[start..end];
                 attempted = true;
-                key_manager.refreshDeviceKeysForUser(allocator, target_user_id) catch |err| {
+                key_manager.refreshDeviceKeysForUsers(allocator, batch) catch |err| {
+                    if (batch.len > 1) {
+                        for (batch) |target_user_id| {
+                            key_manager.refreshDeviceKeysForUser(allocator, target_user_id) catch |single_err| {
+                                saw_failure = true;
+                                failure_count += 1;
+                                if (first_error == null) first_error = single_err;
+                                store.recordDeviceKeyRefreshFailure(
+                                    target_user_id,
+                                    @errorName(single_err),
+                                    "repair refresh-device-keys failed",
+                                ) catch {};
+                                continue;
+                            };
+                            success_count += 1;
+                        }
+                        start = end;
+                        continue;
+                    }
                     saw_failure = true;
-                    failure_count += 1;
+                    failure_count += @as(u32, @intCast(batch.len));
                     if (first_error == null) first_error = err;
-                    store.recordDeviceKeyRefreshFailure(
-                        target_user_id,
-                        @errorName(err),
-                        "repair refresh-device-keys failed",
-                    ) catch {};
+                    for (batch) |target_user_id| {
+                        store.recordDeviceKeyRefreshFailure(
+                            target_user_id,
+                            @errorName(err),
+                            "repair refresh-device-keys failed",
+                        ) catch {};
+                    }
+                    start = end;
                     continue;
                 };
-                success_count += 1;
+                success_count += @as(u32, @intCast(batch.len));
+                start = end;
             }
 
             if (attempted and !saw_failure) {
@@ -1587,7 +1602,6 @@ pub fn printUsage(writer: anytype) !void {
         \\  repair import-keys <bundle-json-or-path> restores a bounded local recovery bundle and updates local recovery state
         \\  repair restore-secret-storage --recovery-key-file <path> restores cross-signing state from secret storage when available and may be partial
         \\  repair reset-olm-session and repair rotate-outbound-session are idempotent and may no-op if nothing matches
-        \\  unseal ops repair retry-pending-a2d [--json]
         \\  unseal ops repair refresh-device-keys [--json]
         \\  unseal ops repair request-room-key [--json]
         \\  unseal ops repair export-keys [--json]
@@ -1969,9 +1983,13 @@ fn repairQueryKeysTransport(
     }
 
     const body = req.body orelse return error.MissingRequestBody;
-    const response = if (std.mem.indexOf(u8, body, "@alice:example.com") != null)
+    const has_alice = std.mem.indexOf(u8, body, "@alice:example.com") != null;
+    const has_bob = std.mem.indexOf(u8, body, "@bob:example.com") != null;
+    const response = if (has_alice and has_bob)
+        "{\"device_keys\":{\"@alice:example.com\":{\"CURRENT\":{\"user_id\":\"@alice:example.com\",\"device_id\":\"CURRENT\",\"keys\":{\"curve25519:CURRENT\":\"curve-current\",\"ed25519:CURRENT\":\"sign-current\"}}},\"@bob:example.com\":{\"BOBDEV\":{\"user_id\":\"@bob:example.com\",\"device_id\":\"BOBDEV\",\"keys\":{\"curve25519:BOBDEV\":\"curve-bob\",\"ed25519:BOBDEV\":\"sign-bob\"}}}}}"
+    else if (has_alice)
         "{\"device_keys\":{\"@alice:example.com\":{\"CURRENT\":{\"user_id\":\"@alice:example.com\",\"device_id\":\"CURRENT\",\"keys\":{\"curve25519:CURRENT\":\"curve-current\",\"ed25519:CURRENT\":\"sign-current\"}}}}}"
-    else if (std.mem.indexOf(u8, body, "@bob:example.com") != null)
+    else if (has_bob)
         "{\"device_keys\":{\"@bob:example.com\":{\"BOBDEV\":{\"user_id\":\"@bob:example.com\",\"device_id\":\"BOBDEV\",\"keys\":{\"curve25519:BOBDEV\":\"curve-bob\",\"ed25519:BOBDEV\":\"sign-bob\"}}}}}"
     else
         return error.UnexpectedUser;
@@ -2231,44 +2249,8 @@ test "parseCli parses repair commands" {
     try std.testing.expectEqual(ops_render_mod.OutputMode.json, import_keys.output_mode);
 }
 
-test "repair retry-pending-a2d reports not supported explicitly" {
-    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stdout_buf.deinit(std.testing.allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stderr_buf.deinit(std.testing.allocator);
-
-    try std.testing.expectError(
-        error.NotSupported,
-        run(
-            std.testing.allocator,
-            &.{ "repair", "retry-pending-a2d" },
-            stdout_buf.writer(std.testing.allocator),
-            stderr_buf.writer(std.testing.allocator),
-        ),
-    );
-    try std.testing.expect(std.mem.containsAtLeast(u8, stderr_buf.items, 1, "repair\tretry-pending-a2d\tnot-supported"));
-    try std.testing.expectEqual(@as(usize, 0), stdout_buf.items.len);
-}
-
-test "repair retry-pending-a2d reports not supported in json mode" {
-    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stdout_buf.deinit(std.testing.allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stderr_buf.deinit(std.testing.allocator);
-
-    try std.testing.expectError(
-        error.NotSupported,
-        run(
-            std.testing.allocator,
-            &.{ "repair", "retry-pending-a2d", "--json" },
-            stdout_buf.writer(std.testing.allocator),
-            stderr_buf.writer(std.testing.allocator),
-        ),
-    );
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "\"repair\":\"retry-pending-a2d\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "\"status\":\"not-supported\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "\"reason\":"));
-    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+test "parseCli rejects unsupported retry-pending-a2d repair command" {
+    try std.testing.expectError(error.UnknownCommand, parseCli(std.testing.allocator, &.{ "repair", "retry-pending-a2d" }));
 }
 
 test "repair request-room-key sends one bounded Matrix request" {
@@ -3484,6 +3466,7 @@ test "ops bare command prints grouped help" {
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair import-keys <bundle-json-or-path> restores a bounded local recovery bundle and updates local recovery state"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair restore-secret-storage --recovery-key-file <path> restores cross-signing state from secret storage when available and may be partial"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair reset-olm-session and repair rotate-outbound-session are idempotent and may no-op if nothing matches"));
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "retry-pending-a2d") == null);
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair refresh-device-keys [--json]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair export-keys [--json]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair import-keys <bundle-json-or-path> [--json]"));

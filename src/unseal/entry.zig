@@ -134,6 +134,7 @@ fn ensureLoggedIn(
     homeserver: []const u8,
     creds_path: []const u8,
     debug_verify: bool,
+    quiet: bool,
 ) !LoginResult {
     if (try unseal_setup.loadCredentials(allocator, creds_path)) |existing| {
         var creds = existing;
@@ -155,17 +156,21 @@ fn ensureLoggedIn(
             }
         }
 
-        var buf: [512]u8 = undefined;
-        var bw = testStdoutFile().writer(&buf);
-        bw.interface.print("Logged in as {s} on {s}\n", .{ creds.user_id, creds.homeserver }) catch {};
-        bw.interface.flush() catch {};
+        if (!quiet) {
+            var buf: [512]u8 = undefined;
+            var bw = testStdoutFile().writer(&buf);
+            bw.interface.print("Logged in as {s} on {s}\n", .{ creds.user_id, creds.homeserver }) catch {};
+            bw.interface.flush() catch {};
+        }
         return .{ .creds = creds, .fresh_login = false };
     }
 
     var bw_buf: [256]u8 = undefined;
     var bw = testStdoutFile().writer(&bw_buf);
-    try bw.interface.print("No credentials found. Starting login to {s}...\n", .{homeserver});
-    try bw.interface.flush();
+    if (!quiet) {
+        try bw.interface.print("No credentials found. Starting login to {s}...\n", .{homeserver});
+        try bw.interface.flush();
+    }
 
     const new_creds = unseal_setup.runMasSetup(allocator, .{
         .homeserver = homeserver,
@@ -178,10 +183,45 @@ fn ensureLoggedIn(
         std.process.exit(1);
     };
 
-    try bw.interface.print("Login successful! Logged in as {s}\n", .{new_creds.user_id});
-    try bw.interface.print("Credentials saved to {s}\n", .{creds_path});
-    try bw.interface.flush();
+    if (!quiet) {
+        try bw.interface.print("Login successful! Logged in as {s}\n", .{new_creds.user_id});
+        try bw.interface.print("Credentials saved to {s}\n", .{creds_path});
+        try bw.interface.flush();
+    }
     return .{ .creds = new_creds, .fresh_login = true };
+}
+
+fn subcommandRequiresLogin(subcmd: []const u8, subargs: []const []const u8) bool {
+    if (std.mem.eql(u8, subcmd, "ops")) {
+        if (subargs.len == 0) return false;
+        const first = subargs[0];
+        return !std.mem.eql(u8, first, "help") and
+            !std.mem.eql(u8, first, "--help") and
+            !std.mem.eql(u8, first, "-h");
+    }
+    if (std.mem.eql(u8, subcmd, "chat")) {
+        if (subargs.len == 0) return false;
+        for (subargs) |arg| {
+            if (std.mem.eql(u8, arg, "help") or std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+fn ensureSubcommandLogin(allocator: std.mem.Allocator, homeserver: []const u8, debug_verify: bool) !void {
+    const creds_path = try credentialsPath(allocator);
+    defer allocator.free(creds_path);
+
+    const dir = std.fs.path.dirname(creds_path) orelse ".";
+    std.fs.cwd().makePath(dir) catch |err| {
+        if (err != error.PathAlreadyExists) return err;
+    };
+
+    var login = try ensureLoggedIn(allocator, homeserver, creds_path, debug_verify, true);
+    defer login.deinit(allocator);
 }
 
 fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
@@ -199,7 +239,7 @@ fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
         }
     };
 
-    var login = try ensureLoggedIn(allocator, homeserver, creds_path, debug_verify);
+    var login = try ensureLoggedIn(allocator, homeserver, creds_path, debug_verify, false);
     defer login.deinit(allocator);
 
     var runtime = try unseal_runtime.IngressRuntime.initFromLogin(
@@ -278,8 +318,16 @@ fn runWithArgs(
             if (std.mem.eql(u8, arg, "--unseal-verify-debug")) continue;
             if (std.mem.eql(u8, arg, "chat")) break;
         }
-        chat.run(allocator, if (chat_index + 1 < args.len) args[chat_index + 1 ..] else &.{}, stdout, stderr) catch |err| {
+        const chat_args = if (chat_index + 1 < args.len) args[chat_index + 1 ..] else &.{};
+        if (subcommandRequiresLogin(subcmd, chat_args)) {
+            const homeserver = try resolveHomeserver(allocator);
+            defer allocator.free(homeserver);
+            try ensureSubcommandLogin(allocator, homeserver, options.debug_verify);
+        }
+        chat.run(allocator, chat_args, stdout, stderr) catch |err| {
             try stderr.print("error: {s}\n", .{@errorName(err)});
+            flushIfSupported(stdout);
+            flushIfSupported(stderr);
             std.process.exit(1);
         };
     } else if (std.mem.eql(u8, subcmd, "ops")) {
@@ -290,6 +338,11 @@ fn runWithArgs(
             if (std.mem.eql(u8, arg, "ops")) break;
         }
         const ops_args = if (ops_index + 1 < args.len) args[ops_index + 1 ..] else &.{};
+        if (subcommandRequiresLogin(subcmd, ops_args)) {
+            const homeserver = try resolveHomeserver(allocator);
+            defer allocator.free(homeserver);
+            try ensureSubcommandLogin(allocator, homeserver, options.debug_verify);
+        }
         ops.run(allocator, if (ops_index + 1 < args.len) args[ops_index + 1 ..] else &.{}, stdout, stderr) catch |err| {
             flushIfSupported(stdout);
             flushIfSupported(stderr);
@@ -347,6 +400,15 @@ test "parseCliOptions keeps first non-flag argument as subcommand" {
     try std.testing.expect(options.debug_verify);
     try std.testing.expect(options.subcmd != null);
     try std.testing.expectEqualStrings("help", options.subcmd.?);
+}
+
+test "subcommandRequiresLogin gates ops and chat but not help paths" {
+    try std.testing.expect(!subcommandRequiresLogin("ops", &.{}));
+    try std.testing.expect(!subcommandRequiresLogin("ops", &.{"--help"}));
+    try std.testing.expect(subcommandRequiresLogin("ops", &.{ "runtime-status", "--json" }));
+    try std.testing.expect(!subcommandRequiresLogin("chat", &.{}));
+    try std.testing.expect(!subcommandRequiresLogin("chat", &.{"--help"}));
+    try std.testing.expect(subcommandRequiresLogin("chat", &.{ "--agent", "Cloud Agent", "--message", "hello" }));
 }
 
 test "runWithArgs routes ops to grouped help without error" {

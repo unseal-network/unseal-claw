@@ -576,28 +576,51 @@ pub const KeyManager = struct {
     }
 
     pub fn refreshDeviceKeysForUser(self: *KeyManager, allocator: std.mem.Allocator, user_id: []const u8) !void {
-        const query_body = try std.fmt.allocPrint(allocator, "{{{f}:[]}}", .{std.json.fmt(user_id, .{})});
-        defer allocator.free(query_body);
+        const user_ids = [_][]const u8{user_id};
+        try self.refreshDeviceKeysForUsers(allocator, user_ids[0..]);
+    }
 
-        const response_body = try self.client.queryKeys(query_body);
+    pub fn refreshDeviceKeysForUsers(
+        self: *KeyManager,
+        allocator: std.mem.Allocator,
+        user_ids: []const []const u8,
+    ) !void {
+        if (user_ids.len == 0) return;
+
+        var query_body: std.ArrayListUnmanaged(u8) = .empty;
+        defer query_body.deinit(allocator);
+        var writer = query_body.writer(allocator);
+        try writer.writeByte('{');
+        for (user_ids, 0..) |user_id, index| {
+            if (index != 0) try writer.writeByte(',');
+            try writer.print("{f}:[]", .{std.json.fmt(user_id, .{})});
+        }
+        try writer.writeByte('}');
+
+        const response_body = try self.client.queryKeys(query_body.items);
         defer self.allocator.free(response_body);
 
-        const refreshed = try parseQueriedDeviceKeys(allocator, user_id, response_body);
-        defer {
-            for (refreshed) |entry| entry.deinit(allocator);
-            allocator.free(refreshed);
-        }
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, response_body, .{});
+        defer parsed.deinit();
 
-        try self.store.deleteDeviceKeysForUser(user_id);
-        for (refreshed) |entry| {
-            try self.store.saveDeviceKey(
-                user_id,
-                entry.device_id,
-                entry.identity_key,
-                entry.signing_key,
-                entry.keys_json,
-                entry.verified,
-            );
+        for (user_ids) |user_id| {
+            const refreshed = try parseQueriedDeviceKeysFromRoot(allocator, parsed.value.object, user_id);
+            defer {
+                for (refreshed) |entry| entry.deinit(allocator);
+                allocator.free(refreshed);
+            }
+
+            try self.store.deleteDeviceKeysForUser(user_id);
+            for (refreshed) |entry| {
+                try self.store.saveDeviceKey(
+                    user_id,
+                    entry.device_id,
+                    entry.identity_key,
+                    entry.signing_key,
+                    entry.keys_json,
+                    entry.verified,
+                );
+            }
         }
     }
 
@@ -1235,7 +1258,14 @@ fn parseQueriedDeviceKeys(
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, response_body, .{});
     defer parsed.deinit();
 
-    const root = parsed.value.object;
+    return parseQueriedDeviceKeysFromRoot(allocator, parsed.value.object, user_id);
+}
+
+fn parseQueriedDeviceKeysFromRoot(
+    allocator: std.mem.Allocator,
+    root: std.json.ObjectMap,
+    user_id: []const u8,
+) ![]RefreshedDeviceKey {
     const device_keys_value = root.get("device_keys") orelse return KeyManagerError.MissingDeviceKeys;
     if (device_keys_value != .object) return error.ExpectedJsonObject;
 
@@ -2158,6 +2188,44 @@ test "KeyManager.refreshDeviceKeysForUser marks cross signed device as verified 
     const row = (try store.loadDeviceKey(std.testing.allocator, "@alice:hs", "ALICEDEV")).?;
     defer row.deinit(std.testing.allocator);
     try std.testing.expect(row.verified);
+}
+
+test "KeyManager.refreshDeviceKeysForUsers refreshes multiple users from one query" {
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, ":memory:");
+    defer store.close();
+
+    var transport_state = ScriptedTransportState{
+        .allocator = std.testing.allocator,
+        .keys_query_body =
+        \\{"device_keys":{"@alice:hs":{"ALICEDEV":{"user_id":"@alice:hs","device_id":"ALICEDEV","keys":{"curve25519:ALICEDEV":"curve-alice","ed25519:ALICEDEV":"sign-alice"}}},"@bob:hs":{"BOBDEV":{"user_id":"@bob:hs","device_id":"BOBDEV","keys":{"curve25519:BOBDEV":"curve-bob","ed25519:BOBDEV":"sign-bob"}}}}}
+        ,
+    };
+    defer transport_state.deinit();
+    scripted_transport_state = &transport_state;
+    defer scripted_transport_state = null;
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example.com",
+        "tok",
+        "MYDEV",
+        scriptedTransport,
+    );
+    defer client.deinit();
+
+    var km = try KeyManager.init(std.testing.allocator, &store, &client, "MYDEV", "hs");
+    defer km.deinit();
+    try km.loadFromStore();
+
+    try km.refreshDeviceKeysForUsers(std.testing.allocator, &.{ "@alice:hs", "@bob:hs" });
+
+    const alice_row = (try store.loadDeviceKey(std.testing.allocator, "@alice:hs", "ALICEDEV")).?;
+    defer alice_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("curve-alice", alice_row.identity_key);
+
+    const bob_row = (try store.loadDeviceKey(std.testing.allocator, "@bob:hs", "BOBDEV")).?;
+    defer bob_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("curve-bob", bob_row.identity_key);
 }
 
 test "KeyManager.replenishOTK no-ops when signed_curve25519 count is high enough" {

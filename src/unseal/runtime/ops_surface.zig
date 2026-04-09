@@ -197,6 +197,30 @@ pub fn matrixDbPath(
     return std.fs.path.join(allocator, &.{ profile_dir, "matrix.db" });
 }
 
+fn absolutePathExists(path: []const u8) bool {
+    std.fs.accessAbsolute(path, .{}) catch return false;
+    return true;
+}
+
+fn makePathAbsoluteAware(path: []const u8) !void {
+    if (path.len == 0) return;
+    if (std.fs.path.isAbsolute(path)) {
+        if (absolutePathExists(path)) return;
+        const parent = std.fs.path.dirname(path) orelse return;
+        if (!std.mem.eql(u8, parent, path)) try makePathAbsoluteAware(parent);
+        std.fs.makeDirAbsolute(path) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+        return;
+    }
+
+    std.fs.cwd().makePath(path) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+}
+
 fn loadCredentials(allocator: std.mem.Allocator, credentials_path: []const u8) !?credentials_mod.Credentials {
     const raw = std.fs.cwd().readFileAlloc(allocator, credentials_path, 64 * 1024) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -242,8 +266,12 @@ fn openStoreForCredentials(allocator: std.mem.Allocator, creds_path: []const u8)
         creds_path,
     );
     defer allocator.free(db_path);
+    if (std.fs.path.dirname(db_path)) |db_dir| {
+        try makePathAbsoluteAware(db_dir);
+    }
     var store = try store_mod.MatrixStore.open(allocator, db_path);
     errdefer store.close();
+    try store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
     try store.reconcileRecoveryModeState();
     return store;
 }
@@ -459,6 +487,63 @@ test "ops runtime-status parser accepts json flag" {
         else => return error.UnexpectedCommand,
     }
     try std.testing.expectEqual(OutputMode.json, parsed.output_mode);
+}
+
+test "ops runtime-status bootstraps profile store from credentials-only home" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(root);
+    const home_dir = try std.fs.path.join(allocator, &.{ root, "home" });
+    defer allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ config_dir, "credentials.json" });
+    defer allocator.free(creds_path);
+    {
+        const file = try std.fs.cwd().createFile(creds_path, .{});
+        defer file.close();
+        try file.writeAll("{\"homeserver\":\"https://example.com\",\"access_token\":\"token\",\"device_id\":\"DEVICE\",\"user_id\":\"@alice:hs\"}");
+    }
+
+    const previous_home = std.process.getEnvVarOwned(allocator, "HOME") catch null;
+    defer if (previous_home) |value| allocator.free(value);
+    const previous_home_z = if (previous_home) |value| try allocator.dupeZ(u8, value) else null;
+    defer if (previous_home_z) |value| allocator.free(value);
+    const home_dir_z = try allocator.dupeZ(u8, home_dir);
+    defer allocator.free(home_dir_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_dir_z.ptr, 1));
+    defer if (previous_home_z) |value| {
+        _ = c.setenv("HOME", value.ptr, 1);
+    } else {
+        _ = c.unsetenv("HOME");
+    };
+
+    const db_path = try matrixDbPath(allocator, "https://example.com", "@alice:hs", "DEVICE", creds_path);
+    defer allocator.free(db_path);
+    try std.testing.expect(!absolutePathExists(db_path));
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(allocator);
+
+    try run(allocator, &.{ "runtime-status", "--json" }, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    try std.testing.expect(absolutePathExists(db_path));
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, stdout_buf.items, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value == .object);
+    try std.testing.expect(parsed.value.object.get("sync_status") != null);
+    try std.testing.expect(parsed.value.object.get("readiness") != null);
 }
 
 test "ops parser rejects legacy sync-status command name" {
