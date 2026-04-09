@@ -243,6 +243,39 @@ fn buildLeaseMismatchError(
     };
 }
 
+fn buildUnsupportedControlMessageError(
+    allocator: std.mem.Allocator,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    fallback_agent_id: []const u8,
+    unsupported_msgtype: []const u8,
+) !a2d_protocol_mod.ErrorContent {
+    var meta = try buildErrorMeta(allocator, envelope, fallback_agent_id);
+    errdefer meta.deinit(allocator);
+    const message = try std.fmt.allocPrint(
+        allocator,
+        "{s} is not supported yet",
+        .{unsupported_msgtype},
+    );
+    errdefer allocator.free(message);
+    return .{
+        .meta = .{
+            .id = meta.id,
+            .agent_id = meta.agent_id,
+            .lease_id = meta.lease_id,
+            .reply_to = meta.reply_to,
+            .causation_id = meta.causation_id,
+            .ts = meta.ts,
+            .attempt = meta.attempt,
+            .deadline_ms = meta.deadline_ms,
+        },
+        .code = "unsupported_control_message",
+        .message = message,
+        .retryable = false,
+        .related_id = envelope.id,
+        .details_json = null,
+    };
+}
+
 fn buildReplyMeta(
     allocator: std.mem.Allocator,
     prefix: []const u8,
@@ -1069,6 +1102,33 @@ pub const DeviceRuntimeHost = struct {
                 try self.handleContextInvalidate(&envelope, sender_user_id, sender_device_id, now_ms);
                 return;
             },
+            .task_cancel, .tool_cancel, .tool_progress, .tool_output => {
+                var bridge = reply_bridge_mod.ReplyBridge.init(
+                    self.allocator,
+                    @ptrCast(self),
+                    sendReply,
+                    persistRoomEvent,
+                );
+                const unsupported_msgtype = switch (envelope.msgtype) {
+                    .task_cancel => "task.cancel",
+                    .tool_cancel => "tool.cancel",
+                    .tool_progress => "tool.progress",
+                    .tool_output => "tool.output",
+                    else => unreachable,
+                };
+                const error_content = try buildUnsupportedControlMessageError(self.allocator, &envelope, sender_user_id, unsupported_msgtype);
+                defer self.allocator.free(error_content.meta.id);
+                defer self.allocator.free(error_content.meta.agent_id);
+                if (error_content.meta.lease_id) |value| self.allocator.free(value);
+                if (error_content.meta.reply_to) |value| self.allocator.free(value);
+                if (error_content.meta.causation_id) |value| self.allocator.free(value);
+                defer self.allocator.free(error_content.message);
+                try bridge.sendError(.{
+                    .user_id = sender_user_id,
+                    .device_id = sender_device_id,
+                }, error_content);
+                return;
+            },
             else => {},
         }
 
@@ -1430,6 +1490,40 @@ const DeviceHostFixture = struct {
         );
         defer self.allocator.free(context_invalidate_json);
         try self.host.handleVerifiedA2D("@alice:example.com", "device-a", context_invalidate_json, 1_700_000_000_001);
+    }
+
+    fn handleUnsupportedControlMessage(self: *DeviceHostFixture, msgtype: []const u8, request_id: []const u8) !void {
+        self.state.send_to_device_request.deinit();
+        self.state.send_to_device_count = 0;
+        self.state.clearSendToDeviceHistory();
+
+        const message_json = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"v\":1,\"msgtype\":{f},\"id\":{f},\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{{}}}}",
+            .{ std.json.fmt(msgtype, .{}), std.json.fmt(request_id, .{}) },
+        );
+        defer self.allocator.free(message_json);
+        try self.host.handleVerifiedA2D("@alice:example.com", "device-a", message_json, 1_700_000_000_001);
+    }
+
+    fn assertUnsupportedControlMessageError(self: *DeviceHostFixture, expected_code: []const u8, expected_message: []const u8) !void {
+        try testing.expectEqual(@as(usize, 1), self.state.send_to_device_history.items.len);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, self.state.send_to_device_history.items[0], .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        const messages = root.get("messages").?.object;
+        var user_it = messages.iterator();
+        const user_entry = user_it.next() orelse return error.MissingUserEntry;
+        const devices = user_entry.value_ptr.object;
+        var device_it = devices.iterator();
+        const device_entry = device_it.next() orelse return error.MissingDeviceEntry;
+        const payload = device_entry.value_ptr.object;
+        const content = payload.get("content").?.object;
+
+        try testing.expectEqualStrings("error", payload.get("msgtype").?.string);
+        try testing.expectEqualStrings(expected_code, content.get("code").?.string);
+        try testing.expectEqualStrings(expected_message, content.get("message").?.string);
     }
 
     fn activeLeaseCount(self: *DeviceHostFixture) !usize {
@@ -2078,4 +2172,36 @@ test "DeviceRuntimeHost clears accepted replay when execution fails before termi
     );
 
     try testing.expect(fixture.host.message_tracker.lookup("@alice:example.com", "device-a", "agent-a", "req-bad") == null);
+}
+
+test "task.cancel emits explicit error reply" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.handleUnsupportedControlMessage("task.cancel", "req-task-cancel");
+    try fixture.assertUnsupportedControlMessageError("unsupported_control_message", "task.cancel is not supported yet");
+}
+
+test "tool.cancel emits explicit error reply" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.handleUnsupportedControlMessage("tool.cancel", "req-tool-cancel");
+    try fixture.assertUnsupportedControlMessageError("unsupported_control_message", "tool.cancel is not supported yet");
+}
+
+test "tool.progress emits explicit error reply" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.handleUnsupportedControlMessage("tool.progress", "req-tool-progress");
+    try fixture.assertUnsupportedControlMessageError("unsupported_control_message", "tool.progress is not supported yet");
+}
+
+test "tool.output emits explicit error reply" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.handleUnsupportedControlMessage("tool.output", "req-tool-output");
+    try fixture.assertUnsupportedControlMessageError("unsupported_control_message", "tool.output is not supported yet");
 }

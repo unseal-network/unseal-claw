@@ -768,10 +768,13 @@ pub fn build(b: *std.Build) void {
         run_cmd.addArgs(args);
     }
 
+    const test_filter = b.option([]const u8, "test-filter", "Run only tests whose names contain this substring");
+    const test_filters: []const []const u8 = if (test_filter) |value| &[_][]const u8{value} else &.{};
+
     // ---------- tests ----------
     const test_step = b.step("test", "Run all tests");
     if (!is_wasi) {
-        const lib_tests = b.addTest(.{ .root_module = lib_mod.? });
+        const lib_tests = b.addTest(.{ .root_module = lib_mod.?, .filters = test_filters });
         if (sqlite3) |lib| {
             lib_tests.linkLibrary(lib);
         }
@@ -784,7 +787,7 @@ pub fn build(b: *std.Build) void {
             };
         }
 
-        const exe_tests = b.addTest(.{ .root_module = nullclaw_exe.root_module });
+        const exe_tests = b.addTest(.{ .root_module = nullclaw_exe.root_module, .filters = test_filters });
         test_step.dependOn(&b.addRunArtifact(lib_tests).step);
         test_step.dependOn(&b.addRunArtifact(exe_tests).step);
 
@@ -807,7 +810,7 @@ pub fn build(b: *std.Build) void {
                 std.process.exit(1);
             };
         }
-        const tests_tests = b.addTest(.{ .root_module = tests_mod });
+        const tests_tests = b.addTest(.{ .root_module = tests_mod, .filters = test_filters });
         test_step.dependOn(&b.addRunArtifact(tests_tests).step);
 
         if (sqlite3) |lib| {
@@ -825,7 +828,7 @@ pub fn build(b: *std.Build) void {
                 },
             });
             unseal_runtime_read_tests_mod.linkLibrary(lib);
-            const unseal_runtime_read_tests = b.addTest(.{ .root_module = unseal_runtime_read_tests_mod });
+            const unseal_runtime_read_tests = b.addTest(.{ .root_module = unseal_runtime_read_tests_mod, .filters = test_filters });
             test_step.dependOn(&b.addRunArtifact(unseal_runtime_read_tests).step);
 
             const unseal_ops_surface_tests_mod = b.createModule(.{
@@ -837,7 +840,7 @@ pub fn build(b: *std.Build) void {
                 },
             });
             unseal_ops_surface_tests_mod.linkLibrary(lib);
-            const unseal_ops_surface_tests = b.addTest(.{ .root_module = unseal_ops_surface_tests_mod });
+            const unseal_ops_surface_tests = b.addTest(.{ .root_module = unseal_ops_surface_tests_mod, .filters = test_filters });
             test_step.dependOn(&b.addRunArtifact(unseal_ops_surface_tests).step);
         }
     }
