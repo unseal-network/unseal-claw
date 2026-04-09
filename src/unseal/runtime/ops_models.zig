@@ -310,12 +310,14 @@ pub fn buildToDeviceSummary(
 
 pub const RoomStateSummary = struct {
     room_id: []u8,
+    lifecycle_state: []u8,
     event_type: []u8,
     state_key: []u8,
     content_json: []u8,
 
     pub fn deinit(self: RoomStateSummary, allocator: std.mem.Allocator) void {
         allocator.free(self.room_id);
+        allocator.free(self.lifecycle_state);
         allocator.free(self.event_type);
         allocator.free(self.state_key);
         allocator.free(self.content_json);
@@ -324,6 +326,7 @@ pub const RoomStateSummary = struct {
 
 pub const RoomStateSummaryInput = struct {
     room_id: []const u8,
+    lifecycle_state: []const u8,
     event_type: []const u8,
     state_key: []const u8,
     content_json: []const u8,
@@ -335,6 +338,8 @@ pub fn buildRoomStateSummary(
 ) !RoomStateSummary {
     const room_id = try allocator.dupe(u8, input.room_id);
     errdefer allocator.free(room_id);
+    const lifecycle_state = try allocator.dupe(u8, input.lifecycle_state);
+    errdefer allocator.free(lifecycle_state);
     const event_type = try allocator.dupe(u8, input.event_type);
     errdefer allocator.free(event_type);
     const state_key = try allocator.dupe(u8, input.state_key);
@@ -344,6 +349,7 @@ pub fn buildRoomStateSummary(
 
     return .{
         .room_id = room_id,
+        .lifecycle_state = lifecycle_state,
         .event_type = event_type,
         .state_key = state_key,
         .content_json = content_json,
