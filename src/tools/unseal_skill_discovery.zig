@@ -7,6 +7,13 @@ const JsonObjectMap = root.JsonObjectMap;
 pub const SkillCatalogEntry = struct {
     id: []const u8,
     name: []const u8,
+    description: ?[]const u8 = null,
+    direct_callable: bool = false,
+    requires_agent: bool = true,
+    invoke_via: ?[]const u8 = null,
+    invoke_name: ?[]const u8 = null,
+    manifest_version: ?[]const u8 = null,
+    files_manifest_version: ?[]const u8 = null,
     file_hint: ?[]const u8 = null,
 };
 
@@ -76,6 +83,23 @@ pub const UnsealSkillDiscoveryTool = struct {
                 "\"id\":{f},\"name\":{f},\"origin\":{f}",
                 .{ std.json.fmt(skill.id, .{}), std.json.fmt(skill.name, .{}), std.json.fmt(origin, .{}) },
             );
+            if (skill.description) |description| {
+                try writer.print(",\"description\":{f}", .{std.json.fmt(description, .{})});
+            }
+            try writer.print(",\"direct_callable\":{}", .{skill.direct_callable});
+            try writer.print(",\"requires_agent\":{}", .{skill.requires_agent});
+            if (skill.invoke_via) |invoke_via| {
+                try writer.print(",\"invoke_via\":{f}", .{std.json.fmt(invoke_via, .{})});
+            }
+            if (skill.invoke_name) |invoke_name| {
+                try writer.print(",\"invoke_name\":{f}", .{std.json.fmt(invoke_name, .{})});
+            }
+            if (skill.manifest_version) |manifest_version| {
+                try writer.print(",\"manifest_version\":{f}", .{std.json.fmt(manifest_version, .{})});
+            }
+            if (skill.files_manifest_version) |files_manifest_version| {
+                try writer.print(",\"files_manifest_version\":{f}", .{std.json.fmt(files_manifest_version, .{})});
+            }
             if (skill.file_hint) |file_hint| {
                 try writer.print(",\"file_hint\":{f}", .{std.json.fmt(file_hint, .{})});
             }

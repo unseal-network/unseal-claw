@@ -627,6 +627,11 @@ pub const CapabilityDescriptor = struct {
     summary: []const u8,
     direct_callable: bool,
     requires_agent: bool,
+    invoke_via: ?[]const u8 = null,
+    invoke_name: ?[]const u8 = null,
+    skill_id: ?[]const u8 = null,
+    manifest_version: ?[]const u8 = null,
+    files_manifest_version: ?[]const u8 = null,
     parameters_json: ?[]const u8 = null,
 };
 
@@ -688,6 +693,21 @@ fn writeCapabilityDescriptor(writer: anytype, descriptor: CapabilityDescriptor) 
     if (descriptor.parameters_json) |parameters_json| {
         try writer.print(",\"parameters_json\":{f}", .{std.json.fmt(parameters_json, .{})});
     }
+    if (descriptor.invoke_via) |invoke_via| {
+        try writer.print(",\"invoke_via\":{f}", .{std.json.fmt(invoke_via, .{})});
+    }
+    if (descriptor.invoke_name) |invoke_name| {
+        try writer.print(",\"invoke_name\":{f}", .{std.json.fmt(invoke_name, .{})});
+    }
+    if (descriptor.skill_id) |skill_id| {
+        try writer.print(",\"skill_id\":{f}", .{std.json.fmt(skill_id, .{})});
+    }
+    if (descriptor.manifest_version) |manifest_version| {
+        try writer.print(",\"manifest_version\":{f}", .{std.json.fmt(manifest_version, .{})});
+    }
+    if (descriptor.files_manifest_version) |files_manifest_version| {
+        try writer.print(",\"files_manifest_version\":{f}", .{std.json.fmt(files_manifest_version, .{})});
+    }
     try writer.writeAll("}");
 }
 
@@ -744,9 +764,9 @@ pub fn serializeCapabilityDescribeResult(allocator: std.mem.Allocator, content: 
     const writer = buf.writer(allocator);
 
     try writeEnvelopePrefix(writer, "capability.describe.result", content.meta);
-    try writer.writeAll(",\"content\":{\"capability\":");
+    try writer.writeAll(",\"content\":");
     try writeCapabilityDescriptor(writer, content.capability);
-    try writer.writeAll("}}");
+    try writer.writeAll("}");
     return buf.toOwnedSlice(allocator);
 }
 
@@ -767,6 +787,7 @@ pub fn serializeTaskAccepted(allocator: std.mem.Allocator, content: TaskAccepted
     try writeEnvelopePrefix(writer, "task.accepted", content.meta);
     try writer.writeAll(",\"content\":{\"task_id\":");
     try writer.print("{f}", .{std.json.fmt(content.task_id, .{})});
+    try writer.writeAll(",\"state\":\"accepted\"");
     try writer.writeAll("}}");
 
     return buf.toOwnedSlice(allocator);
@@ -780,6 +801,7 @@ pub fn serializeToolAccepted(allocator: std.mem.Allocator, content: ToolAccepted
     try writeEnvelopePrefix(writer, "tool.accepted", content.meta);
     try writer.writeAll(",\"content\":{\"call_id\":");
     try writer.print("{f}", .{std.json.fmt(content.call_id, .{})});
+    try writer.writeAll(",\"state\":\"accepted\"");
     try writer.writeAll("}}");
 
     return buf.toOwnedSlice(allocator);
@@ -855,13 +877,17 @@ pub fn parseContextInvalidateContent(allocator: std.mem.Allocator, json: []const
 pub const TaskResultStatus = enum {
     completed,
     failed,
+    cancelled,
 };
 
 pub const TaskResultContent = struct {
+    meta: MessageMetaView,
     task_id: []const u8,
     status: TaskResultStatus,
-    message: ?[]const u8 = null,
-    err: ?[]const u8 = null,
+    output_text: ?[]const u8 = null,
+    structured_output: ?[]const u8 = null,
+    error_code: ?[]const u8 = null,
+    error_message: ?[]const u8 = null,
 };
 
 pub fn serializeTaskResult(allocator: std.mem.Allocator, content: TaskResultContent) ![]u8 {
@@ -872,17 +898,25 @@ pub fn serializeTaskResult(allocator: std.mem.Allocator, content: TaskResultCont
     const status_str: []const u8 = switch (content.status) {
         .completed => "completed",
         .failed => "failed",
+        .cancelled => "cancelled",
     };
 
-    try writer.print("{{\"msgtype\":\"task.result\",\"content\":{{\"task_id\":{f},\"status\":{f}", .{
+    try writeEnvelopePrefix(writer, "task.result", content.meta);
+    try writer.print(",\"content\":{{\"task_id\":{f},\"status\":{f}", .{
         std.json.fmt(content.task_id, .{}),
         std.json.fmt(status_str, .{}),
     });
-    if (content.message) |message| {
-        try writer.print(",\"message\":{f}", .{std.json.fmt(message, .{})});
+    if (content.output_text) |output_text| {
+        try writer.print(",\"output_text\":{f}", .{std.json.fmt(output_text, .{})});
     }
-    if (content.err) |err| {
-        try writer.print(",\"error\":{f}", .{std.json.fmt(err, .{})});
+    if (content.structured_output) |structured_output| {
+        try writer.print(",\"structured_output\":{f}", .{std.json.fmt(structured_output, .{})});
+    }
+    if (content.error_code) |error_code| {
+        try writer.print(",\"error_code\":{f}", .{std.json.fmt(error_code, .{})});
+    }
+    if (content.error_message) |error_message| {
+        try writer.print(",\"error_message\":{f}", .{std.json.fmt(error_message, .{})});
     }
     try writer.writeAll("}}");
 
@@ -890,16 +924,22 @@ pub fn serializeTaskResult(allocator: std.mem.Allocator, content: TaskResultCont
 }
 
 pub const TaskProgressContent = struct {
+    meta: MessageMetaView,
     task_id: []const u8,
-    status: []const u8,
+    state: []const u8,
     percent: u8,
     message: ?[]const u8 = null,
+    structured_state: ?[]const u8 = null,
+    eta_ms: ?i64 = null,
 };
 
 const VALID_TASK_PROGRESS_STATUSES = [_][]const u8{
+    "queued",
     "pending",
     "running",
+    "blocked",
     "paused",
+    "waiting_input",
     "retrying",
 };
 
@@ -913,22 +953,29 @@ fn isValidTaskProgressStatus(status: []const u8) bool {
 }
 
 pub fn serializeTaskProgress(allocator: std.mem.Allocator, content: TaskProgressContent) ![]u8 {
-    if (!isValidTaskProgressStatus(content.status)) return error.InvalidTaskProgressStatus;
+    if (!isValidTaskProgressStatus(content.state)) return error.InvalidTaskProgressStatus;
     if (content.percent > MAX_TASK_PROGRESS_PERCENT) return error.InvalidTaskProgressPercent;
 
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(allocator);
     const writer = buf.writer(allocator);
 
-    try writer.print("{{\"msgtype\":\"task.progress\",\"content\":{{\"task_id\":{f},\"status\":{f},\"progress\":{{\"percent\":{d}", .{
+    try writeEnvelopePrefix(writer, "task.progress", content.meta);
+    try writer.print(",\"content\":{{\"task_id\":{f},\"state\":{f},\"percent\":{d}", .{
         std.json.fmt(content.task_id, .{}),
-        std.json.fmt(content.status, .{}),
+        std.json.fmt(content.state, .{}),
         content.percent,
     });
     if (content.message) |message| {
         try writer.print(",\"message\":{f}", .{std.json.fmt(message, .{})});
     }
-    try writer.writeAll("}}}");
+    if (content.structured_state) |structured_state| {
+        try writer.print(",\"structured_state\":{f}", .{std.json.fmt(structured_state, .{})});
+    }
+    if (content.eta_ms) |eta_ms| {
+        try writer.print(",\"eta_ms\":{d}", .{eta_ms});
+    }
+    try writer.writeAll("}}");
 
     return buf.toOwnedSlice(allocator);
 }
@@ -1018,6 +1065,115 @@ pub const ParsedEnvelope = struct {
         };
     }
 };
+
+pub const ParsedEnvelopeHeader = struct {
+    version: u32,
+    msgtype: A2DMsgtype,
+    msgtype_raw: []u8,
+    id: ?[]u8,
+    agent_id: ?[]u8,
+    lease_id: ?[]u8,
+    reply_to: ?[]u8,
+    causation_id: ?[]u8,
+    ts: i64,
+    attempt: u32,
+    deadline_ms: ?i64,
+    legacy: bool,
+
+    pub fn deinit(self: *ParsedEnvelopeHeader, allocator: std.mem.Allocator) void {
+        allocator.free(self.msgtype_raw);
+        if (self.id) |value| allocator.free(value);
+        if (self.agent_id) |value| allocator.free(value);
+        if (self.lease_id) |value| allocator.free(value);
+        if (self.reply_to) |value| allocator.free(value);
+        if (self.causation_id) |value| allocator.free(value);
+        self.* = .{
+            .version = 0,
+            .msgtype = .unknown,
+            .msgtype_raw = &.{},
+            .id = null,
+            .agent_id = null,
+            .lease_id = null,
+            .reply_to = null,
+            .causation_id = null,
+            .ts = 0,
+            .attempt = 0,
+            .deadline_ms = null,
+            .legacy = false,
+        };
+    }
+};
+
+pub fn parseEnvelopeHeader(allocator: std.mem.Allocator, content_json: []const u8) !ParsedEnvelopeHeader {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content_json, .{});
+    defer parsed.deinit();
+
+    const obj = switch (parsed.value) {
+        .object => |value| value,
+        else => return error.InvalidA2DEnvelope,
+    };
+
+    const msgtype_raw = getStringField(obj, "msgtype") orelse return error.MissingMsgtype;
+    const msgtype = parseMsgtypeString(msgtype_raw);
+    const owned_msgtype_raw = try allocator.dupe(u8, msgtype_raw);
+    errdefer allocator.free(owned_msgtype_raw);
+
+    const version_value = obj.get("v") orelse obj.get("version");
+    const is_v1 = if (version_value) |value| blk: {
+        const parsed_version = switch (value) {
+            .integer => |integer| integer,
+            .float => return error.InvalidA2DEnvelopeVersion,
+            .string => |string| std.fmt.parseInt(i64, string, 10) catch return error.InvalidA2DEnvelopeVersion,
+            else => return error.InvalidA2DEnvelopeVersion,
+        };
+        if (parsed_version != 1) return error.InvalidA2DEnvelopeVersion;
+        break :blk true;
+    } else false;
+
+    if (is_v1 and obj.get("content") == null) return error.MissingA2DContent;
+
+    const id: ?[]u8 = if (getStringField(obj, "id")) |value|
+        try allocator.dupe(u8, value)
+    else if (is_v1)
+        return error.MissingA2DMessageId
+    else
+        try hashJsonId(allocator, content_json);
+    errdefer if (id) |value| allocator.free(value);
+
+    const agent_id = if (getStringField(obj, "agent_id") orelse getStringField(obj, "agentId")) |value|
+        try allocator.dupe(u8, value)
+    else if (is_v1)
+        return error.MissingA2DAgentId
+    else
+        null;
+    errdefer if (agent_id) |value| allocator.free(value);
+
+    const lease_id = try dupeOptionalString(allocator, getStringField(obj, "lease_id") orelse getStringField(obj, "leaseId"));
+    errdefer if (lease_id) |value| allocator.free(value);
+    const reply_to = try dupeOptionalString(allocator, getStringField(obj, "reply_to") orelse getStringField(obj, "replyTo"));
+    errdefer if (reply_to) |value| allocator.free(value);
+    const causation_id = try dupeOptionalString(allocator, getStringField(obj, "causation_id") orelse getStringField(obj, "causationId"));
+    errdefer if (causation_id) |value| allocator.free(value);
+
+    const ts = try parseOptionalI64Field(obj, "ts") orelse if (is_v1) return error.MissingA2DTimestamp else 0;
+    const attempt = try parseOptionalU32Field(obj, "attempt") orelse if (is_v1) return error.MissingA2DAttempt else 1;
+    const deadline_ms = try parseOptionalI64Field(obj, "deadline_ms") orelse try parseOptionalI64Field(obj, "deadlineMs");
+
+    return .{
+        .version = if (is_v1) 1 else 1,
+        .msgtype = msgtype,
+        .msgtype_raw = owned_msgtype_raw,
+        .id = id,
+        .agent_id = agent_id,
+        .lease_id = lease_id,
+        .reply_to = reply_to,
+        .causation_id = causation_id,
+        .ts = ts,
+        .attempt = attempt,
+        .deadline_ms = deadline_ms,
+        .legacy = !is_v1,
+    };
+}
 
 pub fn parseEnvelope(allocator: std.mem.Allocator, content_json: []const u8) !ParsedEnvelope {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content_json, .{});
@@ -1125,6 +1281,19 @@ test "runtime a2d_protocol still supports legacy flat envelopes" {
     try testing.expectEqualStrings("{\"msgtype\":\"task.execute\",\"prompt\":\"hello\"}", inner);
 }
 
+test "runtime a2d_protocol parses unknown msgtype headers for protocol errors" {
+    const testing = std.testing;
+    var parsed = try parseEnvelopeHeader(testing.allocator,
+        \\{"v":1,"msgtype":"totally.unknown","id":"req-unknown","agent_id":"@agent:hs","ts":1,"attempt":1,"content":{}}
+    );
+    defer parsed.deinit(testing.allocator);
+
+    try testing.expectEqual(A2DMsgtype.unknown, parsed.msgtype);
+    try testing.expectEqualStrings("totally.unknown", parsed.msgtype_raw);
+    try testing.expectEqualStrings("req-unknown", parsed.id.?);
+    try testing.expectEqualStrings("@agent:hs", parsed.agent_id.?);
+}
+
 test "runtime a2d_protocol parses only the top-level envelope msgtype" {
     const testing = std.testing;
     try testing.expectEqual(A2DMsgtype.task_execute, try parseMsgtype(testing.allocator,
@@ -1223,6 +1392,8 @@ test "runtime a2d_protocol serializes capability.list.result v1 envelope" {
                 .summary = "Run shell commands",
                 .direct_callable = true,
                 .requires_agent = false,
+                .invoke_via = "tool.execute",
+                .invoke_name = "shell",
                 .parameters_json = "{\"type\":\"object\"}",
             },
         },
@@ -1237,6 +1408,48 @@ test "runtime a2d_protocol serializes capability.list.result v1 envelope" {
     const capabilities = content.get("capabilities").?.array.items;
     try testing.expectEqual(@as(usize, 1), capabilities.len);
     try testing.expectEqualStrings("shell", capabilities[0].object.get("name").?.string);
+    try testing.expectEqualStrings("tool.execute", capabilities[0].object.get("invoke_via").?.string);
+    try testing.expectEqualStrings("shell", capabilities[0].object.get("invoke_name").?.string);
+}
+
+test "runtime a2d_protocol serializes skill capability routing and version metadata" {
+    const testing = std.testing;
+    const json = try serializeCapabilityDescribeResult(testing.allocator, .{
+        .meta = .{
+            .id = "reply-cap-skill",
+            .agent_id = "@agent:hs",
+            .lease_id = "lease-1",
+            .ts = 1,
+            .attempt = 1,
+            .deadline_ms = null,
+            .reply_to = "req-cap-skill",
+            .causation_id = "cause-1",
+        },
+        .capability = .{
+            .name = "Cloud Docs",
+            .kind = .skill,
+            .summary = "Visible cloud skill available to this device runtime",
+            .direct_callable = false,
+            .requires_agent = true,
+            .invoke_via = "task.execute",
+            .invoke_name = null,
+            .skill_id = "cloud-docs",
+            .manifest_version = "skill_01J",
+            .files_manifest_version = "files_01J",
+            .parameters_json = null,
+        },
+    });
+    defer testing.allocator.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const content = root.get("content").?.object;
+    try testing.expectEqualStrings("Cloud Docs", content.get("name").?.string);
+    try testing.expectEqualStrings("task.execute", content.get("invoke_via").?.string);
+    try testing.expectEqualStrings("cloud-docs", content.get("skill_id").?.string);
+    try testing.expectEqualStrings("skill_01J", content.get("manifest_version").?.string);
+    try testing.expectEqualStrings("files_01J", content.get("files_manifest_version").?.string);
 }
 
 test "runtime a2d_protocol parses context.invalidate content" {
@@ -1392,13 +1605,24 @@ test "parseContextAssignContent rejects malformed soul shape" {
     );
 }
 
-test "serializeTaskResult emits nested task.result payload" {
+test "serializeTaskResult emits v1 task.result envelope" {
     const testing = std.testing;
     const json = try serializeTaskResult(testing.allocator, .{
+        .meta = .{
+            .id = "reply-task-1",
+            .agent_id = "@agent:hs",
+            .lease_id = "lease-1",
+            .reply_to = "req-1",
+            .causation_id = "req-1",
+            .ts = 1,
+            .attempt = 1,
+        },
         .task_id = "task-1",
         .status = .completed,
-        .message = "done",
-        .err = null,
+        .output_text = "done",
+        .structured_output = null,
+        .error_code = null,
+        .error_message = null,
     });
     defer testing.allocator.free(json);
 
@@ -1407,17 +1631,34 @@ test "serializeTaskResult emits nested task.result payload" {
 
     const obj = parsed.value.object;
     try testing.expectEqualStrings("task.result", obj.get("msgtype").?.string);
+    try testing.expectEqual(@as(i64, 1), obj.get("v").?.integer);
+    try testing.expect(obj.get("id") != null);
+    try testing.expect(obj.get("agent_id") != null);
+    try testing.expect(obj.get("reply_to") != null);
+    try testing.expect(obj.get("causation_id") != null);
     const content = obj.get("content").?.object;
     try testing.expectEqualStrings("task-1", content.get("task_id").?.string);
     try testing.expectEqualStrings("completed", content.get("status").?.string);
-    try testing.expectEqualStrings("done", content.get("message").?.string);
+    try testing.expectEqualStrings("done", content.get("output_text").?.string);
+    try testing.expect(content.get("structured_output") == null);
+    try testing.expect(content.get("error_code") == null);
+    try testing.expect(content.get("error_message") == null);
 }
 
-test "serializeTaskProgress emits nested task.progress payload" {
+test "serializeTaskProgress emits v1 task.progress envelope" {
     const testing = std.testing;
     const json = try serializeTaskProgress(testing.allocator, .{
+        .meta = .{
+            .id = "reply-task-2",
+            .agent_id = "@agent:hs",
+            .lease_id = "lease-1",
+            .reply_to = "req-2",
+            .causation_id = "req-2",
+            .ts = 2,
+            .attempt = 1,
+        },
         .task_id = "task-2",
-        .status = "running",
+        .state = "running",
         .percent = 45,
         .message = "halfway",
     });
@@ -1428,19 +1669,30 @@ test "serializeTaskProgress emits nested task.progress payload" {
 
     const obj = parsed.value.object;
     try testing.expectEqualStrings("task.progress", obj.get("msgtype").?.string);
+    try testing.expectEqual(@as(i64, 1), obj.get("v").?.integer);
+    try testing.expect(obj.get("id") != null);
+    try testing.expect(obj.get("agent_id") != null);
+    try testing.expect(obj.get("reply_to") != null);
+    try testing.expect(obj.get("causation_id") != null);
     const content = obj.get("content").?.object;
     try testing.expectEqualStrings("task-2", content.get("task_id").?.string);
-    const progress = content.get("progress").?.object;
-    try testing.expectEqual(@as(i64, 45), progress.get("percent").?.integer);
-    try testing.expectEqualStrings("halfway", progress.get("message").?.string);
+    try testing.expectEqualStrings("running", content.get("state").?.string);
+    try testing.expectEqual(@as(i64, 45), content.get("percent").?.integer);
+    try testing.expectEqualStrings("halfway", content.get("message").?.string);
 }
 
 test "serializeTaskProgress rejects unsupported status values" {
     const testing = std.testing;
     // Regression: outbound task.progress must reject terminal statuses locally.
     try testing.expectError(error.InvalidTaskProgressStatus, serializeTaskProgress(testing.allocator, .{
+        .meta = .{
+            .id = "reply-task-3",
+            .agent_id = "@agent:hs",
+            .ts = 3,
+            .attempt = 1,
+        },
         .task_id = "task-2",
-        .status = "completed",
+        .state = "completed",
         .percent = 45,
         .message = null,
     }));
@@ -1450,8 +1702,14 @@ test "serializeTaskProgress rejects percent above protocol range" {
     const testing = std.testing;
     // Regression: outbound task.progress must not emit percent values above 100.
     try testing.expectError(error.InvalidTaskProgressPercent, serializeTaskProgress(testing.allocator, .{
+        .meta = .{
+            .id = "reply-task-4",
+            .agent_id = "@agent:hs",
+            .ts = 4,
+            .attempt = 1,
+        },
         .task_id = "task-2",
-        .status = "running",
+        .state = "running",
         .percent = 101,
         .message = null,
     }));

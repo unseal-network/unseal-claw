@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const config_paths_mod = @import("../../config_paths.zig");
+const json_miniparse_mod = @import("../../json_miniparse.zig");
 const skills_mod = @import("../../skills.zig");
 const tools_mod = @import("../../tools/root.zig");
 const a2d_entry_mod = @import("a2d_entry.zig");
@@ -139,6 +140,43 @@ fn dupeOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
     return null;
 }
 
+const SkillCapabilityMetadata = struct {
+    direct_callable: bool = false,
+    requires_agent: bool = true,
+    invoke_via: ?[]const u8 = null,
+    invoke_name: ?[]const u8 = null,
+    manifest_version: ?[]const u8 = null,
+    files_manifest_version: ?[]const u8 = null,
+};
+
+fn parseSkillMetadataStringField(metadata_json: ?[]const u8, snake_key: []const u8, camel_key: []const u8) ?[]const u8 {
+    const body = metadata_json orelse return null;
+    return json_miniparse_mod.parseStringField(body, snake_key) orelse
+        json_miniparse_mod.parseStringField(body, camel_key);
+}
+
+fn parseSkillMetadataBoolField(metadata_json: ?[]const u8, snake_key: []const u8, camel_key: []const u8) ?bool {
+    const body = metadata_json orelse return null;
+    return json_miniparse_mod.parseBoolField(body, snake_key) orelse
+        json_miniparse_mod.parseBoolField(body, camel_key);
+}
+
+fn parseSkillCapabilityMetadata(metadata_json: ?[]const u8) SkillCapabilityMetadata {
+    const direct_callable = parseSkillMetadataBoolField(metadata_json, "direct_callable", "directCallable") orelse false;
+    const invoke_name = parseSkillMetadataStringField(metadata_json, "invoke_name", "invokeName");
+    const invoke_via = parseSkillMetadataStringField(metadata_json, "invoke_via", "invokeVia") orelse
+        if (direct_callable) "tool.execute" else "task.execute";
+
+    return .{
+        .direct_callable = direct_callable,
+        .requires_agent = !direct_callable,
+        .invoke_via = invoke_via,
+        .invoke_name = invoke_name,
+        .manifest_version = parseSkillMetadataStringField(metadata_json, "manifest_version", "manifestVersion"),
+        .files_manifest_version = parseSkillMetadataStringField(metadata_json, "files_manifest_version", "filesManifestVersion"),
+    };
+}
+
 fn toTaskResultStatus(success: bool) a2d_protocol_mod.TaskResultStatus {
     return if (success) .completed else .failed;
 }
@@ -154,6 +192,8 @@ fn makeCapabilityDescriptor(tool: tools_mod.Tool) a2d_protocol_mod.CapabilityDes
         .summary = tool.description(),
         .direct_callable = true,
         .requires_agent = false,
+        .invoke_via = "tool.execute",
+        .invoke_name = tool.name(),
         .parameters_json = tool.parametersJson(),
     };
 }
@@ -165,12 +205,17 @@ fn makeSkillCapabilityDescriptor(
     return .{
         .name = entry.name,
         .kind = .skill,
-        .summary = if (std.mem.eql(u8, origin, "cloud"))
+        .summary = entry.description orelse if (std.mem.eql(u8, origin, "cloud"))
             "Visible cloud skill available to this device runtime"
         else
             "Visible local skill available to this device runtime",
-        .direct_callable = false,
-        .requires_agent = true,
+        .direct_callable = entry.direct_callable,
+        .requires_agent = entry.requires_agent,
+        .invoke_via = entry.invoke_via,
+        .invoke_name = entry.invoke_name,
+        .skill_id = entry.id,
+        .manifest_version = entry.manifest_version,
+        .files_manifest_version = entry.files_manifest_version,
         .parameters_json = null,
     };
 }
@@ -193,7 +238,7 @@ fn buildErrorMeta(
     errdefer if (lease_id) |value| allocator.free(value);
     const reply_to = try allocator.dupe(u8, request_id);
     errdefer allocator.free(reply_to);
-    const causation_id = try allocator.dupe(u8, request_id);
+    const causation_id = try allocator.dupe(u8, envelope.causation_id orelse request_id);
     errdefer allocator.free(causation_id);
     return .{
         .id = response_id,
@@ -276,6 +321,99 @@ fn buildUnsupportedControlMessageError(
     };
 }
 
+fn buildErrorMetaFromHeader(
+    allocator: std.mem.Allocator,
+    header: *const a2d_protocol_mod.ParsedEnvelopeHeader,
+    fallback_agent_id: []const u8,
+) !a2d_protocol_mod.MessageMeta {
+    const request_id = header.id orelse return error.MissingA2DMessageId;
+    const response_id = try makeResponseId(allocator, "err", request_id);
+    errdefer allocator.free(response_id);
+    const agent_id = try allocator.dupe(u8, header.agent_id orelse fallback_agent_id);
+    errdefer allocator.free(agent_id);
+    const lease_id = try dupeOptional(allocator, header.lease_id);
+    errdefer if (lease_id) |value| allocator.free(value);
+    const reply_to = try allocator.dupe(u8, request_id);
+    errdefer allocator.free(reply_to);
+    const causation_id = try allocator.dupe(u8, header.causation_id orelse request_id);
+    errdefer allocator.free(causation_id);
+    return .{
+        .id = response_id,
+        .agent_id = agent_id,
+        .lease_id = lease_id,
+        .ts = std.time.milliTimestamp(),
+        .attempt = header.attempt,
+        .deadline_ms = null,
+        .reply_to = reply_to,
+        .causation_id = causation_id,
+    };
+}
+
+fn buildUnsupportedInboundMessageError(
+    allocator: std.mem.Allocator,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    fallback_agent_id: []const u8,
+    unsupported_msgtype: []const u8,
+) !a2d_protocol_mod.ErrorContent {
+    var meta = try buildErrorMeta(allocator, envelope, fallback_agent_id);
+    errdefer meta.deinit(allocator);
+    const message = try std.fmt.allocPrint(
+        allocator,
+        "{s} is not supported at device ingress",
+        .{unsupported_msgtype},
+    );
+    errdefer allocator.free(message);
+    return .{
+        .meta = .{
+            .id = meta.id,
+            .agent_id = meta.agent_id,
+            .lease_id = meta.lease_id,
+            .reply_to = meta.reply_to,
+            .causation_id = meta.causation_id,
+            .ts = meta.ts,
+            .attempt = meta.attempt,
+            .deadline_ms = meta.deadline_ms,
+        },
+        .code = "unsupported_inbound_message",
+        .message = message,
+        .retryable = false,
+        .related_id = envelope.id,
+        .details_json = null,
+    };
+}
+
+fn buildUnsupportedInboundMessageErrorFromHeader(
+    allocator: std.mem.Allocator,
+    header: *const a2d_protocol_mod.ParsedEnvelopeHeader,
+    fallback_agent_id: []const u8,
+) !a2d_protocol_mod.ErrorContent {
+    var meta = try buildErrorMetaFromHeader(allocator, header, fallback_agent_id);
+    errdefer meta.deinit(allocator);
+    const message = try std.fmt.allocPrint(
+        allocator,
+        "{s} is not supported at device ingress",
+        .{header.msgtype_raw},
+    );
+    errdefer allocator.free(message);
+    return .{
+        .meta = .{
+            .id = meta.id,
+            .agent_id = meta.agent_id,
+            .lease_id = meta.lease_id,
+            .reply_to = meta.reply_to,
+            .causation_id = meta.causation_id,
+            .ts = meta.ts,
+            .attempt = meta.attempt,
+            .deadline_ms = meta.deadline_ms,
+        },
+        .code = "unsupported_inbound_message",
+        .message = message,
+        .retryable = false,
+        .related_id = header.id,
+        .details_json = null,
+    };
+}
+
 fn buildReplyMeta(
     allocator: std.mem.Allocator,
     prefix: []const u8,
@@ -291,7 +429,7 @@ fn buildReplyMeta(
     errdefer if (lease_id) |value| allocator.free(value);
     const reply_to = try allocator.dupe(u8, request_id);
     errdefer allocator.free(reply_to);
-    const causation_id = try allocator.dupe(u8, request_id);
+    const causation_id = try allocator.dupe(u8, envelope.causation_id orelse request_id);
     errdefer allocator.free(causation_id);
     return .{
         .id = response_id,
@@ -326,10 +464,20 @@ fn buildMemoryAwarePrompt(
     return buffer.toOwnedSlice(allocator);
 }
 
-fn toBorrowedSkillEntry(record: skill_client_mod.SkillRecord) tools_mod.unseal_skill_discovery.SkillCatalogEntry {
+fn toBorrowedSkillEntry(
+    record: skill_client_mod.SkillRecord,
+) tools_mod.unseal_skill_discovery.SkillCatalogEntry {
+    const metadata = parseSkillCapabilityMetadata(record.metadata_json);
     return .{
-        .id = record.id,
+        .id = if (record.original_skill_id) |value| value else record.id,
         .name = record.name,
+        .description = record.description,
+        .direct_callable = metadata.direct_callable,
+        .requires_agent = metadata.requires_agent,
+        .invoke_via = metadata.invoke_via,
+        .invoke_name = metadata.invoke_name,
+        .manifest_version = metadata.manifest_version,
+        .files_manifest_version = metadata.files_manifest_version,
         .file_hint = if (record.s3_keys) |values| if (values.len > 0) values[0] else null else null,
     };
 }
@@ -342,9 +490,30 @@ fn cloneSkillEntry(
     errdefer allocator.free(id);
     const name = try allocator.dupe(u8, entry.name);
     errdefer allocator.free(name);
+    const description = if (entry.description) |value| try allocator.dupe(u8, value) else null;
+    errdefer if (description) |value| allocator.free(value);
+    const invoke_via = if (entry.invoke_via) |value| try allocator.dupe(u8, value) else null;
+    errdefer if (invoke_via) |value| allocator.free(value);
+    const invoke_name = if (entry.invoke_name) |value| try allocator.dupe(u8, value) else null;
+    errdefer if (invoke_name) |value| allocator.free(value);
+    const manifest_version = if (entry.manifest_version) |value| try allocator.dupe(u8, value) else null;
+    errdefer if (manifest_version) |value| allocator.free(value);
+    const files_manifest_version = if (entry.files_manifest_version) |value| try allocator.dupe(u8, value) else null;
+    errdefer if (files_manifest_version) |value| allocator.free(value);
     const file_hint = if (entry.file_hint) |value| try allocator.dupe(u8, value) else null;
     errdefer if (file_hint) |value| allocator.free(value);
-    return .{ .id = id, .name = name, .file_hint = file_hint };
+    return .{
+        .id = id,
+        .name = name,
+        .description = description,
+        .direct_callable = entry.direct_callable,
+        .requires_agent = entry.requires_agent,
+        .invoke_via = invoke_via,
+        .invoke_name = invoke_name,
+        .manifest_version = manifest_version,
+        .files_manifest_version = files_manifest_version,
+        .file_hint = file_hint,
+    };
 }
 
 fn freeSkillEntries(
@@ -354,6 +523,11 @@ fn freeSkillEntries(
     for (entries) |entry| {
         allocator.free(entry.id);
         allocator.free(entry.name);
+        if (entry.description) |value| allocator.free(value);
+        if (entry.invoke_via) |value| allocator.free(value);
+        if (entry.invoke_name) |value| allocator.free(value);
+        if (entry.manifest_version) |value| allocator.free(value);
+        if (entry.files_manifest_version) |value| allocator.free(value);
         if (entry.file_hint) |value| allocator.free(value);
     }
     allocator.free(entries);
@@ -617,6 +791,13 @@ pub const DeviceRuntimeHost = struct {
             entries[index] = try cloneSkillEntry(self.allocator, .{
                 .id = skill.name,
                 .name = skill.name,
+                .description = if (skill.description.len > 0) skill.description else null,
+                .direct_callable = false,
+                .requires_agent = true,
+                .invoke_via = "task.execute",
+                .invoke_name = null,
+                .manifest_version = if (skill.version.len > 0) skill.version else null,
+                .files_manifest_version = null,
                 .file_hint = if (skill.path.len > 0) skill.path else null,
             });
             initialized += 1;
@@ -646,6 +827,7 @@ pub const DeviceRuntimeHost = struct {
 
     fn executeTask(
         self: *DeviceRuntimeHost,
+        envelope: *const a2d_protocol_mod.ParsedEnvelope,
         execution: *const a2d_entry_mod.ExecutionOutcome,
         tracker_agent_id: ?[]const u8,
         tracker_message_id: ?[]const u8,
@@ -683,11 +865,25 @@ pub const DeviceRuntimeHost = struct {
             sendReply,
             persistRoomEvent,
         );
+        var meta = try buildReplyMeta(self.allocator, "task-result", envelope, execution.execution_request.sender_user_id);
+        defer meta.deinit(self.allocator);
         const reply_content: a2d_protocol_mod.TaskResultContent = .{
+            .meta = .{
+                .id = meta.id,
+                .agent_id = meta.agent_id,
+                .lease_id = meta.lease_id,
+                .reply_to = meta.reply_to,
+                .causation_id = meta.causation_id,
+                .ts = meta.ts,
+                .attempt = meta.attempt,
+                .deadline_ms = meta.deadline_ms,
+            },
             .task_id = task_id,
             .status = .completed,
-            .message = result.assistant_output,
-            .err = null,
+            .output_text = result.assistant_output,
+            .structured_output = null,
+            .error_code = null,
+            .error_message = null,
         };
         try bridge.sendTaskResult(reply_target, reply_content);
         if (tracker_agent_id) |agent_id| {
@@ -725,6 +921,10 @@ pub const DeviceRuntimeHost = struct {
         );
         const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{
             .unseal_reply_bridge = &bridge,
+            .unseal_reply_agent_id = execution.execution_request.agent_id,
+            .unseal_reply_lease_id = envelope.lease_id,
+            .unseal_reply_reply_to = envelope.id orelse execution.execution_request.payload.tool_call.call_id orelse execution.execution_request.payload.tool_call.tool_name,
+            .unseal_reply_causation_id = envelope.causation_id orelse envelope.id orelse execution.execution_request.payload.tool_call.call_id orelse execution.execution_request.payload.tool_call.tool_name,
             .unseal_cloud_skills = cloud_skills,
             .unseal_local_skills = local_skills,
         });
@@ -1086,7 +1286,32 @@ pub const DeviceRuntimeHost = struct {
         content_json: []const u8,
         now_ms: i64,
     ) !void {
-        var envelope = try a2d_protocol_mod.parseEnvelope(self.allocator, content_json);
+        var envelope = a2d_protocol_mod.parseEnvelope(self.allocator, content_json) catch |err| switch (err) {
+            error.UnsupportedA2DMsgtype => {
+                var header = try a2d_protocol_mod.parseEnvelopeHeader(self.allocator, content_json);
+                defer header.deinit(self.allocator);
+
+                var bridge = reply_bridge_mod.ReplyBridge.init(
+                    self.allocator,
+                    @ptrCast(self),
+                    sendReply,
+                    persistRoomEvent,
+                );
+                const error_content = try buildUnsupportedInboundMessageErrorFromHeader(self.allocator, &header, sender_user_id);
+                defer self.allocator.free(error_content.meta.id);
+                defer self.allocator.free(error_content.meta.agent_id);
+                if (error_content.meta.lease_id) |value| self.allocator.free(value);
+                if (error_content.meta.reply_to) |value| self.allocator.free(value);
+                if (error_content.meta.causation_id) |value| self.allocator.free(value);
+                defer self.allocator.free(error_content.message);
+                try bridge.sendError(.{
+                    .user_id = sender_user_id,
+                    .device_id = sender_device_id,
+                }, error_content);
+                return;
+            },
+            else => return err,
+        };
         defer envelope.deinit(self.allocator);
 
         switch (envelope.msgtype) {
@@ -1100,6 +1325,49 @@ pub const DeviceRuntimeHost = struct {
             },
             .context_invalidate => {
                 try self.handleContextInvalidate(&envelope, sender_user_id, sender_device_id, now_ms);
+                return;
+            },
+            .context_request,
+            .task_accepted,
+            .task_progress,
+            .task_result,
+            .tool_accepted,
+            .tool_result,
+            .capability_list_result,
+            .capability_describe_result,
+            .@"error",
+            .task_forward,
+            => {
+                var bridge = reply_bridge_mod.ReplyBridge.init(
+                    self.allocator,
+                    @ptrCast(self),
+                    sendReply,
+                    persistRoomEvent,
+                );
+                const unsupported_msgtype = switch (envelope.msgtype) {
+                    .context_request => "context.request",
+                    .task_accepted => "task.accepted",
+                    .tool_accepted => "tool.accepted",
+                    .task_result => "task.result",
+                    .tool_result => "tool.result",
+                    .capability_list_result => "capability.list.result",
+                    .capability_describe_result => "capability.describe.result",
+                    .@"error" => "error",
+                    .task_forward => "task.forward",
+                    .task_progress => "task.progress",
+                    else => unreachable,
+                };
+                const error_content = try buildUnsupportedInboundMessageError(self.allocator, &envelope, sender_user_id, unsupported_msgtype);
+                defer self.allocator.free(error_content.meta.id);
+                defer self.allocator.free(error_content.meta.agent_id);
+                if (error_content.meta.lease_id) |value| self.allocator.free(value);
+                if (error_content.meta.reply_to) |value| self.allocator.free(value);
+                if (error_content.meta.causation_id) |value| self.allocator.free(value);
+                defer self.allocator.free(error_content.message);
+                try bridge.sendError(.{
+                    .user_id = sender_user_id,
+                    .device_id = sender_device_id,
+                }, error_content);
                 return;
             },
             .task_cancel, .tool_cancel, .tool_progress, .tool_output => {
@@ -1244,7 +1512,7 @@ pub const DeviceRuntimeHost = struct {
                 try self.sendContextRequest(value.sender_user_id, value.sender_device_id, value.reason);
             },
             .execution_ready => |execution| switch (execution.execution_request.mode) {
-                .conversational_turn => try self.executeTask(&execution, envelope.agent_id, envelope.id),
+                .conversational_turn => try self.executeTask(&envelope, &execution, envelope.agent_id, envelope.id),
                 .tool_call => try self.executeTool(&envelope, &execution, envelope.agent_id, envelope.id),
             },
         }
@@ -1506,6 +1774,13 @@ const DeviceHostFixture = struct {
         try self.host.handleVerifiedA2D("@alice:example.com", "device-a", message_json, 1_700_000_000_001);
     }
 
+    fn handleMessage(self: *DeviceHostFixture, message_json: []const u8) !void {
+        self.state.send_to_device_request.deinit();
+        self.state.send_to_device_count = 0;
+        self.state.clearSendToDeviceHistory();
+        try self.host.handleVerifiedA2D("@alice:example.com", "device-a", message_json, 1_700_000_000_001);
+    }
+
     fn assertUnsupportedControlMessageError(self: *DeviceHostFixture, expected_code: []const u8, expected_message: []const u8) !void {
         try testing.expectEqual(@as(usize, 1), self.state.send_to_device_history.items.len);
 
@@ -1524,6 +1799,10 @@ const DeviceHostFixture = struct {
         try testing.expectEqualStrings("error", payload.get("msgtype").?.string);
         try testing.expectEqualStrings(expected_code, content.get("code").?.string);
         try testing.expectEqualStrings(expected_message, content.get("message").?.string);
+    }
+
+    fn assertLatestProtocolError(self: *DeviceHostFixture, expected_code: []const u8, expected_message: []const u8) !void {
+        try self.assertUnsupportedControlMessageError(expected_code, expected_message);
     }
 
     fn activeLeaseCount(self: *DeviceHostFixture) !usize {
@@ -1628,7 +1907,24 @@ fn extractTaskResultMessageFromSendBody(allocator: std.mem.Allocator, body: []co
     const device_entry = device_it.next() orelse return error.MissingDeviceEntry;
     const payload = device_entry.value_ptr.object;
     const content = payload.get("content").?.object;
+    if (content.get("output_text")) |output_text| {
+        return try allocator.dupe(u8, output_text.string);
+    }
     return try allocator.dupe(u8, content.get("message").?.string);
+}
+
+fn extractA2DPayloadFromSendBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.Value) {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    errdefer parsed.deinit();
+    const root = parsed.value.object;
+    const messages = root.get("messages").?.object;
+    var user_it = messages.iterator();
+    const user_entry = user_it.next() orelse return error.MissingUserEntry;
+    const devices = user_entry.value_ptr.object;
+    var device_it = devices.iterator();
+    const device_entry = device_it.next() orelse return error.MissingDeviceEntry;
+    _ = device_entry.value_ptr.object;
+    return parsed;
 }
 
 fn makeHost(
@@ -1653,6 +1949,7 @@ fn writeLocalSkillFixture(workspace_dir: []const u8, skill_name: []const u8) !vo
         \\---
         \\name: local-helper
         \\description: Local helper skill
+        \\version: 1.2.3
         \\---
         \\
         \\Use this local helper.
@@ -1891,6 +2188,8 @@ test "DeviceRuntimeHost replies to capability.list with direct-callable tools" {
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"capability.list.result\"") != null);
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"name\":\"shell\"") != null);
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"direct_callable\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"invoke_via\":\"tool.execute\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"invoke_name\":\"shell\"") != null);
 }
 
 test "DeviceRuntimeHost replies to capability.describe for a known tool" {
@@ -1903,6 +2202,8 @@ test "DeviceRuntimeHost replies to capability.describe for a known tool" {
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"capability.describe.result\"") != null);
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"name\":\"shell\"") != null);
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"direct_callable\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"invoke_via\":\"tool.execute\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"invoke_name\":\"shell\"") != null);
 }
 
 test "DeviceRuntimeHost replies to capability.list with visible skills when requested" {
@@ -1916,7 +2217,7 @@ test "DeviceRuntimeHost replies to capability.list with visible skills when requ
     var state = TestTransportState.init(testing.allocator);
     defer state.deinit();
     state.skill_list_response =
-        \\{"skills":[{"id":"cloud-docs","originalSkillId":"cloud-docs","name":"Cloud Docs","description":"Cloud docs","visibility":"shared","metadata":{},"createdAt":"2026-04-07T12:00:00Z","updatedAt":"2026-04-07T12:00:00Z","s3Keys":["cloud/docs.md"]}]}
+        \\{"skills":[{"id":"cloud-docs","originalSkillId":"cloud-docs","name":"Cloud Docs","description":"Cloud docs","visibility":"shared","metadata":{"manifest_version":"skill_01J","files_manifest_version":"files_01J"},"createdAt":"2026-04-07T12:00:00Z","updatedAt":"2026-04-07T12:00:00Z","s3Keys":["cloud/docs.md"]}]}
     ;
     test_transport_state = &state;
     defer test_transport_state = null;
@@ -1948,6 +2249,10 @@ test "DeviceRuntimeHost replies to capability.list with visible skills when requ
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"Cloud Docs\"") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"local-helper\"") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"kind\":\"skill\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"invoke_via\":\"task.execute\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"skill_id\":\"cloud-docs\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"manifest_version\":\"skill_01J\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"files_manifest_version\":\"files_01J\"") != null);
 }
 
 test "DeviceRuntimeHost replies to capability.describe for a visible skill" {
@@ -1961,7 +2266,7 @@ test "DeviceRuntimeHost replies to capability.describe for a visible skill" {
     var state = TestTransportState.init(testing.allocator);
     defer state.deinit();
     state.skill_list_response =
-        \\{"skills":[{"id":"cloud-docs","originalSkillId":"cloud-docs","name":"Cloud Docs","description":"Cloud docs","visibility":"shared","metadata":{},"createdAt":"2026-04-07T12:00:00Z","updatedAt":"2026-04-07T12:00:00Z","s3Keys":["cloud/docs.md"]}]}
+        \\{"skills":[{"id":"cloud-docs","originalSkillId":"cloud-docs","name":"Cloud Docs","description":"Cloud docs","visibility":"shared","metadata":{"manifest_version":"skill_01J","files_manifest_version":"files_01J"},"createdAt":"2026-04-07T12:00:00Z","updatedAt":"2026-04-07T12:00:00Z","s3Keys":["cloud/docs.md"]}]}
     ;
     test_transport_state = &state;
     defer test_transport_state = null;
@@ -1993,6 +2298,54 @@ test "DeviceRuntimeHost replies to capability.describe for a visible skill" {
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"capability.describe.result\"") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"kind\":\"skill\"") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"requires_agent\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"invoke_via\":\"task.execute\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"skill_id\":\"cloud-docs\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"manifest_version\":\"skill_01J\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"files_manifest_version\":\"files_01J\"") != null);
+}
+
+test "DeviceRuntimeHost replies to capability.describe for a local skill with version metadata" {
+    var temp_dir = testing.tmpDir(.{});
+    defer temp_dir.cleanup();
+
+    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(dir_path);
+    try writeLocalSkillFixture(dir_path, "local-helper");
+
+    var state = TestTransportState.init(testing.allocator);
+    defer state.deinit();
+    test_transport_state = &state;
+    defer test_transport_state = null;
+
+    var matrix_client = client_mod.MatrixClient.init(
+        testing.allocator,
+        "https://matrix.example.com",
+        "test-token",
+        "DEVICE",
+        captureTransport,
+    );
+
+    var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
+    defer host.deinit();
+
+    try host.handleVerifiedA2D(
+        "@alice:example.com",
+        "device-a",
+        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
+    ,
+        1_700_000_000_000,
+    );
+
+    const capability_describe_json =
+        \\{"v":1,"msgtype":"capability.describe","id":"req-cap-local-skill","agent_id":"agent-a","ts":2,"attempt":1,"content":{"name":"local-helper"}}
+    ;
+    try host.handleVerifiedA2D("@alice:example.com", "device-a", capability_describe_json, 1_700_000_000_001);
+
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"capability.describe.result\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"skill_id\":\"local-helper\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"manifest_version\":\"1.2.3\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"files_manifest_version\":") == null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"invoke_via\":\"task.execute\"") != null);
 }
 
 test "DeviceRuntimeHost invalidates active lease on context.invalidate" {
@@ -2106,6 +2459,13 @@ test "tool.execute unseal_a2d_reply can emit task.progress before returning tool
     try testing.expectEqualStrings("task.progress", second_msgtype);
     try testing.expectEqualStrings("tool.result", third_msgtype);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[1], "\"quarter\"") != null);
+    const second_payload_parsed = try extractA2DPayloadFromSendBody(testing.allocator, state.send_to_device_history.items[1]);
+    defer second_payload_parsed.deinit();
+    const second_messages = second_payload_parsed.value.object.get("messages").?.object;
+    const second_user = second_messages.get("@alice:example.com").?.object;
+    const second_payload = second_user.get("device-a").?.object;
+    try testing.expectEqualStrings("agent-a", second_payload.get("agent_id").?.string);
+    try testing.expect(second_payload.get("reply_to") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[2], "\"completed\"") != null);
 }
 
@@ -2182,12 +2542,96 @@ test "task.cancel emits explicit error reply" {
     try fixture.assertUnsupportedControlMessageError("unsupported_control_message", "task.cancel is not supported yet");
 }
 
+test "context.request emits explicit error reply" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    // Regression: inbound context.request must not be silently accepted at device ingress.
+    try fixture.handleMessage(
+        \\{"v":1,"msgtype":"context.request","id":"req-context-request","agent_id":"agent-a","ts":2,"attempt":1,"content":{"reason":"refresh"}}
+    );
+    try fixture.assertLatestProtocolError("unsupported_inbound_message", "context.request is not supported at device ingress");
+}
+
 test "tool.cancel emits explicit error reply" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
 
     try fixture.handleUnsupportedControlMessage("tool.cancel", "req-tool-cancel");
     try fixture.assertUnsupportedControlMessageError("unsupported_control_message", "tool.cancel is not supported yet");
+}
+
+test "task.progress emits explicit error reply" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    // Regression: inbound task.progress must return a protocol error instead of disappearing.
+    try fixture.handleMessage(
+        \\{"v":1,"msgtype":"task.progress","id":"req-task-progress","agent_id":"agent-a","ts":2,"attempt":1,"content":{"task_id":"task-1","state":"running","percent":25}}
+    );
+    try fixture.assertLatestProtocolError("unsupported_inbound_message", "task.progress is not supported at device ingress");
+}
+
+test "task.result emits explicit error reply" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    // Regression: inbound task.result is outbound-only and must be rejected explicitly.
+    try fixture.handleMessage(
+        \\{"v":1,"msgtype":"task.result","id":"req-task-result","agent_id":"agent-a","ts":2,"attempt":1,"content":{"task_id":"task-1","status":"completed"}}
+    );
+    try fixture.assertLatestProtocolError("unsupported_inbound_message", "task.result is not supported at device ingress");
+}
+
+test "task.forward emits explicit error reply" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    // Regression: inbound task.forward must be rejected explicitly at the device ingress boundary.
+    try fixture.handleMessage(
+        \\{"v":1,"msgtype":"task.forward","id":"req-task-forward","agent_id":"agent-a","ts":2,"attempt":1,"content":{}}
+    );
+    try fixture.assertLatestProtocolError("unsupported_inbound_message", "task.forward is not supported at device ingress");
+}
+
+test "already-parsed outbound-only ingress msgtypes emit explicit error replies" {
+    const cases = [_]struct {
+        message_json: []const u8,
+        expected_message: []const u8,
+    }{
+        .{
+            .message_json = "{\"v\":1,\"msgtype\":\"task.accepted\",\"id\":\"req-task-accepted\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{\"task_id\":\"task-1\",\"state\":\"accepted\"}}",
+            .expected_message = "task.accepted is not supported at device ingress",
+        },
+        .{
+            .message_json = "{\"v\":1,\"msgtype\":\"tool.accepted\",\"id\":\"req-tool-accepted\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{\"call_id\":\"call-1\",\"state\":\"accepted\"}}",
+            .expected_message = "tool.accepted is not supported at device ingress",
+        },
+        .{
+            .message_json = "{\"v\":1,\"msgtype\":\"tool.result\",\"id\":\"req-tool-result\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{\"call_id\":\"call-1\",\"status\":\"completed\"}}",
+            .expected_message = "tool.result is not supported at device ingress",
+        },
+        .{
+            .message_json = "{\"v\":1,\"msgtype\":\"capability.list.result\",\"id\":\"req-cap-list-result\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{\"capabilities\":[]}}",
+            .expected_message = "capability.list.result is not supported at device ingress",
+        },
+        .{
+            .message_json = "{\"v\":1,\"msgtype\":\"capability.describe.result\",\"id\":\"req-cap-desc-result\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{\"name\":\"shell\",\"kind\":\"tool\",\"summary\":\"Run shell commands\",\"direct_callable\":true,\"requires_agent\":false}}",
+            .expected_message = "capability.describe.result is not supported at device ingress",
+        },
+        .{
+            .message_json = "{\"v\":1,\"msgtype\":\"error\",\"id\":\"req-error\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{\"code\":\"upstream\",\"message\":\"boom\",\"retryable\":false}}",
+            .expected_message = "error is not supported at device ingress",
+        },
+    };
+
+    for (cases) |case| {
+        var fixture = try DeviceHostFixture.init(testing.allocator);
+        defer fixture.deinit();
+
+        try fixture.handleMessage(case.message_json);
+        try fixture.assertLatestProtocolError("unsupported_inbound_message", case.expected_message);
+    }
 }
 
 test "tool.progress emits explicit error reply" {
@@ -2204,4 +2648,43 @@ test "tool.output emits explicit error reply" {
 
     try fixture.handleUnsupportedControlMessage("tool.output", "req-tool-output");
     try fixture.assertUnsupportedControlMessageError("unsupported_control_message", "tool.output is not supported yet");
+}
+
+test "unknown msgtype emits explicit error reply" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    // Regression: unknown inbound msgtypes must get protocol errors instead of bubbling as parse failures.
+    try fixture.handleMessage(
+        \\{"v":1,"msgtype":"totally.unknown","id":"req-unknown","agent_id":"agent-a","ts":2,"attempt":1,"content":{}}
+    );
+    try fixture.assertLatestProtocolError("unsupported_inbound_message", "totally.unknown is not supported at device ingress");
+}
+
+test "buildReplyMeta preserves inbound causation id" {
+    var envelope = try a2d_protocol_mod.parseEnvelope(
+        testing.allocator,
+        \\{"v":1,"msgtype":"capability.list","id":"req-1","agent_id":"agent-a","ts":2,"attempt":1,"reply_to":"upstream-1","causation_id":"cause-123","content":{"include_tools":true}}
+    );
+    defer envelope.deinit(testing.allocator);
+
+    var meta = try buildReplyMeta(testing.allocator, "capability-list-result", &envelope, "@alice:example.com");
+    defer meta.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("cause-123", meta.causation_id.?);
+    try testing.expectEqualStrings("req-1", meta.reply_to.?);
+}
+
+test "buildErrorMeta preserves inbound causation id" {
+    var envelope = try a2d_protocol_mod.parseEnvelope(
+        testing.allocator,
+        \\{"v":1,"msgtype":"task.cancel","id":"req-2","agent_id":"agent-a","ts":2,"attempt":1,"causation_id":"cause-456","content":{"task_id":"task-1"}}
+    );
+    defer envelope.deinit(testing.allocator);
+
+    var meta = try buildErrorMeta(testing.allocator, &envelope, "@alice:example.com");
+    defer meta.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("cause-456", meta.causation_id.?);
+    try testing.expectEqualStrings("req-2", meta.reply_to.?);
 }

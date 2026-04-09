@@ -165,10 +165,13 @@ test "ReplyBridge serializes task.result to explicit recipient" {
         .user_id = "@alice:example.com",
         .device_id = "DEVICE",
     }, .{
+        .meta = makeMessageMetaView("reply-1", "req-1"),
         .task_id = "task-1",
         .status = .completed,
-        .message = "all done",
-        .err = null,
+        .output_text = "all done",
+        .structured_output = null,
+        .error_code = null,
+        .error_message = null,
     });
 
     try testing.expectEqualStrings("@alice:example.com", state.target.?.user_id);
@@ -177,10 +180,11 @@ test "ReplyBridge serializes task.result to explicit recipient" {
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("task.result", obj.get("msgtype").?.string);
+    try testing.expectEqual(@as(i64, 1), obj.get("v").?.integer);
     const content = obj.get("content").?.object;
     try testing.expectEqualStrings("task-1", content.get("task_id").?.string);
     try testing.expectEqualStrings("completed", content.get("status").?.string);
-    try testing.expectEqualStrings("all done", content.get("message").?.string);
+    try testing.expectEqualStrings("all done", content.get("output_text").?.string);
 }
 
 test "ReplyBridge serializes task.progress to explicit recipient" {
@@ -195,10 +199,13 @@ test "ReplyBridge serializes task.progress to explicit recipient" {
         .user_id = "@alice:example.com",
         .device_id = "DEVICE",
     }, .{
+        .meta = makeMessageMetaView("reply-2", "req-2"),
         .task_id = "task-2",
-        .status = "running",
+        .state = "running",
         .percent = 45,
         .message = "halfway",
+        .structured_state = null,
+        .eta_ms = null,
     });
 
     try testing.expectEqualStrings("@alice:example.com", state.target.?.user_id);
@@ -207,11 +214,12 @@ test "ReplyBridge serializes task.progress to explicit recipient" {
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("task.progress", obj.get("msgtype").?.string);
+    try testing.expectEqual(@as(i64, 1), obj.get("v").?.integer);
     const content = obj.get("content").?.object;
     try testing.expectEqualStrings("task-2", content.get("task_id").?.string);
-    const progress = content.get("progress").?.object;
-    try testing.expectEqual(@as(i64, 45), progress.get("percent").?.integer);
-    try testing.expectEqualStrings("halfway", progress.get("message").?.string);
+    try testing.expectEqualStrings("running", content.get("state").?.string);
+    try testing.expectEqual(@as(i64, 45), content.get("percent").?.integer);
+    try testing.expectEqualStrings("halfway", content.get("message").?.string);
 }
 
 test "ReplyBridge serializes task.accepted to explicit recipient" {
@@ -238,6 +246,7 @@ test "ReplyBridge serializes task.accepted to explicit recipient" {
     try testing.expectEqualStrings("task.accepted", obj.get("msgtype").?.string);
     const content = obj.get("content").?.object;
     try testing.expectEqualStrings("task-1", content.get("task_id").?.string);
+    try testing.expectEqualStrings("accepted", content.get("state").?.string);
 }
 
 test "ReplyBridge serializes tool.accepted to explicit recipient" {
@@ -264,6 +273,7 @@ test "ReplyBridge serializes tool.accepted to explicit recipient" {
     try testing.expectEqualStrings("tool.accepted", obj.get("msgtype").?.string);
     const content = obj.get("content").?.object;
     try testing.expectEqualStrings("call-1", content.get("call_id").?.string);
+    try testing.expectEqualStrings("accepted", content.get("state").?.string);
 }
 
 test "ReplyBridge serializes tool.result to explicit recipient" {
@@ -391,6 +401,9 @@ test "ReplyBridge serializes capability.describe.result to explicit recipient" {
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("capability.describe.result", obj.get("msgtype").?.string);
+    const content = obj.get("content").?.object;
+    try testing.expectEqualStrings("shell", content.get("name").?.string);
+    try testing.expect(content.get("capability") == null);
 }
 
 test "ReplyBridge persists requested room payload through explicit callback" {

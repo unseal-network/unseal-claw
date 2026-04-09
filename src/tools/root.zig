@@ -331,6 +331,10 @@ pub fn allTools(
         delegate_depth: u32 = 0,
         subagent_manager: ?*@import("../subagent.zig").SubagentManager = null,
         unseal_reply_bridge: ?*reply_bridge_mod.ReplyBridge = null,
+        unseal_reply_agent_id: ?[]const u8 = null,
+        unseal_reply_lease_id: ?[]const u8 = null,
+        unseal_reply_reply_to: ?[]const u8 = null,
+        unseal_reply_causation_id: ?[]const u8 = null,
         unseal_cloud_skills: []const unseal_skill_discovery.SkillCatalogEntry = &.{},
         unseal_local_skills: []const unseal_skill_discovery.SkillCatalogEntry = &.{},
         allowed_paths: []const []const u8 = &.{},
@@ -489,7 +493,13 @@ pub fn allTools(
     try list.append(allocator, sp.tool());
 
     const urt = try allocator.create(unseal_a2d_reply.UnsealA2DReplyTool);
-    urt.* = .{ .reply_bridge = opts.unseal_reply_bridge };
+    urt.* = .{
+        .reply_bridge = opts.unseal_reply_bridge,
+        .default_agent_id = opts.unseal_reply_agent_id,
+        .default_lease_id = opts.unseal_reply_lease_id,
+        .default_reply_to = opts.unseal_reply_reply_to,
+        .default_causation_id = opts.unseal_reply_causation_id,
+    };
     try list.append(allocator, urt.tool());
 
     const ust = try allocator.create(unseal_skill_discovery.UnsealSkillDiscoveryTool);

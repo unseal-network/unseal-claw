@@ -99,6 +99,7 @@ pub const leaseDirForCredentialsPath = chat_local_mod.leaseDirForCredentialsPath
 const std = @import("std");
 
 test {
+    _ = @import("../channel.zig");
     _ = @import("message_tracker.zig");
     _ = @import("device_host.zig");
 }

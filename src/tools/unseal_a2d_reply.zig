@@ -7,14 +7,67 @@ const reply_bridge_mod = @import("../unseal/runtime/reply_bridge.zig");
 const a2d_protocol_mod = @import("../unseal/runtime/a2d_protocol.zig");
 
 fn isProgressStatus(status: []const u8) bool {
-    return std.mem.eql(u8, status, "pending") or
+    return std.mem.eql(u8, status, "queued") or
+        std.mem.eql(u8, status, "pending") or
         std.mem.eql(u8, status, "running") or
+        std.mem.eql(u8, status, "blocked") or
         std.mem.eql(u8, status, "paused") or
+        std.mem.eql(u8, status, "waiting_input") or
         std.mem.eql(u8, status, "retrying");
 }
 
 pub const UnsealA2DReplyTool = struct {
     reply_bridge: ?*reply_bridge_mod.ReplyBridge = null,
+    default_agent_id: ?[]const u8 = null,
+    default_lease_id: ?[]const u8 = null,
+    default_reply_to: ?[]const u8 = null,
+    default_causation_id: ?[]const u8 = null,
+    emit_seq: u64 = 0,
+
+    fn buildFallbackMeta(
+        self: *@This(),
+        allocator: std.mem.Allocator,
+        args: JsonObjectMap,
+        target_user_id: []const u8,
+        entity_id: []const u8,
+    ) !a2d_protocol_mod.MessageMetaView {
+        self.emit_seq += 1;
+        const meta_id = try std.fmt.allocPrint(allocator, "local-{d}-{d}-{s}", .{ std.time.milliTimestamp(), self.emit_seq, entity_id });
+        const agent_id = if (root.getString(args, "agent_id")) |value|
+        try allocator.dupe(u8, value)
+    else if (self.default_agent_id) |value|
+        try allocator.dupe(u8, value)
+    else
+        try allocator.dupe(u8, target_user_id);
+        const reply_to = if (root.getString(args, "reply_to")) |value|
+        try allocator.dupe(u8, value)
+    else if (self.default_reply_to) |value|
+        try allocator.dupe(u8, value)
+    else
+        try allocator.dupe(u8, entity_id);
+        const causation_id = if (root.getString(args, "causation_id")) |value|
+        try allocator.dupe(u8, value)
+    else if (self.default_causation_id) |value|
+        try allocator.dupe(u8, value)
+    else
+        try allocator.dupe(u8, entity_id);
+        const lease_id = if (root.getString(args, "lease_id")) |value|
+        try allocator.dupe(u8, value)
+    else if (self.default_lease_id) |value|
+        try allocator.dupe(u8, value)
+    else
+        null;
+
+        return .{
+            .id = meta_id,
+            .agent_id = agent_id,
+            .lease_id = lease_id,
+            .reply_to = reply_to,
+            .causation_id = causation_id,
+            .ts = std.time.milliTimestamp(),
+            .attempt = 1,
+        };
+    }
 
     pub const tool_name = "unseal_a2d_reply";
     pub const tool_description = "Send an A2D task.progress or task.result reply to the assigned cloud recipient.";
@@ -32,7 +85,6 @@ pub const UnsealA2DReplyTool = struct {
     }
 
     pub fn execute(self: *UnsealA2DReplyTool, allocator: std.mem.Allocator, args: JsonObjectMap) !ToolResult {
-        _ = allocator;
         const kind_raw = root.getString(args, "kind") orelse
             return ToolResult.fail("Missing 'kind' parameter");
         const kind = std.mem.trim(u8, kind_raw, " \t\n\r");
@@ -79,11 +131,16 @@ pub const UnsealA2DReplyTool = struct {
             } else 0;
 
             const message = root.getString(args, "message");
+            const meta = try self.buildFallbackMeta(allocator, args, target_user_id, task_id);
+            defer freeFallbackMeta(allocator, &meta);
             reply_bridge.sendTaskProgress(target, .{
+                .meta = meta,
                 .task_id = task_id,
-                .status = status,
+                .state = status,
                 .percent = percent,
                 .message = message,
+                .structured_state = null,
+                .eta_ms = null,
             }) catch return ToolResult.fail("Failed to send task.progress");
 
             return ToolResult.ok("task.progress sent");
@@ -98,17 +155,30 @@ pub const UnsealA2DReplyTool = struct {
         const result_json = root.getString(args, "result_json");
         const message = if (result_json != null) result_json else root.getString(args, "message");
         const error_message = root.getString(args, "error_message");
+        const meta = try self.buildFallbackMeta(allocator, args, target_user_id, task_id);
+        defer freeFallbackMeta(allocator, &meta);
 
         reply_bridge.sendTaskResult(target, .{
+            .meta = meta,
             .task_id = task_id,
             .status = result_status,
-            .message = message,
-            .err = error_message,
+            .output_text = if (result_status == .completed) message else null,
+            .structured_output = null,
+            .error_code = if (result_status == .completed) null else "task_execution_failed",
+            .error_message = if (result_status == .completed) null else error_message orelse message,
         }) catch return ToolResult.fail("Failed to send task.result");
 
         return ToolResult.ok("task.result sent");
     }
 };
+
+fn freeFallbackMeta(allocator: std.mem.Allocator, meta: *const a2d_protocol_mod.MessageMetaView) void {
+    allocator.free(meta.id);
+    allocator.free(meta.agent_id);
+    if (meta.lease_id) |value| allocator.free(value);
+    if (meta.reply_to) |value| allocator.free(value);
+    if (meta.causation_id) |value| allocator.free(value);
+}
 
 const testing = std.testing;
 
@@ -175,12 +245,59 @@ test "unseal_a2d_reply sends task.progress through the bridge" {
     defer parsed_message.deinit();
     const obj = parsed_message.value.object;
     try testing.expectEqualStrings("task.progress", obj.get("msgtype").?.string);
+    try testing.expectEqual(@as(i64, 1), obj.get("v").?.integer);
     const content = obj.get("content").?.object;
     try testing.expectEqualStrings("task-1", content.get("task_id").?.string);
-    try testing.expectEqualStrings("running", content.get("status").?.string);
-    const progress = content.get("progress").?.object;
-    try testing.expectEqual(@as(i64, 42), progress.get("percent").?.integer);
-    try testing.expectEqualStrings("halfway", progress.get("message").?.string);
+    try testing.expectEqualStrings("running", content.get("state").?.string);
+    try testing.expectEqual(@as(i64, 42), content.get("percent").?.integer);
+    try testing.expectEqualStrings("halfway", content.get("message").?.string);
+}
+
+test "unseal_a2d_reply inherits default metadata and emits unique progress ids" {
+    var first_state = CaptureState{ .allocator = testing.allocator };
+    defer first_state.deinit();
+    send_capture_state = &first_state;
+    defer send_capture_state = null;
+
+    var bridge = reply_bridge_mod.ReplyBridge.init(testing.allocator, undefined, captureSendReply, null);
+    var tool = UnsealA2DReplyTool{
+        .reply_bridge = &bridge,
+        .default_agent_id = "agent-a",
+        .default_lease_id = "lease-1",
+        .default_reply_to = "req-1",
+        .default_causation_id = "cause-1",
+    };
+
+    const parsed = try root.parseTestArgs(
+        "{\"kind\":\"progress\",\"target_user_id\":\"@alice:example.com\",\"target_device_id\":\"DEVICE\",\"task_id\":\"task-1\",\"status\":\"running\",\"percent\":10}",
+    );
+    defer parsed.deinit();
+
+    const first_result = try tool.execute(testing.allocator, parsed.value.object);
+    try testing.expect(first_result.success);
+
+    const first_message = try std.json.parseFromSlice(std.json.Value, testing.allocator, first_state.message_json.?, .{});
+    defer first_message.deinit();
+    const first_obj = first_message.value.object;
+    const first_id = first_obj.get("id").?.string;
+    try testing.expectEqualStrings("agent-a", first_obj.get("agent_id").?.string);
+    try testing.expectEqualStrings("lease-1", first_obj.get("lease_id").?.string);
+    try testing.expectEqualStrings("req-1", first_obj.get("reply_to").?.string);
+    try testing.expectEqualStrings("cause-1", first_obj.get("causation_id").?.string);
+
+    var second_state = CaptureState{ .allocator = testing.allocator };
+    defer second_state.deinit();
+    send_capture_state = &second_state;
+
+    const second_result = try tool.execute(testing.allocator, parsed.value.object);
+    try testing.expect(second_result.success);
+
+    const second_message = try std.json.parseFromSlice(std.json.Value, testing.allocator, second_state.message_json.?, .{});
+    defer second_message.deinit();
+    const second_obj = second_message.value.object;
+    try testing.expect(!std.mem.eql(u8, first_id, second_obj.get("id").?.string));
+    try testing.expectEqualStrings("req-1", second_obj.get("reply_to").?.string);
+    try testing.expectEqualStrings("cause-1", second_obj.get("causation_id").?.string);
 }
 
 test "unseal_a2d_reply sends task.result with structured payload" {
@@ -204,8 +321,9 @@ test "unseal_a2d_reply sends task.result with structured payload" {
     defer parsed_message.deinit();
     const obj = parsed_message.value.object;
     try testing.expectEqualStrings("task.result", obj.get("msgtype").?.string);
+    try testing.expectEqual(@as(i64, 1), obj.get("v").?.integer);
     const content = obj.get("content").?.object;
     try testing.expectEqualStrings("task-2", content.get("task_id").?.string);
     try testing.expectEqualStrings("completed", content.get("status").?.string);
-    try testing.expectEqualStrings("{\"ok\":true}", content.get("message").?.string);
+    try testing.expectEqualStrings("{\"ok\":true}", content.get("output_text").?.string);
 }

@@ -566,7 +566,8 @@ fn handleA2DEvent(
     _ = allocator;
     const runtime_host = try self.ensureRuntimeHost();
     const now_ms = std.time.milliTimestamp();
-    switch (a2d_mod.parseMsgtype(content_json)) {
+
+    if (runtime_a2d_mod.parseMsgtype(self.allocator, content_json) catch null) |msgtype| switch (msgtype) {
         .task_execute => {
             var active_lease = try runtime_host.lease_store.loadActiveForSender(
                 self.allocator,
@@ -594,17 +595,9 @@ fn handleA2DEvent(
             defer task_content.deinit(self.allocator);
             if (!self.checkApproval(self.allocator, sender, sender_device, task_content.prompt)) return;
         },
-        .context_assign, .tool_execute => {},
-        .context_request => return,
-        .task_result, .task_forward, .task_progress => {
-            log.info("unseal: ignoring inbound a2d {s} from {s}/{s}", .{ @tagName(a2d_mod.parseMsgtype(content_json)), sender, sender_device });
-            return;
-        },
-        .unknown => {
-            log.warn("unseal: ignoring unknown a2d msgtype from {s}/{s}", .{ sender, sender_device });
-            return;
-        },
-    }
+        else => {},
+    };
+
     runtime_host.handleVerifiedA2D(sender, sender_device, content_json, now_ms) catch |err| {
         log.warn("unseal: failed to handle verified a2d from {s}/{s}: {}", .{ sender, sender_device, err });
     };
@@ -664,6 +657,18 @@ const CaptureState = struct {
 };
 
 var capture_state: ?*CaptureState = null;
+
+fn expectLatestA2DProtocolError(
+    state: *const CaptureState,
+    expected_code: []const u8,
+    expected_message_fragment: []const u8,
+) !void {
+    try std.testing.expectEqualStrings("PUT", state.method.?);
+    try std.testing.expect(std.mem.indexOf(u8, state.url.?, "/sendToDevice/io.unseal.a2d/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.body.?, "\"msgtype\":\"error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.body.?, expected_code) != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.body.?, expected_message_fragment) != null);
+}
 
 fn lookupTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !client_mod.HttpResponse {
     const state = capture_state orelse return error.MissingCaptureState;
@@ -910,6 +915,150 @@ test "eventHandler task.execute requests sender context when runtime lease is mi
     try std.testing.expect(std.mem.indexOf(u8, state.body.?, "@alice:hs") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.body.?, "\"ALICEDEV\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.body.?, "\"msgtype\":\"context.request\"") != null);
+}
+
+test "eventHandler task.progress emits explicit protocol error instead of silent ignore" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const credentials_path = try makeCredentialsPath(std.testing.allocator, &tmp);
+    defer std.testing.allocator.free(credentials_path);
+
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "tok",
+        "LOCALDEV",
+        lookupTransport,
+    );
+    defer client.deinit();
+
+    var ch = initTestChannel(credentials_path, "off");
+    defer ch.deinit();
+    ch.setMatrixClient(&client);
+
+    // Regression: inbound task.progress must reach the runtime and elicit a protocol error reply.
+    try ch.eventHandler().handleA2DEvent(
+        std.testing.allocator,
+        "@alice:hs",
+        "ALICEDEV",
+        "{\"v\":1,\"msgtype\":\"task.progress\",\"id\":\"req-task-progress\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{\"task_id\":\"task-1\",\"state\":\"running\",\"percent\":25}}",
+    );
+
+    try expectLatestA2DProtocolError(&state, "\"code\":\"unsupported_inbound_message\"", "task.progress is not supported at device ingress");
+}
+
+test "eventHandler context.request emits explicit protocol error instead of silent ignore" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const credentials_path = try makeCredentialsPath(std.testing.allocator, &tmp);
+    defer std.testing.allocator.free(credentials_path);
+
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "tok",
+        "LOCALDEV",
+        lookupTransport,
+    );
+    defer client.deinit();
+
+    var ch = initTestChannel(credentials_path, "off");
+    defer ch.deinit();
+    ch.setMatrixClient(&client);
+
+    // Regression: inbound context.request must no longer be dropped at the channel boundary.
+    try ch.eventHandler().handleA2DEvent(
+        std.testing.allocator,
+        "@alice:hs",
+        "ALICEDEV",
+        "{\"v\":1,\"msgtype\":\"context.request\",\"id\":\"req-context-request\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{\"reason\":\"refresh\"}}",
+    );
+
+    try expectLatestA2DProtocolError(&state, "\"code\":\"unsupported_inbound_message\"", "context.request is not supported at device ingress");
+}
+
+test "eventHandler task.cancel emits explicit protocol error instead of channel swallow" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const credentials_path = try makeCredentialsPath(std.testing.allocator, &tmp);
+    defer std.testing.allocator.free(credentials_path);
+
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "tok",
+        "LOCALDEV",
+        lookupTransport,
+    );
+    defer client.deinit();
+
+    var ch = initTestChannel(credentials_path, "off");
+    defer ch.deinit();
+    ch.setMatrixClient(&client);
+
+    // Regression: task.cancel used to be classified as unknown by the channel shim and dropped.
+    try ch.eventHandler().handleA2DEvent(
+        std.testing.allocator,
+        "@alice:hs",
+        "ALICEDEV",
+        "{\"v\":1,\"msgtype\":\"task.cancel\",\"id\":\"req-task-cancel\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{\"task_id\":\"task-1\"}}",
+    );
+
+    try expectLatestA2DProtocolError(&state, "\"code\":\"unsupported_control_message\"", "task.cancel is not supported yet");
+}
+
+test "eventHandler unknown msgtype emits explicit protocol error instead of silent ignore" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const credentials_path = try makeCredentialsPath(std.testing.allocator, &tmp);
+    defer std.testing.allocator.free(credentials_path);
+
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "tok",
+        "LOCALDEV",
+        lookupTransport,
+    );
+    defer client.deinit();
+
+    var ch = initTestChannel(credentials_path, "off");
+    defer ch.deinit();
+    ch.setMatrixClient(&client);
+
+    // Regression: unknown inbound msgtypes must return a protocol error instead of vanishing.
+    try ch.eventHandler().handleA2DEvent(
+        std.testing.allocator,
+        "@alice:hs",
+        "ALICEDEV",
+        "{\"v\":1,\"msgtype\":\"totally.unknown\",\"id\":\"req-unknown\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{}}",
+    );
+
+    try expectLatestA2DProtocolError(&state, "\"code\":\"unsupported_inbound_message\"", "totally.unknown is not supported at device ingress");
 }
 
 test "eventHandler task.execute runs through runtime host when lease is active" {

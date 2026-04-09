@@ -12,13 +12,17 @@
 
 ## Status
 
-- [ ] Task 1: Upgrade `task.progress` and `task.result` to the v1 envelope
-- [ ] Task 2: Extend capability descriptors with routing metadata
-- [ ] Task 3: Add callable skill metadata for cloud and local skills
-- [ ] Task 4: Implement callable skill execution through `tool.execute`
-- [ ] Task 5: Implement explicit device capability discovery
-- [ ] Task 6: Implement remaining A2D control and lifecycle gaps
-- [ ] Task 7: Verify discovery -> invocation end-to-end and update protocol references
+- [ ] Task 1: Fix protocol-blocking reply wire shapes (implementation complete, commit pending)
+- [ ] Task 2: Complete capability descriptor routing and version metadata (implementation complete, commit pending)
+- [ ] Task 3: Preserve reply correlation and add idempotency conflict handling
+- [ ] Task 4: Complete `task.execute` request shape support
+- [ ] Task 5: Add callable skill metadata for cloud and local skills
+- [ ] Task 6: Implement callable skill execution through `tool.execute`
+- [ ] Task 7: Implement explicit device capability discovery
+- [ ] Task 8: Implement remaining A2D control and lifecycle gaps
+- [ ] Task 9: Implement the full `skill.*` responder surface
+- [ ] Task 10: Enforce `skill.*` path and permission boundaries
+- [ ] Task 11: Verify discovery -> invocation end-to-end and update protocol references
 
 ## File Map
 
@@ -68,23 +72,23 @@
 - Test: `src/unseal/runtime/reply_bridge.zig`
 - Test: `src/tools/unseal_a2d_reply.zig`
 
-- [ ] Add failing tests proving `task.progress` and `task.result` currently do not include:
+- [x] Add failing tests proving `task.progress` and `task.result` currently do not include:
   - `v`
   - `id`
   - `agent_id`
   - `reply_to`
   - `causation_id`
-- [ ] Add failing tests proving task replies currently:
+- [x] Add failing tests proving task replies currently:
   - can substitute the Matrix sender user for the logical cloud `agent_id`
   - can reuse a deterministic reply `id` across repeated `task.progress` updates
-- [ ] Replace the legacy `TaskResultContent` / `TaskProgressContent` serializers with v1-envelope serializers aligned to the same `MessageMetaView` model already used by `tool.*` and `capability.*`.
-- [ ] Update `ReplyBridge.sendTaskProgress(...)` and `ReplyBridge.sendTaskResult(...)` to use the new content types.
-- [ ] Update `unseal_a2d_reply` so the local runtime can still emit task replies with enough metadata for the cloud to correlate them.
-- [ ] Ensure task replies preserve the logical inbound `agent_id` and generate a unique reply envelope `id` for each emitted event while keeping correlation in `reply_to` / `causation_id`.
-- [ ] Run focused tests:
+- [x] Replace the legacy `TaskResultContent` / `TaskProgressContent` serializers with v1-envelope serializers aligned to the same `MessageMetaView` model already used by `tool.*` and `capability.*`.
+- [x] Update `ReplyBridge.sendTaskProgress(...)` and `ReplyBridge.sendTaskResult(...)` to use the new content types.
+- [x] Update `unseal_a2d_reply` so the local runtime can still emit task replies with enough metadata for the cloud to correlate them.
+- [x] Ensure task replies preserve the logical inbound `agent_id` and generate a unique reply envelope `id` for each emitted event while keeping correlation in `reply_to` / `causation_id`.
+- [x] Run focused tests:
   - `zig test src/unseal/runtime/a2d_protocol.zig`
-  - `zig test src/unseal/runtime/reply_bridge.zig`
-  - `zig test src/tools/unseal_a2d_reply.zig`
+  - `zig build test --summary all -Dtest-filter='tool.execute unseal_a2d_reply can emit task.progress before returning tool.result'`
+  - `zig build test --summary all -Dtest-filter='unseal_a2d_reply inherits default metadata'`
 - [ ] Commit:
 
 ```bash
@@ -100,22 +104,22 @@ git commit -m "feat(unseal): upgrade a2d task replies to v1 envelopes"
 - Test: `src/unseal/runtime/a2d_protocol.zig`
 - Test: `src/unseal/runtime/device_host.zig`
 
-- [ ] Add failing tests for capability serialization/deserialization that require:
+- [x] Add failing tests for capability serialization/deserialization that require:
   - `invoke_via`
   - `invoke_name`
   on direct-callable capabilities.
-- [ ] Extend `CapabilityDescriptor` in `a2d_protocol.zig` with:
+- [x] Extend `CapabilityDescriptor` in `a2d_protocol.zig` with:
   - `invoke_via: ?[]const u8`
   - `invoke_name: ?[]const u8`
-- [ ] Update capability serializers so tool descriptors emit:
+- [x] Update capability serializers so tool descriptors emit:
   - `invoke_via = "tool.execute"`
   - `invoke_name = "<tool-name>"`
-- [ ] Update business-layer capability creation so skills can emit either:
+- [x] Update business-layer capability creation so skills can emit either:
   - discovery-only routing (`task.execute`)
   - direct-callable routing (`tool.execute`)
-- [ ] Run focused tests:
+- [x] Run focused tests:
   - `zig test src/unseal/runtime/a2d_protocol.zig`
-  - `zig test src/unseal/runtime/device_host.zig --test-filter capability`
+  - `zig build test --summary all -Dtest-filter='DeviceRuntimeHost replies to capability'`
 - [ ] Commit:
 
 ```bash
@@ -152,6 +156,17 @@ git commit -m "feat(unseal): add a2d capability routing metadata"
 git add src/unseal/runtime/skill_capability.zig src/unseal/runtime/skill_client.zig src/skills.zig src/unseal/runtime/device_host.zig
 git commit -m "feat(unseal): model callable skill capabilities for a2d"
 ```
+
+## Task 3.1: Preserve inbound causation on emitted replies
+
+**Files:**
+- Modify: `src/unseal/runtime/device_host.zig`
+- Test: `src/unseal/runtime/device_host.zig`
+
+- [x] Add regression tests proving reply builders preserve inbound `causation_id`.
+- [x] Update reply/error meta builders to reuse request `causation_id` when present.
+- [x] Run focused tests:
+  - `zig build test --summary all -Dtest-filter="causation id"`
 
 ## Task 4: Implement callable skill execution through `tool.execute`
 
@@ -216,16 +231,18 @@ git commit -m "feat(unseal): expose explicit a2d device capabilities"
 - Test: `src/unseal/runtime/device_host.zig`
 - Test: `src/unseal/runtime/reply_bridge.zig`
 
-- [ ] Implement `task.cancel` handling as an explicit protocol path, even if the first version reports deterministic unsupported/not-cancellable results for runtimes that cannot cancel yet.
+- [x] Implement `task.cancel` handling as an explicit protocol path, even if the first version reports deterministic unsupported/not-cancellable results for runtimes that cannot cancel yet.
 - [ ] Implement `tool.progress` and `tool.output` emission surfaces for long-running local capabilities that choose to use them.
-- [ ] Implement `tool.cancel` handling or an explicit protocol-level rejection path so it is not silently ignored.
-- [ ] Ensure every newly parsed control message is either:
+- [x] Implement `tool.cancel` handling or an explicit protocol-level rejection path so it is not silently ignored.
+- [x] Ensure every newly parsed control message is either:
   - handled
   - replied to with a protocol error
   - or rejected deterministically
-- [ ] Run focused tests:
-  - `zig test src/unseal/runtime/device_host.zig`
-  - `zig test src/unseal/runtime/reply_bridge.zig`
+- [x] Run focused tests:
+  - `zig build test --summary all -Dtest-filter='context.request emits explicit error reply'`
+  - `zig build test --summary all -Dtest-filter='task.progress emits explicit error reply'`
+  - `zig build test --summary all -Dtest-filter='eventHandler context.request emits explicit protocol error instead of silent ignore'`
+  - `zig build test --summary all -Dtest-filter='eventHandler unknown msgtype emits explicit protocol error instead of silent ignore'`
 - [ ] Commit:
 
 ```bash
