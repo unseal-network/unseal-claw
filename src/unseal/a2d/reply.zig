@@ -525,6 +525,89 @@ test "serializeEvent emits task.result envelope" {
     try testing.expectEqualStrings("all done", content.get("output_text").?.string);
 }
 
+test "serializeTaskResult keeps runtime compatibility payload shape" {
+    const testing = std.testing;
+
+    const json = try serializeTaskResult(testing.allocator, .{
+        .task_id = "task-compat-1",
+        .status = .completed,
+        .message = "done",
+        .err = null,
+    });
+    defer testing.allocator.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    try testing.expectEqualStrings("task.result", root.get("msgtype").?.string);
+    const content = root.get("content").?.object;
+    try testing.expectEqualStrings("task-compat-1", content.get("task_id").?.string);
+    try testing.expectEqualStrings("completed", content.get("status").?.string);
+    try testing.expectEqualStrings("done", content.get("message").?.string);
+}
+
+test "serializeTaskProgress keeps runtime compatibility payload shape" {
+    const testing = std.testing;
+
+    const json = try serializeTaskProgress(testing.allocator, .{
+        .task_id = "task-compat-2",
+        .status = "running",
+        .percent = 45,
+        .message = "halfway",
+    });
+    defer testing.allocator.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    try testing.expectEqualStrings("task.progress", root.get("msgtype").?.string);
+    const content = root.get("content").?.object;
+    try testing.expectEqualStrings("task-compat-2", content.get("task_id").?.string);
+    try testing.expectEqualStrings("running", content.get("status").?.string);
+    const progress = content.get("progress").?.object;
+    try testing.expectEqual(@as(i64, 45), progress.get("percent").?.integer);
+    try testing.expectEqualStrings("halfway", progress.get("message").?.string);
+}
+
+test "serializeToolResult keeps runtime compatibility envelope shape" {
+    const testing = std.testing;
+
+    const json = try serializeToolResult(testing.allocator, .{
+        .meta = .{
+            .id = "reply-tool-1",
+            .agent_id = "@agent:hs",
+            .lease_id = "lease-1",
+            .reply_to = "req-tool-1",
+            .causation_id = "req-tool-1",
+            .ts = 10,
+            .attempt = 1,
+            .deadline_ms = null,
+        },
+        .call_id = "call-1",
+        .status = .completed,
+        .output_text = "ok",
+        .structured_output = null,
+        .error_code = null,
+        .error_message = null,
+    });
+    defer testing.allocator.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    try testing.expectEqualStrings("tool.result", root.get("msgtype").?.string);
+    try testing.expectEqualStrings("reply-tool-1", root.get("id").?.string);
+    try testing.expectEqualStrings("@agent:hs", root.get("agent_id").?.string);
+    try testing.expectEqualStrings("lease-1", root.get("lease_id").?.string);
+    const content = root.get("content").?.object;
+    try testing.expectEqualStrings("call-1", content.get("call_id").?.string);
+    try testing.expectEqualStrings("completed", content.get("status").?.string);
+    try testing.expectEqualStrings("ok", content.get("output_text").?.string);
+}
+
 fn makeOwnedEventMeta(
     allocator: std.mem.Allocator,
     id: []const u8,

@@ -172,3 +172,71 @@ test "ReplayTracker reuses terminal reply for duplicate request id" {
     try testing.expectEqual(.terminal_reply, replay.state);
     try testing.expectEqualStrings("{\"msgtype\":\"task.result\"}", replay.message_json.?);
 }
+
+test "ReplayTracker reuses accepted reply for duplicate request id" {
+    const testing = std.testing;
+
+    var tracker = ReplayTracker.init(testing.allocator);
+    defer tracker.deinit();
+
+    try tracker.recordAcceptedReply("@sender:hs", "DEV1", "@agent:hs", "req-2", "{\"msgtype\":\"task.accepted\"}");
+
+    const replay = tracker.lookup("@sender:hs", "DEV1", "@agent:hs", "req-2") orelse return error.MissingReplay;
+    try testing.expectEqual(.accepted, replay.state);
+    try testing.expectEqualStrings("{\"msgtype\":\"task.accepted\"}", replay.message_json.?);
+}
+
+test "ReplayTracker looks up long agent and message ids without truncation" {
+    const testing = std.testing;
+
+    var tracker = ReplayTracker.init(testing.allocator);
+    defer tracker.deinit();
+
+    const long_agent_id = try std.mem.concat(testing.allocator, u8, &[_][]const u8{
+        "@",
+        "agent-" ** 80,
+        ":example.com",
+    });
+    defer testing.allocator.free(long_agent_id);
+    const long_message_id = try std.mem.concat(testing.allocator, u8, &[_][]const u8{
+        "msg-",
+        "request-" ** 80,
+    });
+    defer testing.allocator.free(long_message_id);
+
+    try tracker.recordTerminalReply("@sender:hs", "DEV1", long_agent_id, long_message_id, "{\"msgtype\":\"tool.result\"}");
+
+    const replay = tracker.lookup("@sender:hs", "DEV1", long_agent_id, long_message_id) orelse return error.MissingReplay;
+    try testing.expectEqual(.terminal_reply, replay.state);
+    try testing.expectEqualStrings("{\"msgtype\":\"tool.result\"}", replay.message_json.?);
+}
+
+test "ReplayTracker clears accepted replay without removing terminal reply" {
+    const testing = std.testing;
+
+    var tracker = ReplayTracker.init(testing.allocator);
+    defer tracker.deinit();
+
+    try tracker.recordAcceptedReply("@sender:hs", "DEV1", "@agent:hs", "req-accepted", "{\"msgtype\":\"task.accepted\"}");
+    tracker.clearAccepted("@sender:hs", "DEV1", "@agent:hs", "req-accepted");
+    try testing.expect(tracker.lookup("@sender:hs", "DEV1", "@agent:hs", "req-accepted") == null);
+
+    try tracker.recordTerminalReply("@sender:hs", "DEV1", "@agent:hs", "req-terminal", "{\"msgtype\":\"task.result\"}");
+    tracker.clearAccepted("@sender:hs", "DEV1", "@agent:hs", "req-terminal");
+    const replay = tracker.lookup("@sender:hs", "DEV1", "@agent:hs", "req-terminal") orelse return error.MissingReplay;
+    try testing.expectEqual(.terminal_reply, replay.state);
+    try testing.expectEqualStrings("{\"msgtype\":\"task.result\"}", replay.message_json.?);
+}
+
+test "ReplayTracker isolates replay state across sender contexts" {
+    const testing = std.testing;
+
+    var tracker = ReplayTracker.init(testing.allocator);
+    defer tracker.deinit();
+
+    try tracker.recordTerminalReply("@sender-a:hs", "DEV-A", "@agent:hs", "req-1", "{\"msgtype\":\"tool.result\"}");
+
+    try testing.expect(tracker.lookup("@sender-b:hs", "DEV-B", "@agent:hs", "req-1") == null);
+    const replay = tracker.lookup("@sender-a:hs", "DEV-A", "@agent:hs", "req-1") orelse return error.MissingReplay;
+    try testing.expectEqual(.terminal_reply, replay.state);
+}
