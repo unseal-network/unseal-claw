@@ -368,7 +368,7 @@ pub fn serializeEvent(allocator: std.mem.Allocator, event: types.BusinessEvent) 
             if (value.message) |message| {
                 try writer.print(",\"message\":{f}", .{std.json.fmt(message, .{})});
             }
-            try writer.writeAll("}}}}");
+            try writer.writeAll("}}}");
             break :blk buf.toOwnedSlice(allocator);
         },
         .task_result => |value| blk: {
@@ -412,7 +412,7 @@ pub fn serializeEvent(allocator: std.mem.Allocator, event: types.BusinessEvent) 
             if (value.message) |message| {
                 try writer.print(",\"message\":{f}", .{std.json.fmt(message, .{})});
             }
-            try writer.writeAll("}}}}");
+            try writer.writeAll("}}}");
             break :blk buf.toOwnedSlice(allocator);
         },
         .tool_output => |value| blk: {
@@ -523,4 +523,77 @@ test "serializeEvent emits task.result envelope" {
     try testing.expectEqualStrings("task-1", content.get("task_id").?.string);
     try testing.expectEqualStrings("completed", content.get("status").?.string);
     try testing.expectEqualStrings("all done", content.get("output_text").?.string);
+}
+
+fn makeOwnedEventMeta(
+    allocator: std.mem.Allocator,
+    id: []const u8,
+    agent_id: []const u8,
+) !types.EventMeta {
+    return .{
+        .message_id = try allocator.dupe(u8, id),
+        .agent_id = try allocator.dupe(u8, agent_id),
+        .lease_id = null,
+        .reply_to = null,
+        .causation_id = null,
+        .ts = 1,
+        .attempt = 1,
+        .deadline_ms = null,
+    };
+}
+
+test "serializeEvent emits valid task.progress envelope" {
+    const testing = std.testing;
+
+    var event = types.BusinessEvent{
+        .meta = try makeOwnedEventMeta(testing.allocator, "reply-progress-1", "@agent:hs"),
+        .payload = .{ .task_progress = .{
+            .task_id = try testing.allocator.dupe(u8, "task-1"),
+            .status = try testing.allocator.dupe(u8, "running"),
+            .percent = 45,
+            .message = try testing.allocator.dupe(u8, "halfway"),
+        } },
+    };
+    defer event.deinit(testing.allocator);
+
+    // Regression: progress event serialization must not over-close the JSON object.
+    const json = try serializeEvent(testing.allocator, event);
+    defer testing.allocator.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    try testing.expectEqualStrings("task.progress", root.get("msgtype").?.string);
+    const progress = root.get("content").?.object.get("progress").?.object;
+    try testing.expectEqual(@as(i64, 45), progress.get("percent").?.integer);
+    try testing.expectEqualStrings("halfway", progress.get("message").?.string);
+}
+
+test "serializeEvent emits valid tool.progress envelope" {
+    const testing = std.testing;
+
+    var event = types.BusinessEvent{
+        .meta = try makeOwnedEventMeta(testing.allocator, "reply-progress-2", "@agent:hs"),
+        .payload = .{ .tool_progress = .{
+            .call_id = try testing.allocator.dupe(u8, "call-1"),
+            .status = try testing.allocator.dupe(u8, "running"),
+            .percent = 10,
+            .message = try testing.allocator.dupe(u8, "starting"),
+        } },
+    };
+    defer event.deinit(testing.allocator);
+
+    // Regression: tool progress event serialization must not over-close the JSON object.
+    const json = try serializeEvent(testing.allocator, event);
+    defer testing.allocator.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    try testing.expectEqualStrings("tool.progress", root.get("msgtype").?.string);
+    const progress = root.get("content").?.object.get("progress").?.object;
+    try testing.expectEqual(@as(i64, 10), progress.get("percent").?.integer);
+    try testing.expectEqualStrings("starting", progress.get("message").?.string);
 }
