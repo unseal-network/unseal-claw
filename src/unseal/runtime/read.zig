@@ -194,11 +194,19 @@ pub inline fn readVerificationStatus(
     store: anytype,
     allocator: std.mem.Allocator,
 ) !ops_models_mod.VerificationStatus {
+    const profile = (try store.loadProfileScope(allocator)) orelse {
+        return ops_models_mod.buildVerificationStatus(allocator, .{
+            .current_device_is_cross_signed = false,
+            .ssss_default_key_present = false,
+            .recovery_key_path_available = false,
+            .last_verification_method = null,
+            .last_verified_at_ms = null,
+        });
+    };
+    defer profile.deinit(allocator);
+
     const markers = try store.loadVerificationMarkers(allocator);
     defer markers.deinit(allocator);
-
-    const profile = (try store.loadProfileScope(allocator)) orelse return error.MissingProfileScope;
-    defer profile.deinit(allocator);
 
     const current_device = try store.loadDeviceKey(allocator, profile.user_id, profile.device_id);
     defer if (current_device) |device| device.deinit(allocator);

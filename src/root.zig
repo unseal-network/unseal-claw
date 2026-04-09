@@ -53,10 +53,7 @@ pub const inbound_debounce = @import("inbound_debounce.zig");
 // Unseal product entrypoints live under src/unseal/ so shared startup code stays isolated there.
 pub const unseal_a2d = @import("unseal/a2d/root.zig");
 pub const unseal_runtime = @import("unseal/runtime/root.zig");
-pub const unseal_runtime_ingress = if (builtin.is_test)
-    struct {}
-else
-    @import("unseal/runtime/ingress.zig");
+pub const unseal_runtime_ingress = @import("unseal/runtime/ingress.zig");
 pub const unseal_setup = @import("unseal/setup.zig");
 pub const unseal_ops = @import("unseal/ops.zig");
 pub const unseal_chat = @import("unseal/chat.zig");

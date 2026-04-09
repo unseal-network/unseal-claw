@@ -41,6 +41,9 @@ fn attachWithIdentity(
     errdefer self.session.deinit();
 
     const unseal_config = self.config.channels.unsealPrimary() orelse return error.MissingUnsealChannel;
+    if (!std.mem.eql(u8, unseal_config.approval_mode, "off")) {
+        return error.UnsupportedUnsealApprovalMode;
+    }
     const local_user_id = live_user_id orelse unseal_config.user_id;
     if (local_user_id.len == 0) return error.MissingUnsealUserId;
 
@@ -200,8 +203,8 @@ fn testTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !cli
             .status = 200,
             .body = try allocator.dupe(u8,
                 \\{"next_batch":"s1","to_device":{"events":[
-                \\  {"type":"io.unseal.a2d","sender":"@agent:hs.example","sender_device":"AGENTDEV","content":{"msgtype":"context.assign","content":{"agent":{"id":"@agent:hs.example","apiKey":"sk-live","provider":"custom-provider","model":"gpt-4","baseUrl":"https://api.example.com"},"soul":"runtime soul","expires_at":4102444800000}}},
-                \\  {"type":"io.unseal.a2d","sender":"@agent:hs.example","sender_device":"AGENTDEV","content":{"msgtype":"task.execute","content":{"taskId":"task-1","prompt":"hello runtime"}}}
+                \\  {"type":"io.unseal.a2d","sender":"@agent:hs.example","sender_device":"AGENTDEV","content":{"v":1,"msgtype":"context.assign","id":"ctx-assign-1","agent_id":"@agent:hs.example","lease_id":"lease-1","ts":123,"attempt":1,"content":{"lease_id":"lease-1","agent":{"id":"@agent:hs.example","apiKey":"sk-live","provider":"custom-provider","model":"gpt-4","baseUrl":"https://api.example.com"},"soul":"runtime soul","expires_at":4102444800000}}},
+                \\  {"type":"io.unseal.a2d","sender":"@agent:hs.example","sender_device":"AGENTDEV","content":{"v":1,"msgtype":"task.execute","id":"task-exec-1","agent_id":"@agent:hs.example","lease_id":"lease-1","ts":124,"attempt":1,"content":{"task_id":"task-1","prompt":"hello runtime","d2d_payload":{"room_id":"!room:hs","event_type":"m.room.message","content":{"body":"reply"}}}}}
                 \\]},"rooms":{"join":{}},"device_lists":{"changed":[]}}
             ),
         };
@@ -228,9 +231,23 @@ fn testTransportNoContextAssign(allocator: std.mem.Allocator, req: client_mod.Ht
             .status = 200,
             .body = try allocator.dupe(u8,
                 \\{"next_batch":"s2","to_device":{"events":[
-                \\  {"type":"io.unseal.a2d","sender":"@agent:hs.example","sender_device":"AGENTDEV","content":{"msgtype":"task.execute","content":{"prompt":"need provider"}}}
+                \\  {"type":"io.unseal.a2d","sender":"@agent:hs.example","sender_device":"AGENTDEV","content":{"v":1,"msgtype":"task.execute","id":"task-exec-need-provider","agent_id":"@agent:hs.example","lease_id":"lease-missing","ts":222,"attempt":1,"content":{"task_id":"task-missing-provider","prompt":"need provider","d2d_payload":{"room_id":"!room:hs","event_type":"m.room.message","content":{"body":"reply"}}}}}
                 \\]},"rooms":{"join":{}},"device_lists":{"changed":[]}}
             ),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/keys/query") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, state.query_response_body orelse return error.MissingQueryResponseBody),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/keys/claim") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, state.claim_response_body orelse return error.MissingClaimResponseBody),
         };
     }
 
@@ -356,8 +373,8 @@ test "IngressRuntime attaches live Matrix handler and routes task.execute throug
 
     try std.testing.expectEqual(@as(usize, 1), runtime.ingress.runtime_host.executor.runtime_manager.runtimes.count());
     try std.testing.expectEqualStrings("remember cloud", runtime.ingress.runtime_host.agent_memory_cache.get("@agent:hs.example").?);
-    try std.testing.expectEqualStrings("GET", state.last_method.?);
-    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/chatbot/v1/agents/%40agent%3Ahs.example/working-memory") != null);
+    try std.testing.expectEqualStrings("PUT", state.last_method.?);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/sendToDevice/io.unseal.a2d/") != null);
 }
 
 test "IngressRuntime uses the live Matrix client for context requests" {
@@ -424,6 +441,7 @@ test "IngressRuntime.initFromLogin uses live identity for protocol sender and ru
         state.deinit();
         test_transport_state = null;
     }
+    try configureEncryptedSenderResponses(&state);
 
     var runtime = try IngressRuntime.initFromLogin(
         allocator,
@@ -440,8 +458,8 @@ test "IngressRuntime.initFromLogin uses live identity for protocol sender and ru
 
     try runtime.sessionPtr().daemon().syncOnce(allocator);
 
-    try std.testing.expectEqualStrings("GET", state.last_method.?);
-    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/chatbot/v1/agents/%40agent%3Ahs.example/working-memory") != null);
+    try std.testing.expectEqualStrings("PUT", state.last_method.?);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/sendToDevice/io.unseal.a2d/") != null);
 }
 
 test "IngressRuntime.requestContextFromSelectedAgent uses protocol sender path" {
@@ -452,6 +470,7 @@ test "IngressRuntime.requestContextFromSelectedAgent uses protocol sender path" 
         state.deinit();
         test_transport_state = null;
     }
+    try configureEncryptedSenderResponses(&state);
 
     const config = config_mod.Config{
         .workspace_dir = "/tmp/nullclaw-unseal-runtime",
@@ -585,6 +604,52 @@ test "IngressRuntime.attach releases owned config and session when unseal channe
     );
 
     try std.testing.expectError(error.MissingUnsealChannel, IngressRuntime.attach(allocator, config, session));
+}
+
+test "IngressRuntime.attach rejects non-off approval mode for three-layer runtime" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    const arena_ptr = try allocator.create(std.heap.ArenaAllocator);
+    arena_ptr.* = std.heap.ArenaAllocator.init(allocator);
+    const arena = arena_ptr.allocator();
+
+    const unseal_entry = config_mod.UnsealConfig{
+        .account_id = try arena.dupe(u8, "default"),
+        .homeserver = try arena.dupe(u8, "https://hs.example"),
+        .device_id = try arena.dupe(u8, "DEV"),
+        .user_id = try arena.dupe(u8, "@me:hs.example"),
+        .credentials_path = try arena.dupe(u8, creds_path),
+        .approval_mode = try arena.dupe(u8, "first_task"),
+    };
+    const unseal_slice = try arena.dupe(config_mod.UnsealConfig, &.{unseal_entry});
+
+    const config = config_mod.Config{
+        .workspace_dir = try arena.dupe(u8, tmp_path),
+        .config_path = try std.fs.path.join(arena, &.{ tmp_path, "config.json" }),
+        .allocator = arena,
+        .arena = arena_ptr,
+        .channels = .{ .unseal = unseal_slice },
+    };
+
+    const session = try setup_mod.startMatrixRuntimeSession(
+        allocator,
+        testTransport,
+        "https://hs.example",
+        "tok",
+        "DEV",
+        "@me:hs.example",
+        creds_path,
+    );
+
+    try std.testing.expectError(error.UnsupportedUnsealApprovalMode, IngressRuntime.attach(allocator, config, session));
 }
 
 test "IngressRuntime.attach releases owned config and session when handler registration fails" {

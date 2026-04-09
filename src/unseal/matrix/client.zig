@@ -88,6 +88,7 @@ fn appendUrlEncoded(writer: anytype, text: []const u8) !void {
 pub const ToDeviceEvent = struct {
     event_type: []const u8,
     sender: []const u8,
+    sender_device: ?[]const u8 = null,
     content_json: []const u8,
 };
 
@@ -180,6 +181,7 @@ pub const SyncResult = struct {
         for (self.to_device_events) |ev| {
             allocator.free(ev.event_type);
             allocator.free(ev.sender);
+            if (ev.sender_device) |value| allocator.free(value);
             allocator.free(ev.content_json);
         }
         allocator.free(self.to_device_events);
@@ -645,6 +647,7 @@ fn freeToDeviceEvents(allocator: std.mem.Allocator, events: []ToDeviceEvent) voi
     for (events) |event| {
         allocator.free(event.event_type);
         allocator.free(event.sender);
+        if (event.sender_device) |value| allocator.free(value);
         allocator.free(event.content_json);
     }
     allocator.free(events);
@@ -686,6 +689,7 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
         for (events.items) |ev| {
             allocator.free(ev.event_type);
             allocator.free(ev.sender);
+            if (ev.sender_device) |value| allocator.free(value);
             allocator.free(ev.content_json);
         }
         events.deinit(allocator);
@@ -706,12 +710,18 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
                     try expectStringValue(event_obj.get("sender") orelse return error.MissingSender),
                 );
                 errdefer allocator.free(sender);
+                const sender_device = if (event_obj.get("sender_device")) |value|
+                    try allocator.dupe(u8, try expectStringValue(value))
+                else
+                    null;
+                errdefer if (sender_device) |value| allocator.free(value);
                 const content = event_obj.get("content") orelse return error.MissingContent;
                 const content_json = try std.json.Stringify.valueAlloc(allocator, content, .{});
                 errdefer allocator.free(content_json);
                 try events.append(allocator, ToDeviceEvent{
                     .event_type = ev_type,
                     .sender = sender,
+                    .sender_device = sender_device,
                     .content_json = content_json,
                 });
             }

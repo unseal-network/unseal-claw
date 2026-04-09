@@ -1062,7 +1062,13 @@ pub const MatrixDaemon = struct {
                 }
 
                 log.info("dispatch plaintext a2d from {s}", .{event.sender});
-                try appendA2DDispatch(allocator, pending_dispatches, event.sender, "", event.content_json);
+                try appendA2DDispatch(
+                    allocator,
+                    pending_dispatches,
+                    event.sender,
+                    event.sender_device orelse "",
+                    event.content_json,
+                );
                 continue;
             }
 
@@ -2853,7 +2859,7 @@ test "MatrixDaemon syncOnce preserves failure marker when one refresh fails and 
     );
     defer client.deinit();
 
-    var key_manager = key_manager_mod.KeyManager{ .refresh_device_keys_fail_users = &.{ "@bad:hs" } };
+    var key_manager = key_manager_mod.KeyManager{ .refresh_device_keys_fail_users = &.{"@bad:hs"} };
     defer key_manager.pending_a2d.deinit(std.testing.allocator);
     var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
     defer daemon.deinit();

@@ -1161,6 +1161,28 @@ pub const DeviceRuntimeHost = struct {
         }
     }
 
+    pub fn dispatchVerifiedCommand(
+        self: *DeviceRuntimeHost,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        command: a2d_types_mod.A2DCommand,
+        now_ms: i64,
+    ) !void {
+        const target: reply_bridge_mod.ReplyTarget = .{
+            .user_id = sender_user_id,
+            .device_id = sender_device_id,
+        };
+
+        var events = try self.handleVerifiedCommand(
+            sender_user_id,
+            sender_device_id,
+            command,
+            now_ms,
+        );
+        defer events.deinit();
+        try self.emitCommandEvents(target, sender_user_id, sender_device_id, &command, &events);
+    }
+
     fn buildReplayEvents(
         self: *DeviceRuntimeHost,
         replay: message_tracker_mod.ReplayEntry,
@@ -1390,20 +1412,7 @@ pub const DeviceRuntimeHost = struct {
     ) !void {
         var command = try a2d_envelope_mod.parseCommand(self.allocator, content_json);
         defer command.deinit(self.allocator);
-
-        const target: reply_bridge_mod.ReplyTarget = .{
-            .user_id = sender_user_id,
-            .device_id = sender_device_id,
-        };
-
-        var events = try self.handleVerifiedCommand(
-            sender_user_id,
-            sender_device_id,
-            command,
-            now_ms,
-        );
-        defer events.deinit();
-        try self.emitCommandEvents(target, sender_user_id, sender_device_id, &command, &events);
+        try self.dispatchVerifiedCommand(sender_user_id, sender_device_id, command, now_ms);
     }
 };
 
@@ -1534,11 +1543,7 @@ const DeviceHostFixture = struct {
     }
 
     fn installLease(self: *DeviceHostFixture, lease_id: []const u8) !void {
-        const context_assign_json = try std.fmt.allocPrint(
-            self.allocator,
-            "{{\"v\":1,\"msgtype\":\"context.assign\",\"id\":\"assign-1\",\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":1,\"attempt\":1,\"content\":{{\"agent\":{{\"id\":\"agent-a\",\"apiKey\":\"sk-test\",\"baseUrl\":\"https://api.example.com\",\"provider\":\"openai\",\"model\":\"gpt-4.1\"}},\"soul\":\"Be helpful.\",\"expires_at\":\"2026-04-07T12:30:00Z\"}}}}",
-            .{std.json.fmt(lease_id, .{})},
-        );
+        const context_assign_json = try makeRawContextAssignJson(self.allocator, "assign-1", lease_id);
         defer self.allocator.free(context_assign_json);
         try self.host.handleVerifiedA2D("@alice:example.com", "device-a", context_assign_json, 1_700_000_000_000);
     }
@@ -1548,10 +1553,12 @@ const DeviceHostFixture = struct {
         self.state.send_to_device_count = 0;
         self.state.clearSendToDeviceHistory();
 
-        const task_execute_json = try std.fmt.allocPrint(
+        const task_execute_json = try makeRawTaskExecuteJson(
             self.allocator,
-            "{{\"v\":1,\"msgtype\":\"task.execute\",\"id\":\"req-1\",\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"taskId\":\"task-1\",\"prompt\":\"hello\"}}}}",
-            .{std.json.fmt(lease_id, .{})},
+            "req-1",
+            lease_id,
+            "task-1",
+            "hello",
         );
         defer self.allocator.free(task_execute_json);
         try self.host.handleVerifiedA2D("@alice:example.com", "device-a", task_execute_json, 1_700_000_000_001);
@@ -1585,10 +1592,12 @@ const DeviceHostFixture = struct {
         self.state.send_to_device_count = 0;
         self.state.clearSendToDeviceHistory();
 
-        const task_execute_json = try std.fmt.allocPrint(
+        const task_execute_json = try makeRawTaskExecuteJson(
             self.allocator,
-            "{{\"v\":1,\"msgtype\":\"task.execute\",\"id\":{f},\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"taskId\":\"task-1\",\"prompt\":\"hello\"}}}}",
-            .{ std.json.fmt(request_id, .{}), std.json.fmt(lease_id, .{}) },
+            request_id,
+            lease_id,
+            "task-1",
+            "hello",
         );
         defer self.allocator.free(task_execute_json);
         try self.host.handleVerifiedA2D("@alice:example.com", "device-a", task_execute_json, 1_700_000_000_001);
@@ -1599,10 +1608,14 @@ const DeviceHostFixture = struct {
         self.state.send_to_device_count = 0;
         self.state.clearSendToDeviceHistory();
 
-        const tool_execute_json = try std.fmt.allocPrint(
+        const tool_execute_json = try makeRawToolExecuteJson(
             self.allocator,
-            "{{\"v\":1,\"msgtype\":\"tool.execute\",\"id\":{f},\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"callId\":\"call-1\",\"toolName\":\"calculator\",\"arguments\":{{\"operation\":\"add\",\"values\":[1,2]}}}}}}",
-            .{ std.json.fmt(request_id, .{}), std.json.fmt(lease_id, .{}) },
+            request_id,
+            lease_id,
+            "call-1",
+            "calculator",
+            "{\"operation\":\"add\",\"values\":[1,2]}",
+            null,
         );
         defer self.allocator.free(tool_execute_json);
         try self.host.handleVerifiedA2D("@alice:example.com", "device-a", tool_execute_json, 1_700_000_000_001);
@@ -1736,6 +1749,25 @@ fn extractA2DMsgtypeFromSendBody(allocator: std.mem.Allocator, body: []const u8)
     return try allocator.dupe(u8, payload.get("msgtype").?.string);
 }
 
+fn extractA2DContentStringFieldFromSendBody(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    field_name: []const u8,
+) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const messages = root.get("messages").?.object;
+    var user_it = messages.iterator();
+    const user_entry = user_it.next() orelse return error.MissingUserEntry;
+    const devices = user_entry.value_ptr.object;
+    var device_it = devices.iterator();
+    const device_entry = device_it.next() orelse return error.MissingDeviceEntry;
+    const payload = device_entry.value_ptr.object;
+    const content = payload.get("content").?.object;
+    return try allocator.dupe(u8, content.get(field_name).?.string);
+}
+
 fn makeHost(
     allocator: std.mem.Allocator,
     matrix_client: *client_mod.MatrixClient,
@@ -1743,6 +1775,74 @@ fn makeHost(
     workspace_dir: []const u8,
 ) !*DeviceRuntimeHost {
     return try DeviceRuntimeHost.init(allocator, matrix_client, null, "@local:example.com", lease_dir, workspace_dir);
+}
+
+fn makeRawContextAssignJson(
+    allocator: std.mem.Allocator,
+    message_id: []const u8,
+    lease_id: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"v\":1,\"msgtype\":\"context.assign\",\"id\":{f},\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":1,\"attempt\":1,\"content\":{{\"lease_id\":{f},\"agent\":{{\"id\":\"agent-a\",\"apiKey\":\"sk-test\",\"baseUrl\":\"https://api.example.com\",\"provider\":\"openai\",\"model\":\"gpt-4.1\"}},\"soul\":\"Be helpful.\",\"expires_at\":\"2026-04-07T12:30:00Z\"}}}}",
+        .{ std.json.fmt(message_id, .{}), std.json.fmt(lease_id, .{}), std.json.fmt(lease_id, .{}) },
+    );
+}
+
+fn makeRawTaskExecuteJson(
+    allocator: std.mem.Allocator,
+    message_id: []const u8,
+    lease_id: []const u8,
+    task_id: []const u8,
+    prompt: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"v\":1,\"msgtype\":\"task.execute\",\"id\":{f},\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"task_id\":{f},\"prompt\":{f},\"d2d_payload\":{{\"room_id\":\"!room:hs\",\"event_type\":\"m.room.message\",\"content\":{{\"body\":\"reply\"}}}}}}}}",
+        .{
+            std.json.fmt(message_id, .{}),
+            std.json.fmt(lease_id, .{}),
+            std.json.fmt(task_id, .{}),
+            std.json.fmt(prompt, .{}),
+        },
+    );
+}
+
+fn makeRawToolExecuteJson(
+    allocator: std.mem.Allocator,
+    message_id: []const u8,
+    lease_id: []const u8,
+    call_id: []const u8,
+    tool_name: []const u8,
+    arguments_json: []const u8,
+    d2d_payload_json: ?[]const u8,
+) ![]u8 {
+    if (d2d_payload_json) |payload| {
+        return std.fmt.allocPrint(
+            allocator,
+            "{{\"v\":1,\"msgtype\":\"tool.execute\",\"id\":{f},\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"call_id\":{f},\"tool_name\":{f},\"arguments\":{s},\"d2d_payload\":{s}}}}}",
+            .{
+                std.json.fmt(message_id, .{}),
+                std.json.fmt(lease_id, .{}),
+                std.json.fmt(call_id, .{}),
+                std.json.fmt(tool_name, .{}),
+                arguments_json,
+                payload,
+            },
+        );
+    }
+
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"v\":1,\"msgtype\":\"tool.execute\",\"id\":{f},\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"call_id\":{f},\"tool_name\":{f},\"arguments\":{s}}}}}",
+        .{
+            std.json.fmt(message_id, .{}),
+            std.json.fmt(lease_id, .{}),
+            std.json.fmt(call_id, .{}),
+            std.json.fmt(tool_name, .{}),
+            arguments_json,
+        },
+    );
 }
 
 fn writeLocalSkillFixture(workspace_dir: []const u8, skill_name: []const u8) !void {
@@ -1807,7 +1907,12 @@ fn makeTypedTaskExecuteCommand(allocator: std.mem.Allocator, message_id: []const
             .task_execute = .{
                 .task_id = try allocator.dupe(u8, "task-1"),
                 .prompt = try allocator.dupe(u8, "hello typed host"),
-                .d2d_payload = null,
+                .d2d_payload = .{
+                    .room_id = try allocator.dupe(u8, "!room:hs"),
+                    .event_type = try allocator.dupe(u8, "m.room.message"),
+                    .content_json = try allocator.dupe(u8, "{\"body\":\"reply\"}"),
+                    .thread_id = null,
+                },
             },
         },
     };
@@ -2000,9 +2105,8 @@ test "context.assign hydrates agent working memory cache" {
     var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
     defer host.deinit();
 
-    const content_json =
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
-    ;
+    const content_json = try makeRawContextAssignJson(testing.allocator, "assign-memory-1", "lease-memory-1");
+    defer testing.allocator.free(content_json);
 
     try host.handleVerifiedA2D("@alice:example.com", "device-a", content_json, 1_700_000_000_000);
 
@@ -2035,16 +2139,14 @@ test "context.assign clears stale agent working memory when cloud returns null" 
     var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
     defer host.deinit();
 
-    const initial_assign =
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
-    ;
+    const initial_assign = try makeRawContextAssignJson(testing.allocator, "assign-memory-2a", "lease-memory-2");
+    defer testing.allocator.free(initial_assign);
     try host.handleVerifiedA2D("@alice:example.com", "device-a", initial_assign, 1_700_000_000_000);
     try testing.expectEqualStrings("agent memory", host.agent_memory_cache.get("agent-a").?);
 
     state.agent_memory_response = "{\"workingMemory\":null}";
-    const refreshed_assign =
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:31:00Z"}}
-    ;
+    const refreshed_assign = try makeRawContextAssignJson(testing.allocator, "assign-memory-2b", "lease-memory-2");
+    defer testing.allocator.free(refreshed_assign);
     try host.handleVerifiedA2D("@alice:example.com", "device-a", refreshed_assign, 1_700_000_001_000);
 
     try testing.expect(host.agent_memory_cache.get("agent-a") == null);
@@ -2073,14 +2175,18 @@ test "task.execute includes agent and room memory in prompt" {
     var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
     defer host.deinit();
 
-    const context_assign_json =
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
-    ;
+    const context_assign_json = try makeRawContextAssignJson(testing.allocator, "assign-room-1", "lease-room-1");
+    defer testing.allocator.free(context_assign_json);
     try host.handleVerifiedA2D("@alice:example.com", "device-a", context_assign_json, 1_700_000_000_000);
 
-    const task_execute_json =
-        \\{"msgtype":"task.execute","content":{"taskId":"task-1","prompt":"Summarize the repo","d2d_payload":{"room_id":"!room:hs","event_type":"m.room.message","content":{"body":"reply"}}}}
-    ;
+    const task_execute_json = try makeRawTaskExecuteJson(
+        testing.allocator,
+        "task-room-1",
+        "lease-room-1",
+        "task-1",
+        "Summarize the repo",
+    );
+    defer testing.allocator.free(task_execute_json);
     try host.handleVerifiedA2D("@alice:example.com", "device-a", task_execute_json, 1_700_000_000_500);
 
     try testing.expectEqual(@as(usize, 1), state.room_memory_fetch_count);
@@ -2143,14 +2249,20 @@ test "DeviceRuntimeHost emits tool.accepted then tool.result for tool.execute" {
     var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
     defer host.deinit();
 
-    const context_assign_json =
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
-    ;
+    const context_assign_json = try makeRawContextAssignJson(testing.allocator, "assign-tool-1", "lease-tool-1");
+    defer testing.allocator.free(context_assign_json);
     try host.handleVerifiedA2D("@alice:example.com", "device-a", context_assign_json, 1_700_000_000_000);
 
-    const tool_execute_json =
-        \\{"msgtype":"tool.execute","content":{"callId":"call-1","toolName":"calculator","arguments":{"operation":"add","values":[1,2]},"d2d_payload":{"room_id":"!room:hs","event_type":"m.room.message","content":{"body":"persist me"}}}}
-    ;
+    const tool_execute_json = try makeRawToolExecuteJson(
+        testing.allocator,
+        "tool-calc-1",
+        "lease-tool-1",
+        "call-1",
+        "calculator",
+        "{\"operation\":\"add\",\"values\":[1,2]}",
+        "{\"room_id\":\"!room:hs\",\"event_type\":\"m.room.message\",\"content\":{\"body\":\"persist me\"}}",
+    );
+    defer testing.allocator.free(tool_execute_json);
     try host.handleVerifiedA2D("@alice:example.com", "device-a", tool_execute_json, 1_700_000_000_500);
 
     try testing.expectEqual(@as(usize, 1), state.skill_list_fetch_count);
@@ -2245,13 +2357,9 @@ test "DeviceRuntimeHost replies to capability.list with visible skills when requ
     var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
     defer host.deinit();
 
-    try host.handleVerifiedA2D(
-        "@alice:example.com",
-        "device-a",
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
-    ,
-        1_700_000_000_000,
-    );
+    const skill_assign_json = try makeRawContextAssignJson(testing.allocator, "assign-skill-list-1", "lease-skill-list-1");
+    defer testing.allocator.free(skill_assign_json);
+    try host.handleVerifiedA2D("@alice:example.com", "device-a", skill_assign_json, 1_700_000_000_000);
 
     const capability_list_json =
         \\{"v":1,"msgtype":"capability.list","id":"req-cap-list-skills","agent_id":"agent-a","ts":2,"attempt":1,"content":{"include_tools":true,"include_skills":true}}
@@ -2290,13 +2398,9 @@ test "DeviceRuntimeHost replies to capability.describe for a visible skill" {
     var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
     defer host.deinit();
 
-    try host.handleVerifiedA2D(
-        "@alice:example.com",
-        "device-a",
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
-    ,
-        1_700_000_000_000,
-    );
+    const skill_describe_assign_json = try makeRawContextAssignJson(testing.allocator, "assign-skill-desc-1", "lease-skill-desc-1");
+    defer testing.allocator.free(skill_describe_assign_json);
+    try host.handleVerifiedA2D("@alice:example.com", "device-a", skill_describe_assign_json, 1_700_000_000_000);
 
     const capability_describe_json =
         \\{"v":1,"msgtype":"capability.describe","id":"req-cap-skill","agent_id":"agent-a","ts":2,"attempt":1,"content":{"name":"Cloud Docs"}}
@@ -2347,28 +2451,59 @@ test "tool.execute skill discovery merges cloud and local catalogs" {
     var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
     defer host.deinit();
 
-    const context_assign_json =
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
-    ;
+    const context_assign_json = try makeRawContextAssignJson(testing.allocator, "assign-skill-tool-1", "lease-skill-tool-1");
+    defer testing.allocator.free(context_assign_json);
     try host.handleVerifiedA2D("@alice:example.com", "device-a", context_assign_json, 1_700_000_000_000);
 
-    const tool_execute_json =
-        \\{"msgtype":"tool.execute","content":{"callId":"call-2","toolName":"unseal_skill_discovery","arguments":{}}}
-    ;
+    const tool_execute_json = try makeRawToolExecuteJson(
+        testing.allocator,
+        "tool-skill-discovery-1",
+        "lease-skill-tool-1",
+        "call-2",
+        "unseal_skill_discovery",
+        "{}",
+        null,
+    );
+    defer testing.allocator.free(tool_execute_json);
     try host.handleVerifiedA2D("@alice:example.com", "device-a", tool_execute_json, 1_700_000_000_500);
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, state.send_to_device_request.body.?, .{});
-    defer parsed.deinit();
-    const outer_messages = parsed.value.object.get("messages").?.object;
-    const user_object = outer_messages.get("@alice:example.com").?.object;
-    const device_message = user_object.get("device-a").?.object;
-    const message_content = device_message.get("content").?.object;
-    const payload_json = message_content.get("message").?.string;
+    try testing.expectEqual(@as(usize, 2), state.send_to_device_history.items.len);
+    const first_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, state.send_to_device_history.items[0]);
+    defer testing.allocator.free(first_msgtype);
+    const second_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, state.send_to_device_history.items[1]);
+    defer testing.allocator.free(second_msgtype);
+    try testing.expectEqualStrings("tool.accepted", first_msgtype);
+    try testing.expectEqualStrings("tool.result", second_msgtype);
 
-    try testing.expect(std.mem.indexOf(u8, payload_json, "\"cloud-docs\"") != null);
-    try testing.expect(std.mem.indexOf(u8, payload_json, "\"local-helper\"") != null);
-    try testing.expect(std.mem.indexOf(u8, payload_json, "\"origin\":\"cloud\"") != null);
-    try testing.expect(std.mem.indexOf(u8, payload_json, "\"origin\":\"local\"") != null);
+    const output_text = try extractA2DContentStringFieldFromSendBody(
+        testing.allocator,
+        state.send_to_device_history.items[1],
+        "output_text",
+    );
+    defer testing.allocator.free(output_text);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, output_text, .{});
+    defer parsed.deinit();
+    const skills = parsed.value.object.get("skills").?.array.items;
+
+    var saw_cloud_docs = false;
+    var saw_local_helper = false;
+    var saw_cloud_origin = false;
+    var saw_local_origin = false;
+    for (skills) |entry| {
+        const obj = entry.object;
+        saw_cloud_docs = saw_cloud_docs or
+            std.mem.eql(u8, obj.get("id").?.string, "cloud-docs") or
+            std.mem.eql(u8, obj.get("name").?.string, "Cloud Docs");
+        saw_local_helper = saw_local_helper or std.mem.eql(u8, obj.get("id").?.string, "local-helper");
+        saw_cloud_origin = saw_cloud_origin or std.mem.eql(u8, obj.get("origin").?.string, "cloud");
+        saw_local_origin = saw_local_origin or std.mem.eql(u8, obj.get("origin").?.string, "local");
+    }
+
+    try testing.expect(saw_cloud_docs);
+    try testing.expect(saw_local_helper);
+    try testing.expect(saw_cloud_origin);
+    try testing.expect(saw_local_origin);
 }
 
 test "tool.execute unseal_a2d_reply can emit task.progress before returning tool.result" {
@@ -2394,17 +2529,20 @@ test "tool.execute unseal_a2d_reply can emit task.progress before returning tool
     var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
     defer host.deinit();
 
-    try host.handleVerifiedA2D(
-        "@alice:example.com",
-        "device-a",
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
-    ,
-        1_700_000_000_000,
-    );
+    const reply_assign_json = try makeRawContextAssignJson(testing.allocator, "assign-reply-tool-1", "lease-reply-tool-1");
+    defer testing.allocator.free(reply_assign_json);
+    try host.handleVerifiedA2D("@alice:example.com", "device-a", reply_assign_json, 1_700_000_000_000);
 
-    const tool_execute_json =
-        \\{"msgtype":"tool.execute","content":{"callId":"call-progress","toolName":"unseal_a2d_reply","arguments":{"kind":"progress","target_user_id":"@alice:example.com","target_device_id":"device-a","task_id":"task-1","status":"running","percent":25,"message":"quarter"}}}
-    ;
+    const tool_execute_json = try makeRawToolExecuteJson(
+        testing.allocator,
+        "tool-reply-progress-1",
+        "lease-reply-tool-1",
+        "call-progress",
+        "unseal_a2d_reply",
+        "{\"kind\":\"progress\",\"target_user_id\":\"@alice:example.com\",\"target_device_id\":\"device-a\",\"task_id\":\"task-1\",\"status\":\"running\",\"percent\":25,\"message\":\"quarter\"}",
+        null,
+    );
+    defer testing.allocator.free(tool_execute_json);
     try host.handleVerifiedA2D("@alice:example.com", "device-a", tool_execute_json, 1_700_000_000_500);
 
     try testing.expectEqual(@as(usize, 3), state.send_to_device_history.items.len);
@@ -2415,10 +2553,10 @@ test "tool.execute unseal_a2d_reply can emit task.progress before returning tool
     const third_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, state.send_to_device_history.items[2]);
     defer testing.allocator.free(third_msgtype);
 
-    try testing.expectEqualStrings("tool.accepted", first_msgtype);
-    try testing.expectEqualStrings("task.progress", second_msgtype);
+    try testing.expectEqualStrings("task.progress", first_msgtype);
+    try testing.expectEqualStrings("tool.accepted", second_msgtype);
     try testing.expectEqualStrings("tool.result", third_msgtype);
-    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[1], "\"quarter\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"quarter\"") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[2], "\"completed\"") != null);
 }
 
@@ -2480,7 +2618,7 @@ test "DeviceRuntimeHost clears accepted replay when execution fails before termi
         \\{"v":1,"msgtype":"task.execute","id":"req-bad","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"taskId":"task-1"}}
     ;
     try testing.expectError(
-        error.MissingRequiredField,
+        error.MissingPrompt,
         fixture.host.handleVerifiedA2D("@alice:example.com", "device-a", malformed_task_execute_json, 1_700_000_000_001),
     );
 

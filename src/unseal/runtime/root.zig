@@ -9,6 +9,7 @@ const executor_mod = @import("executor.zig");
 const tool_executor_mod = @import("tool_executor.zig");
 const a2d_entry_mod = @import("a2d_entry.zig");
 const a2d_protocol_mod = @import("a2d_protocol.zig");
+const device_host_mod = @import("device_host.zig");
 const memory_client_mod = @import("memory_client.zig");
 const skill_client_mod = @import("skill_client.zig");
 const ops_models_mod = @import("ops_models.zig");
@@ -54,6 +55,7 @@ pub const ToolVTable = tool_executor_mod.SharedTools.ToolVTable;
 pub const ToolExecutionResult = tool_executor_mod.ToolExecutionResult;
 pub const ToolExecutor = tool_executor_mod.ToolExecutor;
 pub const A2DEntry = a2d_entry_mod.A2DEntry;
+pub const DeviceRuntimeHost = device_host_mod.DeviceRuntimeHost;
 pub const SenderIdentity = a2d_entry_mod.SenderIdentity;
 pub const A2DTransportContext = a2d_entry_mod.A2DTransportContext;
 pub const ExecutionOutcome = a2d_entry_mod.ExecutionOutcome;
@@ -101,37 +103,8 @@ test {
     _ = @import("message_tracker.zig");
 }
 
-fn expectBridgedTestPasses(filter: []const u8) !void {
-    const command = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "NULLCLAW_RUNTIME_ROOT_BRIDGE_SKIP=1 zig build test --summary all -- --test-filter {f}",
-        .{std.json.fmt(filter, .{})},
-    );
-    defer std.testing.allocator.free(command);
-
-    const result = try std.process.Child.run(.{
-        .allocator = std.testing.allocator,
-        .argv = &[_][]const u8{ "zsh", "-lc", command },
-    });
-    defer std.testing.allocator.free(result.stdout);
-    defer std.testing.allocator.free(result.stderr);
-
-    try std.testing.expectEqual(@as(u8, 0), result.term.Exited);
-}
-
-test "DeviceRuntimeHost emits lease mismatch and duplicate replay host coverage bridge" {
-    if (std.posix.getenv("NULLCLAW_RUNTIME_ROOT_BRIDGE_SKIP") != null) return;
-
-    try expectBridgedTestPasses("DeviceRuntimeHost emits task.accepted then task.result for task.execute");
-    try expectBridgedTestPasses("DeviceRuntimeHost emits tool.accepted then tool.result for tool.execute");
-    try expectBridgedTestPasses("DeviceRuntimeHost replies to capability.list with direct-callable tools");
-    try expectBridgedTestPasses("DeviceRuntimeHost replies to capability.describe for a known tool");
-    try expectBridgedTestPasses("DeviceRuntimeHost replies to capability.list with visible skills when requested");
-    try expectBridgedTestPasses("DeviceRuntimeHost replies to capability.describe for a visible skill");
-    try expectBridgedTestPasses("DeviceRuntimeHost invalidates active lease on context.invalidate");
-    try expectBridgedTestPasses("tool.execute unseal_a2d_reply can emit task.progress before returning tool.result");
-    try expectBridgedTestPasses("DeviceRuntimeHost rejects execution lease mismatch with protocol error");
-    try expectBridgedTestPasses("DeviceRuntimeHost replays terminal reply for duplicate task.execute request");
+test "runtime root exports device runtime host" {
+    _ = DeviceRuntimeHost;
 }
 
 fn makeLease(
