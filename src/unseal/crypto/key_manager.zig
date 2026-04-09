@@ -1069,7 +1069,11 @@ pub const KeyManager = struct {
             devices = try self.store.listDeviceKeysForUser(allocator, user_id);
         }
 
-        if (!hasMatchingTargetDevice(devices, target_device_id)) return KeyManagerError.NoTargetDevices;
+        if (!hasMatchingTargetDevice(devices, target_device_id)) {
+            for (devices) |*entry| entry.deinit(allocator);
+            allocator.free(devices);
+            return KeyManagerError.NoTargetDevices;
+        }
         return devices;
     }
 

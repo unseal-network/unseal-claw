@@ -1,3 +1,9 @@
+
+fn testStdoutFile() @import("std").fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
+}
+const builtin = @import("builtin");
 const std = @import("std");
 const platform = @import("../platform.zig");
 const root = @import("root.zig");
@@ -18,7 +24,7 @@ pub const CliChannel = struct {
 
     pub fn sendMessage(_: *CliChannel, _: []const u8, message: []const u8) !void {
         var out_buf: [4096]u8 = undefined;
-        var bw = std.fs.File.stdout().writer(&out_buf);
+        var bw = testStdoutFile().writer(&out_buf);
         const w = &bw.interface;
         try w.print("{s}\n", .{message});
         try w.flush();

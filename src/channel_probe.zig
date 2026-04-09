@@ -1,14 +1,21 @@
+
 /// --probe-channel-health subcommand: validate channel credentials.
 ///
 /// Usage: nullclaw --probe-channel-health --channel telegram --account default [--timeout-secs 10]
 ///
 /// Returns JSON to stdout:
 ///   {"channel":"telegram","account":"default","live_ok":false,"reason":"missing_bot_token"}
+const builtin = @import("builtin");
 const std = @import("std");
 const config_mod = @import("config.zig");
 const config_types = @import("config_types.zig");
 const channel_catalog = @import("channel_catalog.zig");
 const http_util = @import("http_util.zig");
+
+fn testStdoutFile() @import("std").fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
+}
 
 const ProbeResult = struct {
     channel: []const u8,
@@ -1049,7 +1056,7 @@ fn readChannelsObject(allocator: std.mem.Allocator) ReadConfigError!ParsedChanne
 
 fn writeResult(result: ProbeResult) !void {
     var buf: [4096]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&buf);
+    var bw = testStdoutFile().writer(&buf);
     const out = &bw.interface;
 
     try out.writeAll("{\"channel\":");

@@ -1,3 +1,8 @@
+
+fn testStdoutFile() std.fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (builtin.is_test) std.fs.File.stderr() else std.fs.File.stdout();
+}
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = if (builtin.is_test)
@@ -559,7 +564,7 @@ pub fn main() !void {
 
 fn printVersion() void {
     var buf: [256]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&buf);
+    var bw = testStdoutFile().writer(&buf);
     bw.interface.print("nullclaw {s}\n", .{yc.version.string}) catch return;
     bw.interface.flush() catch return;
 }
@@ -1084,7 +1089,7 @@ fn runSkills(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
 
         if (json_mode) {
             var buf: [65536]u8 = undefined;
-            var bw = std.fs.File.stdout().writer(&buf);
+            var bw = testStdoutFile().writer(&buf);
             const out = &bw.interface;
             out.writeAll("[") catch return;
             for (visible.skills, 0..) |skill, idx| {
@@ -1154,7 +1159,7 @@ fn runSkills(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
         const skill = findSkillByName(visible.skills, sub_args[1]) orelse {
             if (json_mode) {
                 var buf: [64]u8 = undefined;
-                var bw = std.fs.File.stdout().writer(&buf);
+                var bw = testStdoutFile().writer(&buf);
                 const out = &bw.interface;
                 out.writeAll("null\n") catch return;
                 out.flush() catch return;
@@ -1167,7 +1172,7 @@ fn runSkills(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
 
         if (json_mode) {
             var buf: [65536]u8 = undefined;
-            var bw = std.fs.File.stdout().writer(&buf);
+            var bw = testStdoutFile().writer(&buf);
             const out = &bw.interface;
             writeSkillJson(out, cfg.workspace_dir, visible.community_base, skill.*) catch return;
             out.writeAll("\n") catch return;
@@ -1457,7 +1462,7 @@ fn writeJsonNullableF32(out: anytype, value: ?f32) !void {
 
 fn writeJsonError(code: []const u8, message: []const u8, backend: ?[]const u8) void {
     var buf: [4096]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&buf);
+    var bw = testStdoutFile().writer(&buf);
     const out = &bw.interface;
 
     out.writeAll("{\"error\":") catch return;
@@ -1578,7 +1583,7 @@ fn runMemory(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
         const report = mem_rt.diagnose();
         if (json_mode) {
             var buf: [8192]u8 = undefined;
-            var bw = std.fs.File.stdout().writer(&buf);
+            var bw = testStdoutFile().writer(&buf);
             const out = &bw.interface;
             out.writeAll("{\"backend\":") catch return;
             writeJsonString(out, r.primary_backend) catch return;
@@ -1729,7 +1734,7 @@ fn runMemory(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
             defer e.deinit(allocator);
             if (json_mode) {
                 var buf: [65536]u8 = undefined;
-                var bw = std.fs.File.stdout().writer(&buf);
+                var bw = testStdoutFile().writer(&buf);
                 const out = &bw.interface;
                 out.writeAll("{\"key\":") catch return;
                 writeJsonString(out, e.key) catch return;
@@ -1754,7 +1759,7 @@ fn runMemory(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
         } else {
             if (json_mode) {
                 var buf: [64]u8 = undefined;
-                var bw = std.fs.File.stdout().writer(&buf);
+                var bw = testStdoutFile().writer(&buf);
                 const out = &bw.interface;
                 out.writeAll("null\n") catch return;
                 out.flush() catch return;
@@ -1807,7 +1812,7 @@ fn runMemory(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
 
         if (json_mode) {
             var buf: [65536]u8 = undefined;
-            var bw = std.fs.File.stdout().writer(&buf);
+            var bw = testStdoutFile().writer(&buf);
             const out = &bw.interface;
             out.writeAll("[") catch return;
             for (entries[0..shown], 0..) |e, idx| {
@@ -1881,7 +1886,7 @@ fn runMemory(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
 
         if (json_mode) {
             var buf: [65536]u8 = undefined;
-            var bw = std.fs.File.stdout().writer(&buf);
+            var bw = testStdoutFile().writer(&buf);
             const out = &bw.interface;
             out.writeAll("[") catch return;
             for (results, 0..) |rc, idx| {
@@ -2174,7 +2179,7 @@ fn runHistory(allocator: std.mem.Allocator, sub_args: []const []const u8) !void 
 
 fn writeHistoryListJson(sessions: []const yc.memory.SessionInfo, total: u64, limit: usize, offset: usize) void {
     var buf: [65536]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&buf);
+    var bw = testStdoutFile().writer(&buf);
     const out = &bw.interface;
 
     out.print("{{\"total\":{d},\"limit\":{d},\"offset\":{d},\"sessions\":[", .{ total, limit, offset }) catch return;
@@ -2194,7 +2199,7 @@ fn writeHistoryListJson(sessions: []const yc.memory.SessionInfo, total: u64, lim
 
 fn writeHistoryShowJson(session_id: []const u8, messages: []const yc.memory.DetailedMessageEntry, total: u64, limit: usize, offset: usize) void {
     var buf: [65536]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&buf);
+    var bw = testStdoutFile().writer(&buf);
     const out = &bw.interface;
 
     out.writeAll("{\"session_id\":") catch return;

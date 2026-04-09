@@ -1,16 +1,23 @@
+
 /// Export manifest JSON for nullhub integration.
 ///
 /// Generates the manifest from the same data structures used by the
 /// interactive wizard (onboard.zig) and channel catalog, ensuring a
 /// single source of truth.
+const builtin = @import("builtin");
 const std = @import("std");
 const onboard = @import("onboard.zig");
 const channel_catalog = @import("channel_catalog.zig");
 const version = @import("version.zig");
 
+fn testStdoutFile() @import("std").fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
+}
+
 pub fn run() !void {
     var buf: [65536]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&buf);
+    var bw = testStdoutFile().writer(&buf);
     const out = &bw.interface;
 
     // ── Top-level fields ─────────────────────────────────────────────

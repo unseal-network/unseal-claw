@@ -238,27 +238,13 @@ pub const UnsealChannel = struct {
             host.deinit();
             self.runtime_host = null;
         }
-        if (self.daemon) |daemon| {
-            daemon.deinit();
-            self.allocator.destroy(daemon);
-            self.daemon = null;
-        }
-        if (self.key_manager) |km| {
-            km.persistToStore() catch {};
-            km.deinit();
-            self.allocator.destroy(km);
-            self.key_manager = null;
-        }
-        if (self.store) |store| {
-            store.close();
-            self.allocator.destroy(store);
-            self.store = null;
-        }
-        if (self.matrix_client) |client| {
-            client.deinit();
-            self.allocator.destroy(client);
-            self.matrix_client = null;
-        }
+        // UnsealChannel only borrows Matrix runtime components. Their lifetime is
+        // owned by MatrixRuntimeSession or the direct test harness that injected
+        // them via setMatrixClient / field assignment.
+        self.daemon = null;
+        self.key_manager = null;
+        self.store = null;
+        self.matrix_client = null;
         if (self.access_token) |token| {
             self.allocator.free(token);
             self.access_token = null;
@@ -534,18 +520,9 @@ pub const UnsealChannel = struct {
             return false;
         };
 
-        const deadline_ns: i128 = std.time.nanoTimestamp() + @as(i128, self.approval_timeout_s) * std.time.ns_per_s;
-        const poll_ns: u64 = 200 * std.time.ns_per_ms;
-        while (std.time.nanoTimestamp() < deadline_ns) {
-            std.Thread.sleep(poll_ns);
-            switch (table.decisionFor(sender_key)) {
-                .approved => return true,
-                .denied => return false,
-                .pending => continue,
-            }
-        }
-
-        log.warn("unseal: D2D approval timeout for {s}", .{sender});
+        // First-task approval is asynchronous. Send the D2D request and let the
+        // sender retry after an auth response arrives instead of blocking the
+        // Matrix sync path inside handleA2DEvent().
         return false;
     }
 };
@@ -649,6 +626,9 @@ const CaptureState = struct {
     method: ?[]u8 = null,
     url: ?[]u8 = null,
     body: ?[]u8 = null,
+    methods: std.ArrayListUnmanaged([]u8) = .empty,
+    urls: std.ArrayListUnmanaged([]u8) = .empty,
+    bodies: std.ArrayListUnmanaged(?[]u8) = .empty,
     agent_working_memory_body: []const u8 = "{\"workingMemory\":null}",
     room_working_memory_body: []const u8 = "{\"workingMemory\":null}",
     available_skills_body: []const u8 = "{\"skills\":[]}",
@@ -658,6 +638,28 @@ const CaptureState = struct {
         if (self.method) |value| self.allocator.free(value);
         if (self.url) |value| self.allocator.free(value);
         if (self.body) |value| self.allocator.free(value);
+        for (self.methods.items) |value| self.allocator.free(value);
+        self.methods.deinit(self.allocator);
+        for (self.urls.items) |value| self.allocator.free(value);
+        self.urls.deinit(self.allocator);
+        for (self.bodies.items) |maybe_value| if (maybe_value) |value| self.allocator.free(value);
+        self.bodies.deinit(self.allocator);
+    }
+
+    fn sawRequest(self: *const CaptureState, method: []const u8, url_substring: []const u8) bool {
+        for (self.methods.items, self.urls.items) |recorded_method, recorded_url| {
+            if (std.mem.eql(u8, recorded_method, method) and std.mem.indexOf(u8, recorded_url, url_substring) != null) return true;
+        }
+        return false;
+    }
+
+    fn sawRequestBodySubstring(self: *const CaptureState, url_substring: []const u8, needle: []const u8) bool {
+        for (self.urls.items, self.bodies.items) |recorded_url, recorded_body| {
+            if (std.mem.indexOf(u8, recorded_url, url_substring) == null) continue;
+            const body = recorded_body orelse continue;
+            if (std.mem.indexOf(u8, body, needle) != null) return true;
+        }
+        return false;
     }
 };
 
@@ -673,6 +675,9 @@ fn lookupTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !c
     state.method = try state.allocator.dupe(u8, req.method);
     state.url = try state.allocator.dupe(u8, req.url);
     state.body = if (req.body) |body| try state.allocator.dupe(u8, body) else null;
+    try state.methods.append(state.allocator, try state.allocator.dupe(u8, req.method));
+    try state.urls.append(state.allocator, try state.allocator.dupe(u8, req.url));
+    try state.bodies.append(state.allocator, if (req.body) |body| try state.allocator.dupe(u8, body) else null);
 
     if (state.fail_d2d_send and std.mem.indexOf(u8, req.url, "/sendToDevice/io.unseal.d2d/") != null) {
         return .{ .status = 500, .body = try allocator.dupe(u8, "{}") };
@@ -809,7 +814,7 @@ test "eventHandler context.assign stores runtime lease and hydrates agent memory
     try std.testing.expectEqualStrings("k", lease.?.api_key);
     try std.testing.expectEqual(@as(i64, 4102444800000), lease.?.expires_at_ms);
     try std.testing.expectEqualStrings("remember cloud", ch.runtime_host.?.agent_memory_cache.get("@agent:hs").?);
-    try std.testing.expect(std.mem.indexOf(u8, state.url.?, "/chatbot/v1/agents/%40agent%3Ahs/working-memory") != null);
+    try std.testing.expect(state.sawRequest("GET", "/chatbot/v1/agents/%40agent%3Ahs/working-memory"));
 }
 
 test "eventHandler rejects context.assign without usable api key" {
@@ -952,7 +957,61 @@ test "eventHandler task.execute runs through runtime host when lease is active" 
 
     try std.testing.expect(ch.runtime_host != null);
     try std.testing.expectEqual(@as(usize, 1), ch.runtime_host.?.executor.runtime_manager.runtimes.count());
-    try std.testing.expect(std.mem.indexOf(u8, state.url.?, "/chatbot/v1/rooms/%21room%3Ahs/working-memory") != null);
+    try std.testing.expectEqualStrings("room context", ch.runtime_host.?.room_memory_cache.get("!room:hs").?);
+}
+
+test "eventHandler task.execute sends async approval request and leaves sender pending" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const credentials_path = try makeCredentialsPath(std.testing.allocator, &tmp);
+    defer std.testing.allocator.free(credentials_path);
+
+    var state = CaptureState{
+        .allocator = std.testing.allocator,
+        .agent_working_memory_body = "{\"workingMemory\":\"remember cloud\"}",
+    };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "tok",
+        "LOCALDEV",
+        lookupTransport,
+    );
+    defer client.deinit();
+
+    var ch = initTestChannel(credentials_path, "first_task");
+    defer ch.deinit();
+    ch.setMatrixClient(&client);
+
+    try ch.eventHandler().handleA2DEvent(
+        std.testing.allocator,
+        "@alice:hs",
+        "ALICEDEV",
+        "{\"msgtype\":\"context.assign\",\"content\":{\"agent\":{\"id\":\"@alice:hs\",\"apiKey\":\"k\",\"provider\":\"openai\",\"model\":\"gpt-test\",\"baseUrl\":\"https://api.example.com\"},\"soul\":\"sys\",\"expires_at\":4102444800000}}",
+    );
+    const warmed_runtime_count = ch.runtime_host.?.executor.runtime_manager.runtimes.count();
+    try std.testing.expectEqual(@as(usize, 1), warmed_runtime_count);
+
+    // Regression: first_task approval must send a D2D auth request and return
+    // immediately instead of blocking the sync loop waiting for a response.
+    try ch.eventHandler().handleA2DEvent(
+        std.testing.allocator,
+        "@alice:hs",
+        "ALICEDEV",
+        "{\"msgtype\":\"task.execute\",\"content\":{\"prompt\":\"hello daemon\"}}",
+    );
+
+    const sender_key = try approval_mod.buildSenderDeviceKey(std.testing.allocator, "@alice:hs", "ALICEDEV");
+    defer std.testing.allocator.free(sender_key);
+    try std.testing.expectEqual(@as(usize, 1), ch.approval_table.?.pendingCount());
+    try std.testing.expect(ch.approval_table.?.decisionFor(sender_key) == .pending);
+    try std.testing.expectEqual(warmed_runtime_count, ch.runtime_host.?.executor.runtime_manager.runtimes.count());
+    try std.testing.expect(state.sawRequest("PUT", "/sendToDevice/io.unseal.d2d/"));
 }
 
 test "eventHandler task.execute rolls back pending approval on send failure" {
@@ -990,6 +1049,8 @@ test "eventHandler task.execute rolls back pending approval on send failure" {
         "ALICEDEV",
         "{\"msgtype\":\"context.assign\",\"content\":{\"agent\":{\"id\":\"@alice:hs\",\"apiKey\":\"k\",\"provider\":\"openai\",\"model\":\"gpt-test\",\"baseUrl\":\"https://api.example.com\"},\"soul\":\"sys\",\"expires_at\":4102444800000}}",
     );
+    const warmed_runtime_count = ch.runtime_host.?.executor.runtime_manager.runtimes.count();
+    try std.testing.expectEqual(@as(usize, 1), warmed_runtime_count);
 
     try ch.eventHandler().handleA2DEvent(
         std.testing.allocator,
@@ -1002,8 +1063,8 @@ test "eventHandler task.execute rolls back pending approval on send failure" {
     defer std.testing.allocator.free(sender_key);
     try std.testing.expectEqual(@as(usize, 0), ch.approval_table.?.pendingCount());
     try std.testing.expect(ch.approval_table.?.decisionFor(sender_key) == .pending);
-    try std.testing.expectEqual(@as(usize, 0), ch.runtime_host.?.executor.runtime_manager.runtimes.count());
-    try std.testing.expect(std.mem.indexOf(u8, state.url.?, "/sendToDevice/io.unseal.d2d/") != null);
+    try std.testing.expectEqual(warmed_runtime_count, ch.runtime_host.?.executor.runtime_manager.runtimes.count());
+    try std.testing.expect(state.sawRequest("PUT", "/sendToDevice/io.unseal.d2d/"));
 }
 
 test "eventHandler routes D2D auth response into approval table" {

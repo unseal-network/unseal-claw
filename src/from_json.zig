@@ -1,13 +1,20 @@
+
 /// --from-json subcommand: non-interactive config generation from wizard answers.
 ///
 /// Accepts a JSON string with wizard answers, applies them to the config,
 /// saves, scaffolds the workspace, and prints {"status":"ok"} on success.
 /// Used by nullhub to configure nullclaw without interactive terminal input.
+const builtin = @import("builtin");
 const std = @import("std");
 const onboard = @import("onboard.zig");
 const channel_catalog = @import("channel_catalog.zig");
 const config_mod = @import("config.zig");
 const Config = config_mod.Config;
+
+fn testStdoutFile() @import("std").fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
+}
 
 const WizardAnswers = struct {
     provider: ?[]const u8 = null,
@@ -592,7 +599,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     // Output success as JSON to stdout
     var stdout_buf: [4096]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var bw = testStdoutFile().writer(&stdout_buf);
     try bw.interface.writeAll("{\"status\":\"ok\"}\n");
     try bw.interface.flush();
 }

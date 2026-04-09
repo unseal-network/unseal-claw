@@ -1,3 +1,4 @@
+
 //! Agent core — struct definition, turn loop, tool execution.
 //!
 //! Sub-modules: dispatcher.zig (tool call parsing), compaction.zig (history
@@ -38,6 +39,11 @@ pub const memory_loader = @import("memory_loader.zig");
 pub const commands = @import("commands.zig");
 const ParsedToolCall = dispatcher.ParsedToolCall;
 const ToolExecutionResult = dispatcher.ToolExecutionResult;
+
+fn testStdoutFile() @import("std").fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Constants
@@ -2256,7 +2262,7 @@ pub const Agent = struct {
             // so avoid writing arbitrary text that can corrupt the control channel.
             if (!builtin.is_test and display_text.len > 0 and parsed_calls.len > 0 and !is_streaming) {
                 var out_buf: [4096]u8 = undefined;
-                var bw = std.fs.File.stdout().writer(&out_buf);
+                var bw = testStdoutFile().writer(&out_buf);
                 const w = &bw.interface;
                 w.print("{s}", .{display_text}) catch {};
                 w.flush() catch {};

@@ -1,8 +1,10 @@
+
 //! CLI entry point — single-message and interactive REPL modes.
 //!
 //! Extracted from agent/root.zig. Contains `run()` (the main entry point
 //! for `nullclaw agent`) and the streaming stdout callback.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const log = std.log.scoped(.agent);
 const Config = @import("../config.zig").Config;
@@ -31,6 +33,11 @@ const streaming = @import("../streaming.zig");
 const verbose = @import("../verbose.zig");
 
 const Agent = @import("root.zig").Agent;
+
+fn testStdoutFile() @import("std").fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
+}
 
 const CliStreamCtx = struct {
     sink: streaming.Sink,
@@ -61,7 +68,7 @@ fn shouldPrintTurnResponse(supports_streaming: bool, emitted_text: bool) bool {
 fn cliStreamSinkCallback(_: *anyopaque, event: streaming.Event) void {
     if (event.stage != .chunk or event.text.len == 0) return;
     var buf: [4096]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&buf);
+    var bw = testStdoutFile().writer(&buf);
     const wr = &bw.interface;
     wr.print("{s}", .{event.text}) catch {};
     wr.flush() catch {};
@@ -334,7 +341,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     };
 
     var out_buf: [4096]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&out_buf);
+    var bw = testStdoutFile().writer(&out_buf);
     const w = &bw.interface;
 
     const message_arg = parsed_args.message_arg;

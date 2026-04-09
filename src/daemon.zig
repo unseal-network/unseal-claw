@@ -1,3 +1,4 @@
+
 //! Daemon — main event loop with component supervision.
 //!
 //! Mirrors ZeroClaw's daemon module:
@@ -6,6 +7,7 @@
 //!   - Periodic state file writing (daemon_state.json)
 //!   - Ctrl+C graceful shutdown
 
+const builtin = @import("builtin");
 const std = @import("std");
 const health = @import("health.zig");
 const Config = @import("config.zig").Config;
@@ -34,6 +36,11 @@ const Atomic = @import("portable_atomic.zig").Atomic;
 const observability = @import("observability.zig");
 
 const log = std.log.scoped(.daemon);
+
+fn testStdoutFile() @import("std").fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
+}
 
 /// How often the daemon state file is flushed (seconds).
 const STATUS_FLUSH_SECONDS: u64 = 5;
@@ -1283,7 +1290,7 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     var tunnel = startConfiguredTunnel(allocator, config, host, port, &state);
 
     var stdout_buf: [4096]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var bw = testStdoutFile().writer(&stdout_buf);
     const stdout = &bw.interface;
     if (is_unseal_mode) {
         try stdout.print("unseal runtime started\n", .{});

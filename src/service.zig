@@ -1,3 +1,4 @@
+
 //! Service management — launchd (macOS), systemd/OpenRC (Linux), and SCM (Windows).
 //!
 //! Mirrors ZeroClaw's service module: install, start, stop, restart, status, uninstall.
@@ -12,6 +13,11 @@ const http_util = @import("http_util.zig");
 const fs_compat = @import("fs_compat.zig");
 const providers = @import("providers/root.zig");
 const security = @import("security/root.zig");
+
+fn testStdoutFile() @import("std").fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
+}
 
 const SERVICE_LABEL = "com.nullclaw.daemon";
 const WINDOWS_SERVICE_NAME = "nullclaw";
@@ -241,7 +247,7 @@ fn stopServiceForRestart(allocator: std.mem.Allocator) !void {
 
 fn serviceStatus(allocator: std.mem.Allocator) !void {
     var stdout_buf: [4096]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var bw = testStdoutFile().writer(&stdout_buf);
     const w = &bw.interface;
 
     if (comptime builtin.os.tag == .macos) {

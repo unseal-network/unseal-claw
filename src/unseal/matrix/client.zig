@@ -88,6 +88,7 @@ fn appendUrlEncoded(writer: anytype, text: []const u8) !void {
 pub const ToDeviceEvent = struct {
     event_type: []const u8,
     sender: []const u8,
+    sender_device: ?[]const u8,
     content_json: []const u8,
 };
 
@@ -229,6 +230,7 @@ pub const SyncResult = struct {
         for (self.to_device_events) |ev| {
             allocator.free(ev.event_type);
             allocator.free(ev.sender);
+            if (ev.sender_device) |value| allocator.free(value);
             allocator.free(ev.content_json);
         }
         allocator.free(self.to_device_events);
@@ -993,12 +995,18 @@ pub fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncRe
                     try expectStringValue(event_obj.get("sender") orelse return error.MissingSender),
                 );
                 errdefer allocator.free(sender);
+                const sender_device: ?[]u8 = if (event_obj.get("sender_device")) |value|
+                    try allocator.dupe(u8, try expectStringValue(value))
+                else
+                    null;
+                errdefer if (sender_device) |value| allocator.free(value);
                 const content = event_obj.get("content") orelse return error.MissingContent;
                 const content_json = try std.json.Stringify.valueAlloc(allocator, content, .{});
                 errdefer allocator.free(content_json);
                 try events.append(allocator, ToDeviceEvent{
                     .event_type = ev_type,
                     .sender = sender,
+                    .sender_device = sender_device,
                     .content_json = content_json,
                 });
             }
@@ -1276,7 +1284,7 @@ fn mockSyncTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!Ht
     _ = req;
     const json =
         \\{"next_batch":"s1_token","to_device":{"events":[
-        \\  {"type":"x.unseal.task","sender":"@agent:example.com",
+        \\  {"type":"x.unseal.task","sender":"@agent:example.com","sender_device":"DEVICE2",
         \\   "content":{"task_id":"task-001","capability":"shell"}}
         \\]},"rooms":{"join":{}},"device_lists":{}}
     ;
@@ -1783,6 +1791,7 @@ test "MatrixClient.sync parses to_device events" {
     try std.testing.expectEqualStrings("s1_token", result.next_batch);
     try std.testing.expectEqual(@as(usize, 1), result.to_device_events.len);
     try std.testing.expectEqualStrings("x.unseal.task", result.to_device_events[0].event_type);
+    try std.testing.expectEqualStrings("DEVICE2", result.to_device_events[0].sender_device.?);
 }
 
 test "MatrixClient.sendToDevice calls transport with correct URL" {

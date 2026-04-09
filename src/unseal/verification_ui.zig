@@ -1,3 +1,9 @@
+
+fn testStdoutFile() @import("std").fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
+}
+const builtin = @import("builtin");
 const std = @import("std");
 const device_verification_mod = @import("crypto/device_verification.zig");
 
@@ -15,7 +21,7 @@ fn readLine(buf: []u8) !?[]const u8 {
 
 pub fn displayVerificationMenu() !device_verification_mod.VerificationMethod {
     var stdout_buf: [1024]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var bw = testStdoutFile().writer(&stdout_buf);
     const w = &bw.interface;
 
     try w.print("\n=== Device Verification ===\n", .{});
@@ -42,7 +48,7 @@ pub fn displayVerificationMenu() !device_verification_mod.VerificationMethod {
 
 pub fn displayQRCode(qr_data: []const u8) !void {
     var stdout_buf: [1024]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var bw = testStdoutFile().writer(&stdout_buf);
     const w = &bw.interface;
 
     try w.print("\n", .{});
@@ -61,7 +67,7 @@ pub fn displayQRCode(qr_data: []const u8) !void {
 
 pub fn promptRecoveryKey() ![]u8 {
     var stdout_buf: [256]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var bw = testStdoutFile().writer(&stdout_buf);
     const w = &bw.interface;
     try w.print("\nEnter recovery key: ", .{});
     try w.flush();

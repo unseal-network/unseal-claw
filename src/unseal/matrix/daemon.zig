@@ -1125,7 +1125,7 @@ pub const MatrixDaemon = struct {
                 }
 
                 log.info("dispatch plaintext a2d from {s}", .{event.sender});
-                try appendA2DDispatch(allocator, pending_dispatches, event.sender, "", event.content_json);
+                try appendA2DDispatch(allocator, pending_dispatches, event.sender, event.sender_device orelse "", event.content_json);
                 continue;
             }
 
@@ -2330,6 +2330,7 @@ test "MatrixDaemon.processToDevice decrypts room_key and retries pending A2D" {
     const events = [_]client_mod.ToDeviceEvent{.{
         .event_type = "m.room.encrypted",
         .sender = "@alice:hs",
+        .sender_device = null,
         .content_json =
         \\{"sender_key":"curve-alice","ciphertext":{"curve-me":{"body":"abc","type":0}}}
         ,
@@ -2390,6 +2391,7 @@ test "MatrixDaemon records repairable room events and retries them after forward
     const forwarded_events = [_]client_mod.ToDeviceEvent{.{
         .event_type = "m.room.encrypted",
         .sender = "@alice:hs",
+        .sender_device = null,
         .content_json =
         \\{"sender_key":"curve-alice","ciphertext":{"curve-me":{"body":"abc","type":0}}}
         ,
@@ -2443,6 +2445,7 @@ test "MatrixDaemon.processToDevice dispatches inner A2D from olm-encrypted to-de
     const events = [_]client_mod.ToDeviceEvent{.{
         .event_type = "m.room.encrypted",
         .sender = "@alice:hs",
+        .sender_device = null,
         .content_json =
         \\{"sender_key":"curve-alice","ciphertext":{"curve-me":{"body":"abc","type":0}}}
         ,
@@ -2489,6 +2492,7 @@ test "MatrixDaemon.processToDevice dispatches inner D2D from olm-encrypted to-de
     const events = [_]client_mod.ToDeviceEvent{.{
         .event_type = "m.room.encrypted",
         .sender = "@alice:hs",
+        .sender_device = null,
         .content_json =
         \\{"sender_key":"curve-alice","ciphertext":{"curve-me":{"body":"abc","type":0}}}
         ,
@@ -2528,6 +2532,7 @@ test "MatrixDaemon.processToDevice queues pending A2D when Megolm session is mis
     const events = [_]client_mod.ToDeviceEvent{.{
         .event_type = "io.unseal.a2d",
         .sender = "@alice:hs",
+        .sender_device = "ALICEDEV",
         .content_json =
         \\{"algorithm":"m.megolm.v1.aes-sha2","device_id":"ALICEDEV","session_id":"SID1","sender_key":"curve-alice","ciphertext":"cipher-a2d"}
         ,
@@ -2579,6 +2584,7 @@ test "MatrixDaemon.processToDevice dispatches Megolm A2D without device_id when 
     const events = [_]client_mod.ToDeviceEvent{.{
         .event_type = "io.unseal.a2d",
         .sender = "@alice:hs",
+        .sender_device = null,
         .content_json =
         \\{"algorithm":"m.megolm.v1.aes-sha2","session_id":"SID1","sender_key":"curve-alice","ciphertext":"cipher-a2d"}
         ,

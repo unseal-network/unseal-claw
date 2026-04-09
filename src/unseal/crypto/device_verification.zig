@@ -978,7 +978,8 @@ pub const DeviceVerification = struct {
         _: VerificationConfig,
     ) !VerificationResult {
         var stdout_buf: [1024]u8 = undefined;
-        var bw = std.fs.File.stdout().writer(&stdout_buf);
+        const output_file = if (builtin.is_test) std.fs.File.stderr() else std.fs.File.stdout();
+        var bw = output_file.writer(&stdout_buf);
         const w = &bw.interface;
 
         // Step 1: Find other verified devices that can verify us
@@ -2340,7 +2341,8 @@ pub const DeviceVerification = struct {
 
     fn displayQRCode(_: *DeviceVerification, qr_data: []const u8) !void {
         var stdout_buf: [1024]u8 = undefined;
-        var bw = std.fs.File.stdout().writer(&stdout_buf);
+        const output_file = if (builtin.is_test) std.fs.File.stderr() else std.fs.File.stdout();
+        var bw = output_file.writer(&stdout_buf);
         const w = &bw.interface;
 
         try w.print("\n", .{});
@@ -2387,7 +2389,8 @@ pub const DeviceVerification = struct {
         const decimal = device_verification_messages.deriveDecimalFromBytes(sas_bytes[0..5]);
 
         var stdout_buf: [512]u8 = undefined;
-        var bw = std.fs.File.stdout().writer(&stdout_buf);
+        const output_file = if (builtin.is_test) std.fs.File.stderr() else std.fs.File.stdout();
+        var bw = output_file.writer(&stdout_buf);
         const w = &bw.interface;
         try w.print("\n", .{});
         try w.print("=== VERIFY THESE NUMBERS MATCH ON YOUR OTHER DEVICE ===\n", .{});
@@ -3068,7 +3071,8 @@ pub const DeviceVerification = struct {
         defer result.deinit(self.allocator);
 
         var stdout_buf: [256]u8 = undefined;
-        var bw = std.fs.File.stdout().writer(&stdout_buf);
+        const output_file = if (builtin.is_test) std.fs.File.stderr() else std.fs.File.stdout();
+        var bw = output_file.writer(&stdout_buf);
         const w = &bw.interface;
         switch (result.status) {
             .restored => try w.print("Device cross-signed successfully using recovery key.\n", .{}),
@@ -3107,7 +3111,8 @@ pub const DeviceVerification = struct {
 
     fn promptRecoveryKey(_: *DeviceVerification) ![]u8 {
         var stdout_buf: [256]u8 = undefined;
-        var bw = std.fs.File.stdout().writer(&stdout_buf);
+        const output_file = if (builtin.is_test) std.fs.File.stderr() else std.fs.File.stdout();
+        var bw = output_file.writer(&stdout_buf);
         const w = &bw.interface;
         try w.print("\nEnter recovery key: ", .{});
         try w.flush();
@@ -3147,7 +3152,8 @@ pub const DeviceVerification = struct {
 
     fn displayEmojiSAS(_: *DeviceVerification, emoji: [7][]const u8) !void {
         var stdout_buf: [512]u8 = undefined;
-        var bw = std.fs.File.stdout().writer(&stdout_buf);
+        const output_file = if (builtin.is_test) std.fs.File.stderr() else std.fs.File.stdout();
+        var bw = output_file.writer(&stdout_buf);
         const w = &bw.interface;
         try w.print("\n", .{});
         try w.print("=== VERIFY THESE EMOJI MATCH ON YOUR OTHER DEVICE ===\n", .{});
@@ -3845,6 +3851,9 @@ fn badMacResponderTransportMock(
     };
 }
 
+// Regression: `zig build test` runs test binaries with `--listen=-`, so tests
+// must not write verification prompts to process stdout or they corrupt the
+// test runner protocol and hang the full suite.
 test "responder path uses initiator transaction id across accept key mac and done" {
     const allocator = std.testing.allocator;
     var harness = try VerificationDaemonHarness.init(allocator);
@@ -3948,14 +3957,14 @@ test "responder path uses initiator transaction id across accept key mac and don
     );
     defer session.deinit();
 
-    var stdout_buf: [512]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
     const result = try dv.handleEmojiResponder(
         responderTransportMock,
         "OTHER_DEV",
         start_content,
         &session,
-        &bw.interface,
+        &output.writer,
     );
 
     try std.testing.expect(result.success);
@@ -4080,14 +4089,14 @@ test "responder path accepts mac and done in the same sync batch" {
     );
     defer session.deinit();
 
-    var stdout_buf: [512]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
     const result = try dv.handleEmojiResponder(
         responderTransportMock,
         "OTHER_DEV",
         start_content,
         &session,
-        &bw.interface,
+        &output.writer,
     );
 
     try std.testing.expect(result.success);
@@ -4207,14 +4216,14 @@ test "responder path accepts Element-style multi-key mac payloads" {
     );
     defer session.deinit();
 
-    var stdout_buf: [512]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
     const result = try dv.handleEmojiResponder(
         responderTransportMock,
         "OTHER_DEV",
         start_content,
         &session,
-        &bw.interface,
+        &output.writer,
     );
 
     try std.testing.expect(result.success);
@@ -4349,8 +4358,8 @@ test "responder path rejects malformed mac payload before done" {
     );
     defer session.deinit();
 
-    var stdout_buf: [512]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
     try std.testing.expectError(
         error.InvalidMacPayload,
         dv.handleEmojiResponder(
@@ -4358,7 +4367,7 @@ test "responder path rejects malformed mac payload before done" {
             "OTHER_DEV",
             start_content,
             &session,
-            &bw.interface,
+            &output.writer,
         ),
     );
 

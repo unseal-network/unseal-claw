@@ -1522,6 +1522,21 @@ fn extractA2DMsgtypeFromSendBody(allocator: std.mem.Allocator, body: []const u8)
     return try allocator.dupe(u8, payload.get("msgtype").?.string);
 }
 
+fn extractTaskResultMessageFromSendBody(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const messages = root.get("messages").?.object;
+    var user_it = messages.iterator();
+    const user_entry = user_it.next() orelse return error.MissingUserEntry;
+    const devices = user_entry.value_ptr.object;
+    var device_it = devices.iterator();
+    const device_entry = device_it.next() orelse return error.MissingDeviceEntry;
+    const payload = device_entry.value_ptr.object;
+    const content = payload.get("content").?.object;
+    return try allocator.dupe(u8, content.get("message").?.string);
+}
+
 fn makeHost(
     allocator: std.mem.Allocator,
     matrix_client: *client_mod.MatrixClient,
@@ -1762,9 +1777,14 @@ test "DeviceRuntimeHost emits task.accepted then task.result for task.execute" {
     defer testing.allocator.free(first_msgtype);
     const second_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, fixture.state.send_to_device_history.items[1]);
     defer testing.allocator.free(second_msgtype);
+    const second_message = try extractTaskResultMessageFromSendBody(testing.allocator, fixture.state.send_to_device_history.items[1]);
+    defer testing.allocator.free(second_message);
 
     try testing.expectEqualStrings("task.accepted", first_msgtype);
     try testing.expectEqualStrings("task.result", second_msgtype);
+    try testing.expect(std.mem.startsWith(u8, second_message, "local-runtime:"));
+    try testing.expect(!std.mem.containsAtLeast(u8, second_message, 1, "runtime="));
+    try testing.expect(!std.mem.containsAtLeast(u8, second_message, 1, "previous_prompt="));
 }
 
 test "DeviceRuntimeHost replies to capability.list with direct-callable tools" {

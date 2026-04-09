@@ -20,6 +20,13 @@ fn applyLiveMatrixIdentity(
     channel.user_id = user_id;
 }
 
+fn clearBorrowedSessionBindings(channel: *channel_mod.UnsealChannel) void {
+    channel.matrix_client = null;
+    channel.key_manager = null;
+    channel.daemon = null;
+    channel.store = null;
+}
+
 pub const IngressRuntime = struct {
     allocator: std.mem.Allocator,
     config: config_mod.Config,
@@ -53,7 +60,10 @@ pub const IngressRuntime = struct {
 
         const unseal_config = self.config.channels.unsealPrimary() orelse return error.MissingUnsealChannel;
         self.channel = channel_mod.UnsealChannel.initFromConfig(allocator, unseal_config);
-        errdefer self.channel.deinit();
+        errdefer {
+            clearBorrowedSessionBindings(&self.channel);
+            self.channel.deinit();
+        }
 
         self.channel.setMatrixClient(self.session.client());
         self.channel.key_manager = self.session.keyManager();
@@ -90,10 +100,7 @@ pub const IngressRuntime = struct {
     }
 
     pub fn deinit(self: *IngressRuntime) void {
-        self.channel.matrix_client = null;
-        self.channel.key_manager = null;
-        self.channel.daemon = null;
-        self.channel.store = null;
+        clearBorrowedSessionBindings(&self.channel);
         self.session.deinit();
         self.channel.deinit();
         self.config.deinit();
@@ -142,11 +149,36 @@ const TestTransportState = struct {
     last_url: ?[]u8 = null,
     last_body: ?[]u8 = null,
     agent_working_memory_body: []const u8 = "{\"workingMemory\":\"remember cloud\"}",
+    methods: std.ArrayListUnmanaged([]u8) = .empty,
+    urls: std.ArrayListUnmanaged([]u8) = .empty,
+    bodies: std.ArrayListUnmanaged(?[]u8) = .empty,
 
     fn deinit(self: *TestTransportState) void {
         if (self.last_method) |value| self.allocator.free(value);
         if (self.last_url) |value| self.allocator.free(value);
         if (self.last_body) |value| self.allocator.free(value);
+        for (self.methods.items) |value| self.allocator.free(value);
+        self.methods.deinit(self.allocator);
+        for (self.urls.items) |value| self.allocator.free(value);
+        self.urls.deinit(self.allocator);
+        for (self.bodies.items) |maybe_value| if (maybe_value) |value| self.allocator.free(value);
+        self.bodies.deinit(self.allocator);
+    }
+
+    fn sawRequest(self: *const TestTransportState, method: []const u8, url_substring: []const u8) bool {
+        for (self.methods.items, self.urls.items) |recorded_method, recorded_url| {
+            if (std.mem.eql(u8, recorded_method, method) and std.mem.indexOf(u8, recorded_url, url_substring) != null) return true;
+        }
+        return false;
+    }
+
+    fn sawRequestBodySubstring(self: *const TestTransportState, url_substring: []const u8, needle: []const u8) bool {
+        for (self.urls.items, self.bodies.items) |recorded_url, recorded_body| {
+            if (std.mem.indexOf(u8, recorded_url, url_substring) == null) continue;
+            const body = recorded_body orelse continue;
+            if (std.mem.indexOf(u8, body, needle) != null) return true;
+        }
+        return false;
     }
 };
 
@@ -159,6 +191,9 @@ fn captureRequest(state: *TestTransportState, req: client_mod.HttpRequest) !void
     state.last_method = try state.allocator.dupe(u8, req.method);
     state.last_url = try state.allocator.dupe(u8, req.url);
     state.last_body = if (req.body) |body| try state.allocator.dupe(u8, body) else null;
+    try state.methods.append(state.allocator, try state.allocator.dupe(u8, req.method));
+    try state.urls.append(state.allocator, try state.allocator.dupe(u8, req.url));
+    try state.bodies.append(state.allocator, if (req.body) |body| try state.allocator.dupe(u8, body) else null);
 }
 
 fn testTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !client_mod.HttpResponse {
@@ -173,6 +208,16 @@ fn testTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !cli
                 \\  {"type":"io.unseal.a2d","sender":"@agent:hs.example","sender_device":"AGENTDEV","content":{"msgtype":"context.assign","content":{"agent":{"id":"@agent:hs.example","apiKey":"sk-live","provider":"custom-provider","model":"gpt-4","baseUrl":"https://api.example.com"},"soul":"runtime soul","expires_at":4102444800000}}},
                 \\  {"type":"io.unseal.a2d","sender":"@agent:hs.example","sender_device":"AGENTDEV","content":{"msgtype":"task.execute","content":{"taskId":"task-1","prompt":"hello runtime"}}}
                 \\]},"rooms":{"join":{}},"device_lists":{"changed":[]}}
+            ),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/keys/query") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(
+                u8,
+                "{\"device_keys\":{\"@agent:hs.example\":{\"AGENTDEV\":{\"user_id\":\"@agent:hs.example\",\"device_id\":\"AGENTDEV\",\"keys\":{\"curve25519:AGENTDEV\":\"curve-agent\",\"ed25519:AGENTDEV\":\"sign-agent\"}}}}}",
             ),
         };
     }
@@ -204,11 +249,54 @@ fn testTransportNoContextAssign(allocator: std.mem.Allocator, req: client_mod.Ht
         };
     }
 
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/keys/query") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(
+                u8,
+                "{\"device_keys\":{\"@agent:hs.example\":{\"AGENTDEV\":{\"user_id\":\"@agent:hs.example\",\"device_id\":\"AGENTDEV\",\"keys\":{\"curve25519:AGENTDEV\":\"curve-agent\",\"ed25519:AGENTDEV\":\"sign-agent\"}}}}}",
+            ),
+        };
+    }
+
     return .{ .status = 200, .body = try allocator.dupe(u8, "{}") };
+}
+
+fn seedAgentDeviceKey(session: *setup_mod.MatrixRuntimeSession) !void {
+    try session.store().saveDeviceKey(
+        "@agent:hs.example",
+        "AGENTDEV",
+        "curve-agent",
+        "sign-agent",
+        "{\"user_id\":\"@agent:hs.example\",\"device_id\":\"AGENTDEV\",\"keys\":{\"curve25519:AGENTDEV\":\"curve-agent\",\"ed25519:AGENTDEV\":\"sign-agent\"}}",
+        false,
+    );
+}
+
+fn makeIngressCredentialsPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const runtime_dir = try std.fs.path.join(allocator, &.{ tmp_path, "runtime" });
+    defer allocator.free(runtime_dir);
+    try std.fs.cwd().makePath(runtime_dir);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ runtime_dir, "credentials.json" });
+    errdefer allocator.free(creds_path);
+    try std.fs.cwd().writeFile(.{
+        .sub_path = creds_path,
+        .data = "{\"homeserver\":\"https://hs.example\",\"access_token\":\"tok\",\"device_id\":\"DEV\",\"user_id\":\"@me:hs.example\"}",
+    });
+    return creds_path;
 }
 
 test "IngressRuntime attaches live Matrix handler and routes task.execute through runtime host" {
     const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const creds_path = try makeIngressCredentialsPath(allocator, &tmp);
+    defer allocator.free(creds_path);
+
     var state = TestTransportState{ .allocator = allocator };
     test_transport_state = &state;
     defer {
@@ -231,7 +319,7 @@ test "IngressRuntime attaches live Matrix handler and routes task.execute throug
                     .homeserver = "https://hs.example",
                     .device_id = "DEV",
                     .user_id = "@me:hs.example",
-                    .credentials_path = "/tmp/nullclaw-unseal-runtime/credentials.json",
+                    .credentials_path = creds_path,
                     .approval_mode = "off",
                     .approval_timeout_s = 300,
                     .context_request_timeout_s = 60,
@@ -241,30 +329,38 @@ test "IngressRuntime attaches live Matrix handler and routes task.execute throug
         },
     };
 
-    const session = try setup_mod.startMatrixRuntimeSession(
+    var session = try setup_mod.startMatrixRuntimeSession(
         allocator,
         testTransport,
         "https://hs.example",
         "tok",
         "DEV",
         "@me:hs.example",
-        "/tmp/nullclaw-unseal-runtime/credentials.json",
+        creds_path,
     );
 
+    try seedAgentDeviceKey(&session);
     var runtime = try IngressRuntime.attach(allocator, config, session);
     defer runtime.deinit();
+    runtime.channel.key_manager = null;
 
     try runtime.sessionPtr().daemon().syncOnce(allocator);
 
     try std.testing.expect(runtime.channel.runtime_host != null);
     try std.testing.expectEqual(@as(usize, 1), runtime.channel.runtime_host.?.executor.runtime_manager.runtimes.count());
     try std.testing.expectEqualStrings("remember cloud", runtime.channel.runtime_host.?.agent_memory_cache.get("@agent:hs.example").?);
-    try std.testing.expectEqualStrings("GET", state.last_method.?);
-    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/chatbot/v1/agents/%40agent%3Ahs.example/working-memory") != null);
+    try std.testing.expect(state.sawRequest("PUT", "/sendToDevice/io.unseal.a2d/"));
+    try std.testing.expect(state.sawRequestBodySubstring("/sendToDevice/io.unseal.a2d/", "@agent:hs.example"));
+    try std.testing.expect(state.sawRequestBodySubstring("/sendToDevice/io.unseal.a2d/", "\"AGENTDEV\""));
 }
 
 test "IngressRuntime uses the live Matrix client for context requests" {
     const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const creds_path = try makeIngressCredentialsPath(allocator, &tmp);
+    defer allocator.free(creds_path);
+
     var state = TestTransportState{ .allocator = allocator };
     test_transport_state = &state;
     defer {
@@ -287,7 +383,7 @@ test "IngressRuntime uses the live Matrix client for context requests" {
                     .homeserver = "https://hs.example",
                     .device_id = "DEV",
                     .user_id = "@me:hs.example",
-                    .credentials_path = "/tmp/nullclaw-unseal-runtime/credentials.json",
+                    .credentials_path = creds_path,
                     .approval_mode = "off",
                     .approval_timeout_s = 300,
                     .context_request_timeout_s = 60,
@@ -297,29 +393,35 @@ test "IngressRuntime uses the live Matrix client for context requests" {
         },
     };
 
-    const session = try setup_mod.startMatrixRuntimeSession(
+    var session = try setup_mod.startMatrixRuntimeSession(
         allocator,
         testTransportNoContextAssign,
         "https://hs.example",
         "tok",
         "DEV",
         "@me:hs.example",
-        "/tmp/nullclaw-unseal-runtime/credentials.json",
+        creds_path,
     );
 
+    try seedAgentDeviceKey(&session);
     var runtime = try IngressRuntime.attach(allocator, config, session);
     defer runtime.deinit();
+    runtime.channel.key_manager = null;
 
     try runtime.sessionPtr().daemon().syncOnce(allocator);
 
-    try std.testing.expectEqualStrings("PUT", state.last_method.?);
-    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/sendToDevice/io.unseal.a2d/") != null);
-    try std.testing.expect(std.mem.indexOf(u8, state.last_body.?, "@agent:hs.example") != null);
-    try std.testing.expect(std.mem.indexOf(u8, state.last_body.?, "\"AGENTDEV\"") != null);
+    try std.testing.expect(state.sawRequest("PUT", "/sendToDevice/io.unseal.a2d/"));
+    try std.testing.expect(state.sawRequestBodySubstring("/sendToDevice/io.unseal.a2d/", "@agent:hs.example"));
+    try std.testing.expect(state.sawRequestBodySubstring("/sendToDevice/io.unseal.a2d/", "\"AGENTDEV\""));
 }
 
 test "IngressRuntime.initFromLogin overlays live identity for first-task approval compatibility" {
     const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const creds_path = try makeIngressCredentialsPath(allocator, &tmp);
+    defer allocator.free(creds_path);
+
     var state = TestTransportState{ .allocator = allocator };
     test_transport_state = &state;
     defer {
@@ -330,7 +432,7 @@ test "IngressRuntime.initFromLogin overlays live identity for first-task approva
     var runtime = try IngressRuntime.initFromLogin(
         allocator,
         "https://hs.example",
-        "/tmp/nullclaw-unseal-runtime/credentials.json",
+        creds_path,
         testTransport,
         "tok",
         "DEV",
@@ -344,10 +446,9 @@ test "IngressRuntime.initFromLogin overlays live identity for first-task approva
 
     try runtime.sessionPtr().daemon().syncOnce(allocator);
 
-    try std.testing.expectEqualStrings("PUT", state.last_method.?);
-    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/sendToDevice/io.unseal.d2d/") != null);
-    try std.testing.expect(std.mem.indexOf(u8, state.last_body.?, "@me:hs.example") != null);
-    try std.testing.expect(std.mem.indexOf(u8, state.last_body.?, "\"request_id\"") != null);
+    try std.testing.expect(state.sawRequest("PUT", "/sendToDevice/io.unseal.d2d/"));
+    try std.testing.expect(state.sawRequestBodySubstring("/sendToDevice/io.unseal.d2d/", "@me:hs.example"));
+    try std.testing.expect(state.sawRequestBodySubstring("/sendToDevice/io.unseal.d2d/", "\"request_id\""));
 }
 
 test "IngressRuntime.attach releases owned config and session when unseal channel is missing" {

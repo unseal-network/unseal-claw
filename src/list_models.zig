@@ -1,9 +1,16 @@
+
 /// --list-models subcommand: output available models for a provider as JSON array.
 ///
 /// Used by nullhub to populate the dynamic model selector during onboarding.
 /// Delegates to onboard.fetchModels which handles caching, fallbacks, and API calls.
+const builtin = @import("builtin");
 const std = @import("std");
 const onboard = @import("onboard.zig");
+
+fn testStdoutFile() @import("std").fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
+}
 
 fn writeModelsJson(out: *std.Io.Writer, models: []const []const u8) !void {
     try out.writeByte('[');
@@ -51,7 +58,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     // Output as JSON array to stdout
     var stdout_buf: [65536]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var bw = testStdoutFile().writer(&stdout_buf);
     const out = &bw.interface;
     try writeModelsJson(out, models);
     try bw.interface.flush();

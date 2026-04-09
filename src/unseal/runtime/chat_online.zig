@@ -176,7 +176,14 @@ const DefaultBackend = struct {
 
         const readiness = try read_mod.readMatrixRuntimeReadiness(&store, allocator);
         defer readiness.deinit(allocator);
-        return readiness.state == .ready;
+        if (readiness.state != .ready) return false;
+        return try setup_mod.syncLoopOwnerRunning(
+            allocator,
+            creds.homeserver,
+            creds.user_id,
+            creds.device_id,
+            credentials_path,
+        );
     }
 
     fn resolveAgentUserId(
@@ -470,6 +477,41 @@ fn tryDupJsonString(allocator: std.mem.Allocator, value: std.json.Value) !?[]u8 
     };
 }
 
+fn extractPreferredAssistantBody(
+    allocator: std.mem.Allocator,
+    reply: ops_models_mod.HistoryEvent,
+) ![]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, reply.normalized_content_json, .{}) catch {
+        return try allocator.dupe(u8, reply.body orelse "");
+    };
+    defer parsed.deinit();
+
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return try allocator.dupe(u8, reply.body orelse ""),
+    };
+    const content = if (root.get("content")) |content_value|
+        switch (content_value) {
+            .object => |object| object,
+            else => root,
+        }
+    else
+        root;
+
+    if (content.get("m.new_content")) |new_content_value| {
+        switch (new_content_value) {
+            .object => |object| {
+                if (object.get("body")) |body_value| {
+                    if (try tryDupJsonString(allocator, body_value)) |body| return body;
+                }
+            },
+            else => {},
+        }
+    }
+
+    return try allocator.dupe(u8, reply.body orelse "");
+}
+
 fn dupOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
     return if (value) |actual| try allocator.dupe(u8, actual) else null;
 }
@@ -483,13 +525,14 @@ fn buildSingleTurnResult(
     assistant_output: []const u8,
     room_history_count: usize,
 ) !chat_models_mod.SingleTurnResult {
+    _ = assistant_output;
     const dm_room_id = try allocator.dupe(u8, send_result.destination);
     errdefer allocator.free(dm_room_id);
     const resolved_agent_id = try allocator.dupe(u8, target_user_id);
     errdefer allocator.free(resolved_agent_id);
     const runtime_identity = try std.fmt.allocPrint(allocator, "online:{s}", .{send_result.destination});
     errdefer allocator.free(runtime_identity);
-    const assistant_output_copy = try allocator.dupe(u8, assistant_output);
+    const assistant_output_copy = try extractPreferredAssistantBody(allocator, reply);
     errdefer allocator.free(assistant_output_copy);
 
     const sent_event_id = try dupOptional(allocator, send_result.event_id);
@@ -1013,8 +1056,8 @@ test "online chat ignores interim thinking placeholder replies" {
             .message_type = @constCast("m.text"),
             .is_encrypted = false,
             .is_decrypted = true,
-            .raw_content_json = @constCast("{\"body\":\"final answer\"}"),
-            .normalized_content_json = @constCast("{\"body\":\"final answer\"}"),
+            .raw_content_json = @constCast("{\"body\":\"final answer\",\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":\"$thinking\"}}"),
+            .normalized_content_json = @constCast("{\"body\":\"final answer\",\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":\"$thinking\"}}"),
         },
     };
 
@@ -1231,6 +1274,48 @@ test "online chat prefers replacement tied to thinking stream id" {
 
     try std.testing.expectEqualStrings("$final", reply.event_id);
     try std.testing.expectEqualStrings("final answer", reply.body.?);
+}
+
+test "online chat single turn result prefers m.new_content body over edit fallback body" {
+    const allocator = std.testing.allocator;
+
+    const send_result = ops_models_mod.SendResult{
+        .destination = @constCast("!dm:example.com"),
+        .event_type = @constCast("m.room.message"),
+        .event_id = @constCast("$sent"),
+        .transaction_id = @constCast("txn-1"),
+        .route_kind = .direct_message,
+        .direct_message_resolution = .existing,
+        .direct_message_route = null,
+        .target_user_id = @constCast("@agent:example.com"),
+    };
+    const reply = ops_models_mod.HistoryEvent{
+        .event_order = 12,
+        .room_id = @constCast("!dm:example.com"),
+        .event_id = @constCast("$reply"),
+        .sender = @constCast("@agent:example.com"),
+        .event_type = @constCast("m.room.message"),
+        .origin_server_ts = 10_002,
+        .body = @constCast("* fallback body"),
+        .message_type = @constCast("m.text"),
+        .is_encrypted = false,
+        .is_decrypted = true,
+        .raw_content_json = @constCast("{\"body\":\"* fallback body\",\"m.new_content\":{\"body\":\"clean body\"}}"),
+        .normalized_content_json = @constCast("{\"content\":{\"body\":\"* fallback body\",\"m.new_content\":{\"body\":\"clean body\"}}}"),
+    };
+
+    var result = try buildSingleTurnResult(
+        allocator,
+        "@agent:example.com",
+        "@agent:example.com",
+        send_result,
+        reply,
+        reply.body.?,
+        3,
+    );
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqualStrings("clean body", result.assistant_output);
 }
 
 test "online chat accepts reply already present in baseline history after send" {

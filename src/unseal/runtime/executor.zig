@@ -32,6 +32,7 @@ pub const Executor = struct {
         if (request.mode != .conversational_turn) return error.UnsupportedExecutionMode;
         try spec.validate();
         try request.validate();
+        if (request.room_id == null) return error.UnsupportedSessionShape;
 
         return try self.runtime_manager.executeConversationTurn(spec, request);
     }
@@ -146,8 +147,8 @@ test "executor routes a room turn without matrix parsing" {
 
     try testing.expectEqual(@as(usize, 1), result.session_turn_index);
     try testing.expectEqual(@as(usize, 1), result.room_history_count);
+    try testing.expect(std.mem.startsWith(u8, result.assistant_output, "local-runtime:"));
     try testing.expect(std.mem.containsAtLeast(u8, result.assistant_output, 1, "hello runtime"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.assistant_output, 1, "previous_prompt=none"));
 }
 
 test "executor preserves continuity on repeated room turns" {
@@ -178,7 +179,8 @@ test "executor preserves continuity on repeated room turns" {
 
     try testing.expectEqual(@as(usize, 2), second_result.session_turn_index);
     try testing.expectEqual(@as(usize, 2), second_result.room_history_count);
-    try testing.expect(std.mem.containsAtLeast(u8, second_result.assistant_output, 1, "previous_prompt=first executor prompt"));
+    try testing.expect(std.mem.startsWith(u8, second_result.assistant_output, "local-runtime:"));
+    try testing.expect(std.mem.containsAtLeast(u8, second_result.assistant_output, 1, "second executor prompt"));
 }
 
 test "executor isolates distinct runtime identities" {
@@ -218,7 +220,7 @@ test "executor isolates distinct runtime identities" {
 
     try testing.expect(!std.mem.eql(u8, result_a.runtime_identity, result_b.runtime_identity));
     try testing.expectEqual(@as(usize, 1), result_b.room_history_count);
-    try testing.expect(std.mem.containsAtLeast(u8, result_b.assistant_output, 1, "previous_prompt=none"));
+    try testing.expect(std.mem.startsWith(u8, result_b.assistant_output, "local-runtime:"));
 }
 
 test "executor isolates runtimes by sender user id for identical specs" {
@@ -276,7 +278,7 @@ test "executor isolates runtimes by sender user id for identical specs" {
 
     try testing.expectEqual(@as(usize, 1), result_a.session_turn_index);
     try testing.expectEqual(@as(usize, 1), result_b.session_turn_index);
-    try testing.expect(std.mem.containsAtLeast(u8, result_b.assistant_output, 1, "previous_prompt=none"));
+    try testing.expect(std.mem.startsWith(u8, result_b.assistant_output, "local-runtime:"));
 }
 
 test "executor executes delegated task directly when tool is configured" {
@@ -536,5 +538,6 @@ test "executor invalid conversation turn does not replace cached runtime" {
 
     try testing.expectEqual(@as(usize, 2), second_result.session_turn_index);
     try testing.expectEqual(@as(usize, 2), second_result.room_history_count);
-    try testing.expect(std.mem.containsAtLeast(u8, second_result.assistant_output, 1, "previous_prompt=first prompt"));
+    try testing.expect(std.mem.startsWith(u8, second_result.assistant_output, "local-runtime:"));
+    try testing.expect(std.mem.containsAtLeast(u8, second_result.assistant_output, 1, "second prompt"));
 }

@@ -1,3 +1,9 @@
+
+fn testStdoutFile() @import("std").fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
+}
+const builtin = @import("builtin");
 const std = @import("std");
 const config_mod = @import("config.zig");
 const codex_support = @import("codex_support.zig");
@@ -217,7 +223,7 @@ fn probeCliProvider(
 
 fn writeProbeResult(result: ProbeResult) !void {
     var stdout_buf: [2048]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var bw = testStdoutFile().writer(&stdout_buf);
     const out = &bw.interface;
 
     try out.writeAll("{\"provider\":");

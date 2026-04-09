@@ -2,6 +2,7 @@ const std = @import("std");
 
 const execution_planner_mod = @import("execution_planner.zig");
 const execution_request_mod = @import("execution_request.zig");
+const live_runtime_host_mod = @import("live_runtime_host.zig");
 const runtime_mod = @import("runtime.zig");
 const runtime_spec_mod = @import("runtime_spec.zig");
 
@@ -16,7 +17,7 @@ fn updateBytes(hasher: anytype, bytes: []const u8) void {
 
 pub const RuntimeManager = struct {
     allocator: std.mem.Allocator,
-    runtimes: std.StringHashMapUnmanaged(*runtime_mod.Runtime) = .empty,
+    runtimes: std.StringHashMapUnmanaged(*live_runtime_host_mod.LiveRuntimeHost) = .empty,
     runtime_order: std.ArrayListUnmanaged([]const u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) RuntimeManager {
@@ -39,11 +40,14 @@ pub const RuntimeManager = struct {
         self.* = undefined;
     }
 
-    fn createRuntime(self: *RuntimeManager, spec: runtime_spec_mod.RuntimeSpec) !*runtime_mod.Runtime {
-        const runtime_ptr = try self.allocator.create(runtime_mod.Runtime);
+    fn createRuntime(self: *RuntimeManager, spec: runtime_spec_mod.RuntimeSpec) !*live_runtime_host_mod.LiveRuntimeHost {
+        const runtime_ptr = try self.allocator.create(live_runtime_host_mod.LiveRuntimeHost);
         errdefer self.allocator.destroy(runtime_ptr);
 
-        runtime_ptr.* = try runtime_mod.Runtime.init(self.allocator, spec);
+        runtime_ptr.* = try live_runtime_host_mod.LiveRuntimeHost.init(self.allocator, spec);
+        // Regression: LiveRuntimeHost test backing contains vtable interfaces
+        // that must be rebound after the host is copied into its final storage.
+        runtime_ptr.refreshInternalBindings();
         errdefer runtime_ptr.deinit();
 
         return runtime_ptr;
@@ -96,7 +100,7 @@ pub const RuntimeManager = struct {
         self: *RuntimeManager,
         runtime_key: []const u8,
         spec: runtime_spec_mod.RuntimeSpec,
-    ) !*runtime_mod.Runtime {
+    ) !*live_runtime_host_mod.LiveRuntimeHost {
         if (self.runtimes.getPtr(runtime_key)) |runtime_ptr| {
             const reuse_decision = try execution_planner_mod.ExecutionPlanner.decideRuntimeReuse(runtime_ptr.*.spec().*, spec);
             if (reuse_decision == .reuse) {
@@ -167,9 +171,6 @@ pub const RuntimeManager = struct {
         try spec.validate();
         try request.validate();
 
-        var session_key = try execution_planner_mod.ExecutionPlanner.deriveSessionKey(self.allocator, request);
-        defer session_key.deinit(self.allocator);
-
         const runtime_key = try makeRuntimeKey(
             self.allocator,
             request.sender_user_id,
@@ -237,7 +238,7 @@ test "runtime manager isolates sender users with identical specs" {
 
     try testing.expectEqual(@as(usize, 1), result_a.session_turn_index);
     try testing.expectEqual(@as(usize, 1), result_b.session_turn_index);
-    try testing.expect(std.mem.containsAtLeast(u8, result_b.assistant_output, 1, "previous_prompt=none"));
+    try testing.expect(std.mem.startsWith(u8, result_b.assistant_output, "local-runtime:"));
 }
 
 test "runtime manager key derivation rejects legacy delimiter collisions" {
@@ -316,7 +317,7 @@ test "runtime manager isolates same sender across distinct agent ids" {
 
     try testing.expectEqual(@as(usize, 1), result_a.session_turn_index);
     try testing.expectEqual(@as(usize, 1), result_b.session_turn_index);
-    try testing.expect(std.mem.containsAtLeast(u8, result_b.assistant_output, 1, "previous_prompt=none"));
+    try testing.expect(std.mem.startsWith(u8, result_b.assistant_output, "local-runtime:"));
 }
 
 test "runtime manager isolates same sender and agent across distinct device ids" {
@@ -373,7 +374,7 @@ test "runtime manager isolates same sender and agent across distinct device ids"
 
     try testing.expectEqual(@as(usize, 1), result_a.session_turn_index);
     try testing.expectEqual(@as(usize, 1), result_b.session_turn_index);
-    try testing.expect(std.mem.containsAtLeast(u8, result_b.assistant_output, 1, "previous_prompt=none"));
+    try testing.expect(std.mem.startsWith(u8, result_b.assistant_output, "local-runtime:"));
 }
 
 test "runtime manager evicts oldest sender runtime when cache limit is exceeded" {
@@ -482,7 +483,7 @@ test "runtime manager evicts oldest sender runtime when cache limit is exceeded"
     defer first_result_again.deinit();
 
     try testing.expectEqual(@as(usize, 1), first_result_again.session_turn_index);
-    try testing.expect(std.mem.containsAtLeast(u8, first_result_again.assistant_output, 1, "previous_prompt=none"));
+    try testing.expect(std.mem.startsWith(u8, first_result_again.assistant_output, "local-runtime:"));
 }
 
 test "runtime manager touch keeps reused runtime from being evicted next" {

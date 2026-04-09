@@ -1,3 +1,4 @@
+
 //! Onboarding — interactive setup wizard and quick setup for nullclaw.
 //!
 //! Mirrors ZeroClaw's onboard module:
@@ -25,6 +26,11 @@ const json_util = @import("json_util.zig");
 const util = @import("util.zig");
 const bootstrap_mod = @import("bootstrap/root.zig");
 const gemini_cli_mod = @import("providers/gemini_cli.zig");
+
+fn testStdoutFile() @import("std").fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
+}
 
 // ── Constants ────────────────────────────────────────────────────
 
@@ -900,7 +906,7 @@ pub fn initFreshConfig(backing_allocator: std.mem.Allocator) !Config {
 /// Non-interactive setup: generates a sensible default config.
 pub fn runQuickSetup(allocator: std.mem.Allocator, api_key: ?[]const u8, provider: ?[]const u8, model: ?[]const u8, memory_backend: ?[]const u8) !void {
     var stdout_buf: [4096]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var bw = testStdoutFile().writer(&stdout_buf);
     const stdout = &bw.interface;
     try stdout.writeAll(BANNER);
     try stdout.writeAll("  Quick Setup -- generating config with sensible defaults...\n\n");
@@ -999,7 +1005,7 @@ fn ensureSecretsEncryptionEnabled(cfg: *const Config) Config.ValidationError!voi
 /// Reconfigure channels and allowlists only (preserves existing config).
 pub fn runChannelsOnly(allocator: std.mem.Allocator) !void {
     var stdout_buf: [4096]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var bw = testStdoutFile().writer(&stdout_buf);
     const stdout = &bw.interface;
     var input_buf: [512]u8 = undefined;
     resetStdinLineReader();
@@ -1905,7 +1911,7 @@ fn nakRun(allocator: std.mem.Allocator, argv: []const []const u8) ?[]u8 {
 /// Interactive wizard entry point — runs the full setup interactively.
 pub fn runWizard(allocator: std.mem.Allocator) !void {
     var stdout_buf: [4096]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var bw = testStdoutFile().writer(&stdout_buf);
     const out = &bw.interface;
     resetStdinLineReader();
     try out.writeAll(BANNER);
@@ -2292,7 +2298,7 @@ const catalog_providers = [_]ModelsCatalogProvider{
 /// Saves results to models_cache.json in the config directory.
 pub fn runModelsRefresh(allocator: std.mem.Allocator) !void {
     var stdout_buf: [4096]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var bw = testStdoutFile().writer(&stdout_buf);
     const out = &bw.interface;
     try out.writeAll("Refreshing model catalog...\n");
     try out.flush();

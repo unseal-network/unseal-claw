@@ -1,3 +1,4 @@
+
 //! HTTP Gateway — lightweight HTTP server for nullclaw.
 //!
 //! Mirrors ZeroClaw's axum-based gateway with:
@@ -10,6 +11,7 @@
 //!
 //! Uses std.http.Server (built-in, no external deps).
 
+const builtin = @import("builtin");
 const std = @import("std");
 const build_options = @import("build_options");
 const daemon = @import("daemon.zig");
@@ -39,6 +41,11 @@ const channel_adapters = @import("channel_adapters.zig");
 const cron_mod = @import("cron.zig");
 const ConversationContext = @import("agent/prompt.zig").ConversationContext;
 const buildConversationContext = @import("agent/prompt.zig").buildConversationContext;
+
+fn testStdoutFile() @import("std").fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
+}
 
 /// Maximum request body size (64KB) — prevents memory exhaustion.
 pub const MAX_BODY_SIZE: usize = 65_536;
@@ -5161,7 +5168,7 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16, config_ptr
     defer server.deinit();
 
     var stdout_buf: [4096]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    var bw = testStdoutFile().writer(&stdout_buf);
     const stdout = &bw.interface;
     try stdout.print("Gateway listening on {s}:{d}\n", .{ host, port });
     try stdout.flush();

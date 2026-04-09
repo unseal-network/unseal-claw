@@ -1,3 +1,8 @@
+
+fn testStdoutFile() @import("std").fs.File {
+    // Regression: zig test --listen=- uses stdout for the test protocol.
+    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
+}
 const builtin = @import("builtin");
 const std = @import("std");
 const yc = @import("nullclaw");
@@ -85,12 +90,12 @@ pub fn parseCliOptions(args: []const []const u8) CliOptions {
 }
 
 fn printUsage() void {
-    std.fs.File.stdout().writeAll(USAGE) catch {};
+    testStdoutFile().writeAll(USAGE) catch {};
 }
 
 fn printVersion() void {
     var buf: [64]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&buf);
+    var bw = testStdoutFile().writer(&buf);
     bw.interface.print("unseal {s}\n", .{VERSION}) catch {};
     bw.interface.flush() catch {};
 }
@@ -151,14 +156,14 @@ fn ensureLoggedIn(
         }
 
         var buf: [512]u8 = undefined;
-        var bw = std.fs.File.stdout().writer(&buf);
+        var bw = testStdoutFile().writer(&buf);
         bw.interface.print("Logged in as {s} on {s}\n", .{ creds.user_id, creds.homeserver }) catch {};
         bw.interface.flush() catch {};
         return .{ .creds = creds, .fresh_login = false };
     }
 
     var bw_buf: [256]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&bw_buf);
+    var bw = testStdoutFile().writer(&bw_buf);
     try bw.interface.print("No credentials found. Starting login to {s}...\n", .{homeserver});
     try bw.interface.flush();
 
@@ -238,7 +243,7 @@ fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
     };
 
     var bw_buf: [256]u8 = undefined;
-    var bw = std.fs.File.stdout().writer(&bw_buf);
+    var bw = testStdoutFile().writer(&bw_buf);
     try bw.interface.print("unseal runtime starting (homeserver={s})\n", .{login.creds.homeserver});
     try bw.interface.flush();
 
@@ -313,7 +318,7 @@ pub fn run(allocator: std.mem.Allocator) !void {
     defer std.process.argsFree(allocator, args);
     var out_buf: [1024]u8 = undefined;
     var err_buf: [1024]u8 = undefined;
-    var stdout = std.fs.File.stdout().writer(&out_buf);
+    var stdout = testStdoutFile().writer(&out_buf);
     var stderr = std.fs.File.stderr().writer(&err_buf);
     try runWithArgs(allocator, args, &stdout.interface, &stderr.interface);
     try stdout.interface.flush();
