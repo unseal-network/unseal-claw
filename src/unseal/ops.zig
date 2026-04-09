@@ -1389,6 +1389,10 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
         try printUsage(stdout);
         return;
     }
+    if (std.mem.eql(u8, args[0], "help") or std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
+        try printUsage(stdout);
+        return;
+    }
 
     if (isReadOnlyCommand(args[0])) {
         return ops_surface_mod.run(allocator, args, stdout, stderr);
@@ -3474,6 +3478,19 @@ test "ops bare command prints grouped help" {
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops devices [--json]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops verification-status [--json]"));
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "ops help flag prints grouped help without error" {
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(std.testing.allocator, &.{"--help"}, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "Read commands:"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "Messaging commands:"));
 }
 
 // Regression: read commands must stay store-only and should not depend on the

@@ -129,6 +129,28 @@ fn flushIfSupported(writer: anytype) void {
     }
 }
 
+fn flushAllowingPipeClose(writer: anytype) !void {
+    const writer_type = @TypeOf(writer);
+    switch (@typeInfo(writer_type)) {
+        .pointer => {
+            if (@hasDecl(@TypeOf(writer.*), "flush")) {
+                writer.flush() catch |err| switch (@as(anyerror, err)) {
+                    error.BrokenPipe, error.WriteFailed => {},
+                    else => return err,
+                };
+            }
+        },
+        else => {
+            if (@hasDecl(writer_type, "flush")) {
+                writer.flush() catch |err| switch (@as(anyerror, err)) {
+                    error.BrokenPipe, error.WriteFailed => {},
+                    else => return err,
+                };
+            }
+        },
+    }
+}
+
 fn ensureLoggedIn(
     allocator: std.mem.Allocator,
     homeserver: []const u8,
@@ -374,8 +396,8 @@ pub fn run(allocator: std.mem.Allocator) !void {
     var stdout = testStdoutFile().writer(&out_buf);
     var stderr = std.fs.File.stderr().writer(&err_buf);
     try runWithArgs(allocator, args, &stdout.interface, &stderr.interface);
-    try stdout.interface.flush();
-    try stderr.interface.flush();
+    try flushAllowingPipeClose(&stdout.interface);
+    try flushAllowingPipeClose(&stderr.interface);
 }
 
 test "parseCliOptions detects --unseal-verify-debug and no subcommand" {
@@ -409,6 +431,39 @@ test "subcommandRequiresLogin gates ops and chat but not help paths" {
     try std.testing.expect(!subcommandRequiresLogin("chat", &.{}));
     try std.testing.expect(!subcommandRequiresLogin("chat", &.{"--help"}));
     try std.testing.expect(subcommandRequiresLogin("chat", &.{ "--agent", "Cloud Agent", "--message", "hello" }));
+}
+
+const BrokenPipeFlushWriter = struct {
+    fn flush(_: *BrokenPipeFlushWriter) error{BrokenPipe}!void {
+        return error.BrokenPipe;
+    }
+};
+
+const WriteFailedFlushWriter = struct {
+    fn flush(_: *WriteFailedFlushWriter) error{WriteFailed}!void {
+        return error.WriteFailed;
+    }
+};
+
+const UnexpectedFlushWriter = struct {
+    fn flush(_: *UnexpectedFlushWriter) error{AccessDenied}!void {
+        return error.AccessDenied;
+    }
+};
+
+test "flushAllowingPipeClose tolerates broken pipe and write failed" {
+    // Regression: piping `unseal ... --json` into a consumer like `head` must not fail
+    // after the command already wrote its output and only the final flush sees a closed pipe.
+    var broken = BrokenPipeFlushWriter{};
+    try flushAllowingPipeClose(&broken);
+
+    var write_failed = WriteFailedFlushWriter{};
+    try flushAllowingPipeClose(&write_failed);
+}
+
+test "flushAllowingPipeClose still propagates unexpected flush errors" {
+    var writer = UnexpectedFlushWriter{};
+    try std.testing.expectError(error.AccessDenied, flushAllowingPipeClose(&writer));
 }
 
 test "runWithArgs routes ops to grouped help without error" {
