@@ -30,8 +30,16 @@ fn writeJsonOptionalI64(writer: anytype, value: ?i64) !void {
 fn renderRoomSummaryText(writer: anytype, room: ops_models_mod.RoomSummary) !void {
     try writer.print("{s}", .{room.room_id});
     try writer.print("\t{s}", .{room.lifecycle_state});
-    if (room.name) |value| try writer.print("\t{s}", .{value});
-    if (room.encryption_algorithm) |value| try writer.print("\t{s}", .{value});
+    if (room.name) |value| {
+        try writer.print("\t{s}", .{value});
+    } else {
+        try writer.writeAll("\t<none>");
+    }
+    if (room.encryption_algorithm) |value| {
+        try writer.print("\t{s}", .{value});
+    } else {
+        try writer.writeAll("\t<none>");
+    }
     try writer.writeByte('\n');
 }
 
@@ -102,6 +110,16 @@ fn renderRoomStateSummaryText(writer: anytype, row: ops_models_mod.RoomStateSumm
     try writer.print("{s}\t{s}\t{s}\t{s}\t{s}\n", .{ row.room_id, row.lifecycle_state, row.event_type, row.state_key, row.content_json });
 }
 
+fn renderAccountDataSummaryText(writer: anytype, row: ops_models_mod.AccountDataSummary) !void {
+    try writer.print("{s}\t", .{row.scope});
+    if (row.room_id) |value| {
+        try writer.print("{s}\t", .{value});
+    } else {
+        try writer.writeAll("<account>\t");
+    }
+    try writer.print("{s}\t{s}\n", .{ row.event_type, row.content_json });
+}
+
 fn historyEventTextPayload(event: ops_models_mod.HistoryEvent) []const u8 {
     if (event.body) |body| return body;
     if (event.is_encrypted and !event.is_decrypted) return "encrypted message (not decrypted)";
@@ -110,12 +128,39 @@ fn historyEventTextPayload(event: ops_models_mod.HistoryEvent) []const u8 {
 
 fn renderHistoryEventText(writer: anytype, event: ops_models_mod.HistoryEvent) !void {
     const payload = historyEventTextPayload(event);
-    try writer.print("{d}\t{s}\t{s}\t{s}\n", .{
+    try writer.print("{d}\t{s}\t{s}\t{s}\t", .{
         event.origin_server_ts,
         event.event_id,
         event.sender,
         payload,
     });
+    if (event.relation_summary.kind) |kind| {
+        try writer.print("{s}\t", .{kind});
+    } else {
+        try writer.writeAll("<none>\t");
+    }
+    if (event.relation_summary.related_event_id) |related_event_id| {
+        try writer.print("{s}\t", .{related_event_id});
+    } else {
+        try writer.writeAll("<none>\t");
+    }
+    try writer.print("{d}\t", .{event.receipt_summary.receipt_count});
+    if (event.receipt_summary.latest_user_id) |value| {
+        try writer.print("{s}\t", .{value});
+    } else {
+        try writer.writeAll("<none>\t");
+    }
+    if (event.receipt_summary.latest_receipt_type) |value| {
+        try writer.print("{s}\t", .{value});
+    } else {
+        try writer.writeAll("<none>\t");
+    }
+    if (event.receipt_summary.latest_receipt_ts) |value| {
+        try writer.print("{d}", .{value});
+    } else {
+        try writer.writeAll("<never>");
+    }
+    try writer.writeByte('\n');
 }
 
 fn renderSyncStatusText(writer: anytype, status: ops_models_mod.SyncStatus) !void {
@@ -313,6 +358,38 @@ fn renderMatrixRuntimeRoomKeyActivityText(
     }
 }
 
+fn renderMatrixRuntimeReceiptStatusText(
+    writer: anytype,
+    status: ops_models_mod.MatrixRuntimeReceiptStatus,
+) !void {
+    try writer.print("receipt_status.receipt_count\t{d}\n", .{status.receipt_count});
+    if (status.latest_room_id) |value| {
+        try writer.print("receipt_status.latest_room_id\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("receipt_status.latest_room_id\t<none>\n");
+    }
+    if (status.latest_event_id) |value| {
+        try writer.print("receipt_status.latest_event_id\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("receipt_status.latest_event_id\t<none>\n");
+    }
+    if (status.latest_user_id) |value| {
+        try writer.print("receipt_status.latest_user_id\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("receipt_status.latest_user_id\t<none>\n");
+    }
+    if (status.latest_receipt_type) |value| {
+        try writer.print("receipt_status.latest_receipt_type\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("receipt_status.latest_receipt_type\t<none>\n");
+    }
+    if (status.latest_receipt_ts) |value| {
+        try writer.print("receipt_status.latest_receipt_ts\t{d}\n", .{value});
+    } else {
+        try writer.writeAll("receipt_status.latest_receipt_ts\t<never>\n");
+    }
+}
+
 fn renderRuntimeOperatorStatusText(writer: anytype, status: ops_models_mod.MatrixRuntimeOperatorStatus) !void {
     try writer.print("verification_status.current_device_is_cross_signed\t{}\n", .{status.verification_status.current_device_is_cross_signed});
     try writer.print("verification_status.ssss_default_key_present\t{}\n", .{status.verification_status.ssss_default_key_present});
@@ -338,6 +415,7 @@ fn renderRuntimeOperatorStatusText(writer: anytype, status: ops_models_mod.Matri
     try writer.print("pending_to_device_key_events\t{d}\n", .{status.pending_to_device_key_events});
     try renderMatrixRuntimeDeviceKeyRefreshFailureText(writer, status.device_key_refresh_failure);
     try renderMatrixRuntimeRoomKeyActivityText(writer, status.room_key_activity);
+    try renderMatrixRuntimeReceiptStatusText(writer, status.receipt_status);
 }
 
 fn renderRuntimeStatusText(writer: anytype, status: ops_models_mod.RuntimeStatus) !void {
@@ -443,6 +521,19 @@ fn renderRoomStateSummaryJson(writer: anytype, row: ops_models_mod.RoomStateSumm
     try writer.writeByte('}');
 }
 
+fn renderAccountDataSummaryJson(writer: anytype, row: ops_models_mod.AccountDataSummary) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"scope\":");
+    try writeJsonString(writer, row.scope);
+    try writer.writeAll(",\"room_id\":");
+    try writeJsonOptionalString(writer, row.room_id);
+    try writer.writeAll(",\"event_type\":");
+    try writeJsonString(writer, row.event_type);
+    try writer.writeAll(",\"content_json\":");
+    try writeJsonString(writer, row.content_json);
+    try writer.writeByte('}');
+}
+
 fn renderHistoryEventJson(writer: anytype, event: ops_models_mod.HistoryEvent) !void {
     try writer.writeByte('{');
     try writer.writeAll("\"room_id\":");
@@ -467,6 +558,24 @@ fn renderHistoryEventJson(writer: anytype, event: ops_models_mod.HistoryEvent) !
     try writeJsonString(writer, event.raw_content_json);
     try writer.writeAll(",\"normalized_content_json\":");
     try writeJsonString(writer, event.normalized_content_json);
+    try writer.writeAll(",\"receipt_summary\":");
+    try writer.writeByte('{');
+    try writer.writeAll("\"receipt_count\":");
+    try writer.print("{d}", .{event.receipt_summary.receipt_count});
+    try writer.writeAll(",\"latest_user_id\":");
+    try writeJsonOptionalString(writer, event.receipt_summary.latest_user_id);
+    try writer.writeAll(",\"latest_receipt_type\":");
+    try writeJsonOptionalString(writer, event.receipt_summary.latest_receipt_type);
+    try writer.writeAll(",\"latest_receipt_ts\":");
+    try writeJsonOptionalI64(writer, event.receipt_summary.latest_receipt_ts);
+    try writer.writeByte('}');
+    try writer.writeAll(",\"relation_summary\":");
+    try writer.writeByte('{');
+    try writer.writeAll("\"kind\":");
+    try writeJsonOptionalString(writer, event.relation_summary.kind);
+    try writer.writeAll(",\"related_event_id\":");
+    try writeJsonOptionalString(writer, event.relation_summary.related_event_id);
+    try writer.writeByte('}');
     try writer.writeByte('}');
 }
 
@@ -552,6 +661,26 @@ fn renderMatrixRuntimeRoomKeyActivityJson(
     try writer.writeByte('}');
 }
 
+fn renderMatrixRuntimeReceiptStatusJson(
+    writer: anytype,
+    status: ops_models_mod.MatrixRuntimeReceiptStatus,
+) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"receipt_count\":");
+    try writer.print("{d}", .{status.receipt_count});
+    try writer.writeAll(",\"latest_room_id\":");
+    try writeJsonOptionalString(writer, status.latest_room_id);
+    try writer.writeAll(",\"latest_event_id\":");
+    try writeJsonOptionalString(writer, status.latest_event_id);
+    try writer.writeAll(",\"latest_user_id\":");
+    try writeJsonOptionalString(writer, status.latest_user_id);
+    try writer.writeAll(",\"latest_receipt_type\":");
+    try writeJsonOptionalString(writer, status.latest_receipt_type);
+    try writer.writeAll(",\"latest_receipt_ts\":");
+    try writeJsonOptionalI64(writer, status.latest_receipt_ts);
+    try writer.writeByte('}');
+}
+
 fn renderRuntimeOperatorStatusJson(writer: anytype, status: ops_models_mod.MatrixRuntimeOperatorStatus) !void {
     try writer.writeByte('{');
     try writer.writeAll("\"verification_status\":");
@@ -568,6 +697,8 @@ fn renderRuntimeOperatorStatusJson(writer: anytype, status: ops_models_mod.Matri
     try renderMatrixRuntimeDeviceKeyRefreshFailureJson(writer, status.device_key_refresh_failure);
     try writer.writeAll(",\"room_key_activity\":");
     try renderMatrixRuntimeRoomKeyActivityJson(writer, status.room_key_activity);
+    try writer.writeAll(",\"receipt_status\":");
+    try renderMatrixRuntimeReceiptStatusJson(writer, status.receipt_status);
     try writer.writeByte('}');
 }
 
@@ -731,6 +862,21 @@ pub fn renderRoomStateSummaries(writer: anytype, rows: []const ops_models_mod.Ro
     }
 }
 
+pub fn renderAccountDataSummaries(writer: anytype, rows: []const ops_models_mod.AccountDataSummary, mode: OutputMode) !void {
+    switch (mode) {
+        .text => for (rows) |row| try renderAccountDataSummaryText(writer, row),
+        .json => {
+            try writer.writeByte('[');
+            for (rows, 0..) |row, index| {
+                if (index != 0) try writer.writeByte(',');
+                try renderAccountDataSummaryJson(writer, row);
+            }
+            try writer.writeByte(']');
+            try writer.writeByte('\n');
+        },
+    }
+}
+
 pub fn renderHistoryEvents(writer: anytype, events: []const ops_models_mod.HistoryEvent, mode: OutputMode) !void {
     switch (mode) {
         .text => for (events) |event| try renderHistoryEventText(writer, event),
@@ -814,6 +960,16 @@ test "renderHistoryEvents text hides undecrypted encrypted payloads" {
         .is_decrypted = false,
         .raw_content_json = "{\"ciphertext\":\"secret\"}",
         .normalized_content_json = "{\"ciphertext\":\"secret\"}",
+        .receipt_summary = .{
+            .receipt_count = 1,
+            .latest_user_id = "@bob:hs",
+            .latest_receipt_type = "m.read",
+            .latest_receipt_ts = 1234,
+        },
+        .relation_summary = .{
+            .kind = "reply",
+            .related_event_id = "$root",
+        },
     });
     defer event.deinit(std.testing.allocator);
 
@@ -822,7 +978,10 @@ test "renderHistoryEvents text hides undecrypted encrypted payloads" {
 
     try renderHistoryEvents(stdout_buf.writer(std.testing.allocator), &.{event}, .text);
 
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "encrypted message (not decrypted)") != null);
+    try std.testing.expectEqualStrings(
+        "123\t$event\t@alice:hs\tencrypted message (not decrypted)\treply\t$root\t1\t@bob:hs\tm.read\t1234\n",
+        stdout_buf.items,
+    );
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"ciphertext\":\"secret\"") == null);
 }
 
@@ -927,6 +1086,16 @@ test "renderRuntimeStatus text and json render operator markers" {
     });
     errdefer confidence_status.deinit(std.testing.allocator);
 
+    const receipt_status = try ops_models_mod.buildMatrixRuntimeReceiptStatus(std.testing.allocator, .{
+        .receipt_count = 1,
+        .latest_room_id = "!alpha:hs",
+        .latest_event_id = "$receipt",
+        .latest_user_id = "@bob:hs",
+        .latest_receipt_type = "m.read",
+        .latest_receipt_ts = 2_500,
+    });
+    errdefer receipt_status.deinit(std.testing.allocator);
+
     const sync_token = try std.testing.allocator.dupe(u8, "s-sync-status");
     errdefer std.testing.allocator.free(sync_token);
 
@@ -963,6 +1132,7 @@ test "renderRuntimeStatus text and json render operator markers" {
                 .last_request_at_ms = 222,
                 .last_withheld_at_ms = 333,
             },
+            .receipt_status = receipt_status,
         },
     );
     defer status.deinit(std.testing.allocator);
@@ -989,6 +1159,9 @@ test "renderRuntimeStatus text and json render operator markers" {
     try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "pending_undecryptable_room_events\t2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "device_key_refresh_failure.user_id\t@alice:hs\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "room_key_activity.last_withheld_at_ms\t333\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "receipt_status.receipt_count\t1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "receipt_status.latest_room_id\t!alpha:hs\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "receipt_status.latest_event_id\t$receipt\n") != null);
 
     var json_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer json_buf.deinit(std.testing.allocator);
@@ -1000,6 +1173,7 @@ test "renderRuntimeStatus text and json render operator markers" {
     try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"continuity_generation\":3") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"pending_undecryptable_room_events\":2") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"user_id\":\"@alice:hs\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"receipt_status\":{\"receipt_count\":1,\"latest_room_id\":\"!alpha:hs\",\"latest_event_id\":\"$receipt\",\"latest_user_id\":\"@bob:hs\",\"latest_receipt_type\":\"m.read\",\"latest_receipt_ts\":2500}") != null);
 }
 
 test "renderMatrixRecoveryKeyTransferSummary text and json render bounded recovery counts" {
@@ -1089,6 +1263,83 @@ test "renderRoomStateSummaries text and json render normalized room state rows" 
     try renderRoomStateSummaries(json_buf.writer(std.testing.allocator), &.{row}, .json);
     try std.testing.expectEqualStrings(
         "[{\"room_id\":\"!ops:hs\",\"lifecycle_state\":\"invite\",\"event_type\":\"m.room.encryption\",\"state_key\":\"\",\"content_json\":\"{\\\"algorithm\\\":\\\"m.megolm.v1.aes-sha2\\\"}\"}]\n",
+        json_buf.items,
+    );
+}
+
+test "renderAccountDataSummaries text and json render normalized scopes" {
+    const account = try ops_models_mod.buildAccountDataSummary(std.testing.allocator, .{
+        .scope = "account",
+        .room_id = null,
+        .event_type = "m.direct",
+        .content_json = "{\"@alice:hs\":[\"!ops:hs\"]}",
+    });
+    defer account.deinit(std.testing.allocator);
+
+    const room = try ops_models_mod.buildAccountDataSummary(std.testing.allocator, .{
+        .scope = "room",
+        .room_id = "!ops:hs",
+        .event_type = "m.tag",
+        .content_json = "{\"tags\":{\"work\":{\"order\":0.5}}}",
+    });
+    defer room.deinit(std.testing.allocator);
+
+    var text_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_buf.deinit(std.testing.allocator);
+    try renderAccountDataSummaries(text_buf.writer(std.testing.allocator), &.{ account, room }, .text);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "account\t<account>\tm.direct\t{\"@alice:hs\":[\"!ops:hs\"]}\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "room\t!ops:hs\tm.tag\t{\"tags\":{\"work\":{\"order\":0.5}}}\n") != null);
+
+    var json_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer json_buf.deinit(std.testing.allocator);
+    try renderAccountDataSummaries(json_buf.writer(std.testing.allocator), &.{ account, room }, .json);
+    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"scope\":\"account\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"room_id\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"scope\":\"room\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"room_id\":\"!ops:hs\"") != null);
+}
+
+test "renderRoomSummaries text and json render lifecycle state labels" {
+    const joined = try ops_models_mod.buildRoomSummary(std.testing.allocator, .{
+        .room_id = "!join:hs",
+        .lifecycle_state = "join",
+        .name = "Join Room",
+        .encryption_algorithm = null,
+    });
+    defer joined.deinit(std.testing.allocator);
+
+    const invited = try ops_models_mod.buildRoomSummary(std.testing.allocator, .{
+        .room_id = "!invite:hs",
+        .lifecycle_state = "invite",
+        .name = null,
+        .encryption_algorithm = null,
+    });
+    defer invited.deinit(std.testing.allocator);
+
+    const left = try ops_models_mod.buildRoomSummary(std.testing.allocator, .{
+        .room_id = "!leave:hs",
+        .lifecycle_state = "leave",
+        .name = null,
+        .encryption_algorithm = "m.megolm.v1.aes-sha2",
+    });
+    defer left.deinit(std.testing.allocator);
+
+    var text_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_buf.deinit(std.testing.allocator);
+    // Regression: room text output must stay fixed-width after lifecycle projection.
+    try renderRoomSummaries(text_buf.writer(std.testing.allocator), &.{ joined, invited, left }, .text);
+    try std.testing.expectEqualStrings(
+        "!join:hs\tjoin\tJoin Room\t<none>\n" ++
+        "!invite:hs\tinvite\t<none>\t<none>\n" ++
+        "!leave:hs\tleave\t<none>\tm.megolm.v1.aes-sha2\n",
+        text_buf.items,
+    );
+
+    var json_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer json_buf.deinit(std.testing.allocator);
+    try renderRoomSummaries(json_buf.writer(std.testing.allocator), &.{ joined, invited, left }, .json);
+    try std.testing.expectEqualStrings(
+        "[{\"room_id\":\"!join:hs\",\"lifecycle_state\":\"join\",\"name\":\"Join Room\",\"encryption_algorithm\":null},{\"room_id\":\"!invite:hs\",\"lifecycle_state\":\"invite\",\"name\":null,\"encryption_algorithm\":null},{\"room_id\":\"!leave:hs\",\"lifecycle_state\":\"leave\",\"name\":null,\"encryption_algorithm\":\"m.megolm.v1.aes-sha2\"}]\n",
         json_buf.items,
     );
 }

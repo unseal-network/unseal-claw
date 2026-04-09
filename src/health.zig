@@ -47,15 +47,21 @@ fn upsertComponent(component: []const u8, update_fn: *const fn (*ComponentHealth
     var ts_buf: [32]u8 = undefined;
     const ts_len = nowTimestamp(&ts_buf);
 
-    const gop = registry_components.getOrPut(std.heap.smp_allocator, component) catch return;
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .{
+    var entry = registry_components.getPtr(component);
+    if (entry == null) {
+        const owned_component = std.heap.smp_allocator.dupe(u8, component) catch return;
+        registry_components.put(std.heap.smp_allocator, owned_component, .{
             .status = "starting",
+        }) catch {
+            std.heap.smp_allocator.free(owned_component);
+            return;
         };
+        entry = registry_components.getPtr(component);
     }
-    update_fn(gop.value_ptr, ts_buf, ts_len);
-    gop.value_ptr.updated_at = ts_buf;
-    gop.value_ptr.updated_at_len = ts_len;
+    const value_ptr = entry orelse return;
+    update_fn(value_ptr, ts_buf, ts_len);
+    value_ptr.updated_at = ts_buf;
+    value_ptr.updated_at_len = ts_len;
 }
 
 fn markOkUpdate(entry: *ComponentHealth, ts_buf: [32]u8, ts_len: usize) void {
@@ -92,15 +98,21 @@ pub fn markComponentError(component: []const u8, err_msg: []const u8) void {
     // Set pending_error_msg INSIDE the mutex to avoid a race condition.
     pending_error_msg = err_msg;
 
-    const gop = registry_components.getOrPut(std.heap.smp_allocator, component) catch return;
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .{
+    var entry = registry_components.getPtr(component);
+    if (entry == null) {
+        const owned_component = std.heap.smp_allocator.dupe(u8, component) catch return;
+        registry_components.put(std.heap.smp_allocator, owned_component, .{
             .status = "starting",
+        }) catch {
+            std.heap.smp_allocator.free(owned_component);
+            return;
         };
+        entry = registry_components.getPtr(component);
     }
-    markErrorUpdate(gop.value_ptr, ts_buf, ts_len);
-    gop.value_ptr.updated_at = ts_buf;
-    gop.value_ptr.updated_at_len = ts_len;
+    const value_ptr = entry orelse return;
+    markErrorUpdate(value_ptr, ts_buf, ts_len);
+    value_ptr.updated_at = ts_buf;
+    value_ptr.updated_at_len = ts_len;
 }
 
 /// Bump the restart count for a component.
@@ -135,6 +147,11 @@ pub fn getComponentHealth(component: []const u8) ?ComponentHealth {
 pub fn reset() void {
     registry_mutex.lock();
     defer registry_mutex.unlock();
+    var iter = registry_components.iterator();
+    while (iter.next()) |entry| {
+        std.heap.smp_allocator.free(entry.key_ptr.*);
+    }
+    registry_components.deinit(std.heap.smp_allocator);
     registry_components = .empty;
     registry_started = false;
     registry_start_time = 0;

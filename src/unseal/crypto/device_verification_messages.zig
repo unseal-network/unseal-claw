@@ -381,7 +381,15 @@ pub fn buildSasInfoString(allocator: std.mem.Allocator, args: SasInfoArgs) ![]u8
 }
 
 fn deriveSasOkm(allocator: std.mem.Allocator, args: SasDerivationArgs) ![std.crypto.hash.sha2.Sha256.digest_length]u8 {
-    const info = try buildCanonicalSasInfoFromArgs(allocator, args);
+    const info = try buildCanonicalSasInfoFromArgs(allocator, .{
+        .initiator_user_id = args.initiator_user_id,
+        .initiator_device_id = args.initiator_device_id,
+        .initiator_pubkey_b64 = args.initiator_pubkey_b64,
+        .responder_user_id = args.responder_user_id,
+        .responder_device_id = args.responder_device_id,
+        .responder_pubkey_b64 = args.responder_pubkey_b64,
+        .transaction_id = args.transaction_id,
+    });
     defer allocator.free(info);
 
     const salt = [_]u8{0} ** 32;
@@ -1076,7 +1084,6 @@ test "production sas derivation is deterministic for canonical session inputs" {
 
 test "production sas info string uses spec concatenation without separators" {
     const info = try buildCanonicalSasInfoFromArgs(std.testing.allocator, .{
-        .shared_secret = "shared-secret-32-bytes-placeholder",
         .initiator_user_id = "@user:example.com",
         .initiator_device_id = "INIT",
         .initiator_pubkey_b64 = "initiator-pubkey-b64",

@@ -411,6 +411,7 @@ test "runWithArgs routes ops rooms json through entry wiring" {
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
     try store.upsertRoom("!alpha:hs", "Alpha", "m.megolm.v1.aes-sha2");
+    try store.upsertAccountData("", "m.direct", "{\"@alice:example.com\":[\"!alpha:hs\"]}");
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
@@ -438,7 +439,23 @@ test "runWithArgs routes ops rooms json through entry wiring" {
     );
 
     try std.testing.expectEqualStrings(
-        "[{\"room_id\":\"!alpha:hs\",\"name\":\"Alpha\",\"encryption_algorithm\":\"m.megolm.v1.aes-sha2\"}]\n",
+        "[{\"room_id\":\"!alpha:hs\",\"lifecycle_state\":\"join\",\"name\":\"Alpha\",\"encryption_algorithm\":\"m.megolm.v1.aes-sha2\"}]\n",
+        stdout_buf.items,
+    );
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+
+    try runWithArgs(
+        std.testing.allocator,
+        &.{ "unseal", "ops", "account-data", "--json" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    try std.testing.expectEqualStrings(
+        "[{\"scope\":\"account\",\"room_id\":null,\"event_type\":\"m.direct\",\"content_json\":\"{\\\"@alice:example.com\\\":[\\\"!alpha:hs\\\"]}\"}]\n",
         stdout_buf.items,
     );
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);

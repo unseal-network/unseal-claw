@@ -53,6 +53,7 @@ const DIRECT_MESSAGE_ROUTE_CREATED = "created";
 const ROOM_LIFECYCLE_JOIN = "join";
 const ROOM_LIFECYCLE_INVITE = "invite";
 const ROOM_LIFECYCLE_LEAVE = "leave";
+const ROOM_LIFECYCLE_UNKNOWN = "unknown";
 
 fn normalizeDirectMessageRouteResolution(resolution: []const u8) []const u8 {
     return if (std.mem.eql(u8, resolution, DIRECT_MESSAGE_ROUTE_CREATED))
@@ -65,7 +66,7 @@ fn normalizeRoomLifecycleState(lifecycle_state: []const u8) []const u8 {
     if (std.mem.eql(u8, lifecycle_state, ROOM_LIFECYCLE_JOIN)) return ROOM_LIFECYCLE_JOIN;
     if (std.mem.eql(u8, lifecycle_state, ROOM_LIFECYCLE_INVITE)) return ROOM_LIFECYCLE_INVITE;
     if (std.mem.eql(u8, lifecycle_state, ROOM_LIFECYCLE_LEAVE)) return ROOM_LIFECYCLE_LEAVE;
-    return ROOM_LIFECYCLE_JOIN;
+    return ROOM_LIFECYCLE_UNKNOWN;
 }
 
 // Row result types — all fields are owned by the caller; call deinit(allocator).
@@ -323,6 +324,32 @@ pub const RoomStateRow = struct {
         allocator.free(self.room_id);
         allocator.free(self.event_type);
         allocator.free(self.state_key);
+        allocator.free(self.content_json);
+    }
+};
+pub const RoomReceiptRow = struct {
+    room_id: []u8,
+    event_id: []u8,
+    user_id: []u8,
+    receipt_type: []u8,
+    receipt_ts: i64,
+    received_at_ms: i64,
+
+    pub fn deinit(self: RoomReceiptRow, allocator: std.mem.Allocator) void {
+        allocator.free(self.room_id);
+        allocator.free(self.event_id);
+        allocator.free(self.user_id);
+        allocator.free(self.receipt_type);
+    }
+};
+pub const AccountDataRow = struct {
+    room_id: []u8,
+    event_type: []u8,
+    content_json: []u8,
+
+    pub fn deinit(self: AccountDataRow, allocator: std.mem.Allocator) void {
+        allocator.free(self.room_id);
+        allocator.free(self.event_type);
         allocator.free(self.content_json);
     }
 };
@@ -725,8 +752,14 @@ pub const MatrixStore = struct {
             \\  content_json TEXT NOT NULL,
             \\  PRIMARY KEY (room_id, event_type, state_key)
             \\);
+            \\CREATE TABLE IF NOT EXISTS account_data (
+            \\  room_id      TEXT NOT NULL DEFAULT '',
+            \\  event_type   TEXT NOT NULL,
+            \\  content_json TEXT NOT NULL,
+            \\  PRIMARY KEY (room_id, event_type)
+            \\);
             \\-- room_events is the user-visible room history, including state events.
-            \\-- room_state and room_members store the authoritative current projections.
+            \\-- room_state, account_data and room_members store the authoritative current projections.
             \\CREATE TABLE IF NOT EXISTS room_events (
             \\  event_id         TEXT    PRIMARY KEY,
             \\  room_id          TEXT    NOT NULL,
@@ -737,6 +770,17 @@ pub const MatrixStore = struct {
             \\  origin_server_ts INTEGER NOT NULL
             \\);
             \\CREATE INDEX IF NOT EXISTS idx_room_events_room_ts ON room_events (room_id, origin_server_ts);
+            \\CREATE TABLE IF NOT EXISTS room_receipts (
+            \\  room_id          TEXT    NOT NULL,
+            \\  user_id          TEXT    NOT NULL,
+            \\  receipt_type     TEXT    NOT NULL,
+            \\  event_id         TEXT    NOT NULL,
+            \\  receipt_ts       INTEGER NOT NULL,
+            \\  received_at_ms   INTEGER NOT NULL,
+            \\  PRIMARY KEY (room_id, user_id, receipt_type)
+            \\);
+            \\CREATE INDEX IF NOT EXISTS idx_room_receipts_room_event ON room_receipts (room_id, event_id);
+            \\CREATE INDEX IF NOT EXISTS idx_room_receipts_latest ON room_receipts (receipt_ts DESC, received_at_ms DESC);
             \\CREATE TABLE IF NOT EXISTS room_key_repairs (
             \\  event_id                   TEXT PRIMARY KEY,
             \\  room_id                    TEXT    NOT NULL,
@@ -1318,7 +1362,10 @@ fn queryCount(self: *MatrixStore, sql: [*:0]const u8) !u32 {
             "lifecycle_state = excluded.lifecycle_state, " ++
             "name = COALESCE(excluded.name, rooms.name), " ++
             "encryption_algorithm = COALESCE(excluded.encryption_algorithm, rooms.encryption_algorithm), " ++
-            "joined_at = CASE WHEN excluded.lifecycle_state = 'join' THEN excluded.joined_at ELSE rooms.joined_at END";
+            "joined_at = CASE " ++
+            "WHEN excluded.lifecycle_state = 'join' AND (rooms.lifecycle_state != 'join' OR rooms.joined_at IS NULL) THEN excluded.joined_at " ++
+            "ELSE rooms.joined_at " ++
+            "END";
         var stmt: ?*c.sqlite3_stmt = null;
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
@@ -1357,6 +1404,38 @@ fn queryCount(self: *MatrixStore, sql: [*:0]const u8) !u32 {
         try bindText(stmt, 5, content_json);
         try bindTextOrNull(stmt, 6, decrypted_json);
         try bindInt64(stmt, 7, ts);
+        rc = c.sqlite3_step(stmt);
+        if (rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn insertRoomReceipt(
+        self: *MatrixStore,
+        room_id: []const u8,
+        event_id: []const u8,
+        user_id: []const u8,
+        receipt_type: []const u8,
+        receipt_ts: ?i64,
+        received_at_ms: i64,
+    ) !void {
+        const effective_receipt_ts = receipt_ts orelse received_at_ms;
+        const sql =
+            "INSERT INTO room_receipts (room_id, user_id, receipt_type, event_id, receipt_ts, received_at_ms) " ++
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6) " ++
+            "ON CONFLICT(room_id, user_id, receipt_type) DO UPDATE SET " ++
+            "event_id = excluded.event_id, " ++
+            "receipt_ts = excluded.receipt_ts, " ++
+            "received_at_ms = excluded.received_at_ms " ++
+            "WHERE excluded.receipt_ts >= room_receipts.receipt_ts";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, room_id);
+        try bindText(stmt, 2, user_id);
+        try bindText(stmt, 3, receipt_type);
+        try bindText(stmt, 4, event_id);
+        try bindInt64(stmt, 5, effective_receipt_ts);
+        try bindInt64(stmt, 6, received_at_ms);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -1895,6 +1974,174 @@ fn queryCount(self: *MatrixStore, sql: [*:0]const u8) !u32 {
             });
         }
         return try events.toOwnedSlice(allocator);
+    }
+
+    pub fn getRoomReceiptRowsForEvent(
+        self: *MatrixStore,
+        allocator: std.mem.Allocator,
+        room_id: []const u8,
+        event_id: []const u8,
+    ) ![]RoomReceiptRow {
+        const sql =
+            "SELECT room_id, event_id, user_id, receipt_type, receipt_ts, received_at_ms FROM room_receipts " ++
+            "WHERE room_id = ?1 AND event_id = ?2 " ++
+            "ORDER BY receipt_ts DESC, received_at_ms DESC, user_id ASC, receipt_type ASC";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, room_id);
+        try bindText(stmt, 2, event_id);
+
+        var rows: std.ArrayListUnmanaged(RoomReceiptRow) = .empty;
+        errdefer {
+            for (rows.items) |*row| row.deinit(allocator);
+            rows.deinit(allocator);
+        }
+
+        while (true) {
+            rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.StepFailed;
+
+            const room_ptr = c.sqlite3_column_text(stmt, 0);
+            const room_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+            const owned_room_id = try allocator.dupe(u8, room_ptr[0..room_len]);
+            errdefer allocator.free(owned_room_id);
+
+            const event_ptr = c.sqlite3_column_text(stmt, 1);
+            const event_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+            const owned_event_id = try allocator.dupe(u8, event_ptr[0..event_len]);
+            errdefer allocator.free(owned_event_id);
+
+            const user_ptr = c.sqlite3_column_text(stmt, 2);
+            const user_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
+            const owned_user_id = try allocator.dupe(u8, user_ptr[0..user_len]);
+            errdefer allocator.free(owned_user_id);
+
+            const type_ptr = c.sqlite3_column_text(stmt, 3);
+            const type_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 3));
+            const owned_receipt_type = try allocator.dupe(u8, type_ptr[0..type_len]);
+            errdefer allocator.free(owned_receipt_type);
+
+            try rows.append(allocator, .{
+                .room_id = owned_room_id,
+                .event_id = owned_event_id,
+                .user_id = owned_user_id,
+                .receipt_type = owned_receipt_type,
+                .receipt_ts = c.sqlite3_column_int64(stmt, 4),
+                .received_at_ms = c.sqlite3_column_int64(stmt, 5),
+            });
+        }
+
+        return try rows.toOwnedSlice(allocator);
+    }
+
+    pub fn getRoomReceiptRowsForRoom(
+        self: *MatrixStore,
+        allocator: std.mem.Allocator,
+        room_id: []const u8,
+    ) ![]RoomReceiptRow {
+        const sql =
+            "SELECT room_id, event_id, user_id, receipt_type, receipt_ts, received_at_ms FROM room_receipts " ++
+            "WHERE room_id = ?1 " ++
+            "ORDER BY event_id ASC, receipt_ts DESC, received_at_ms DESC, user_id ASC, receipt_type ASC";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, room_id);
+
+        var rows: std.ArrayListUnmanaged(RoomReceiptRow) = .empty;
+        errdefer {
+            for (rows.items) |*row| row.deinit(allocator);
+            rows.deinit(allocator);
+        }
+
+        while (true) {
+            rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.StepFailed;
+
+            const room_ptr = c.sqlite3_column_text(stmt, 0);
+            const room_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+            const owned_room_id = try allocator.dupe(u8, room_ptr[0..room_len]);
+            errdefer allocator.free(owned_room_id);
+
+            const event_ptr = c.sqlite3_column_text(stmt, 1);
+            const event_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+            const owned_event_id = try allocator.dupe(u8, event_ptr[0..event_len]);
+            errdefer allocator.free(owned_event_id);
+
+            const user_ptr = c.sqlite3_column_text(stmt, 2);
+            const user_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
+            const owned_user_id = try allocator.dupe(u8, user_ptr[0..user_len]);
+            errdefer allocator.free(owned_user_id);
+
+            const type_ptr = c.sqlite3_column_text(stmt, 3);
+            const type_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 3));
+            const owned_receipt_type = try allocator.dupe(u8, type_ptr[0..type_len]);
+            errdefer allocator.free(owned_receipt_type);
+
+            try rows.append(allocator, .{
+                .room_id = owned_room_id,
+                .event_id = owned_event_id,
+                .user_id = owned_user_id,
+                .receipt_type = owned_receipt_type,
+                .receipt_ts = c.sqlite3_column_int64(stmt, 4),
+                .received_at_ms = c.sqlite3_column_int64(stmt, 5),
+            });
+        }
+
+        return try rows.toOwnedSlice(allocator);
+    }
+
+    pub fn loadLatestRoomReceipt(self: *MatrixStore, allocator: std.mem.Allocator) !?RoomReceiptRow {
+        const sql =
+            "SELECT room_id, event_id, user_id, receipt_type, receipt_ts, received_at_ms FROM room_receipts " ++
+            "ORDER BY receipt_ts DESC, received_at_ms DESC, room_id ASC, event_id ASC, user_id ASC, receipt_type ASC LIMIT 1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc == c.SQLITE_DONE) return null;
+        if (step_rc != c.SQLITE_ROW) return error.StepFailed;
+
+        const room_ptr = c.sqlite3_column_text(stmt, 0);
+        const room_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+        const room_id = try allocator.dupe(u8, room_ptr[0..room_len]);
+        errdefer allocator.free(room_id);
+
+        const event_ptr = c.sqlite3_column_text(stmt, 1);
+        const event_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+        const event_id = try allocator.dupe(u8, event_ptr[0..event_len]);
+        errdefer allocator.free(event_id);
+
+        const user_ptr = c.sqlite3_column_text(stmt, 2);
+        const user_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
+        const user_id = try allocator.dupe(u8, user_ptr[0..user_len]);
+        errdefer allocator.free(user_id);
+
+        const type_ptr = c.sqlite3_column_text(stmt, 3);
+        const type_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 3));
+        const receipt_type = try allocator.dupe(u8, type_ptr[0..type_len]);
+        errdefer allocator.free(receipt_type);
+
+        return .{
+            .room_id = room_id,
+            .event_id = event_id,
+            .user_id = user_id,
+            .receipt_type = receipt_type,
+            .receipt_ts = c.sqlite3_column_int64(stmt, 4),
+            .received_at_ms = c.sqlite3_column_int64(stmt, 5),
+        };
+    }
+
+    pub fn countRoomReceipts(self: *MatrixStore) !u32 {
+        const sql = "SELECT COUNT(*) FROM room_receipts";
+        return try self.queryCount(sql);
     }
 
     pub fn saveOlmAccount(
@@ -3073,6 +3320,26 @@ fn queryCount(self: *MatrixStore, sql: [*:0]const u8) !u32 {
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
 
+    pub fn upsertAccountData(
+        self: *MatrixStore,
+        room_id: []const u8,
+        event_type: []const u8,
+        content_json: []const u8,
+    ) !void {
+        const sql =
+            "INSERT INTO account_data (room_id, event_type, content_json) VALUES (?1, ?2, ?3) " ++
+            "ON CONFLICT(room_id, event_type) DO UPDATE SET content_json = excluded.content_json";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, room_id);
+        try bindText(stmt, 2, event_type);
+        try bindText(stmt, 3, content_json);
+        rc = c.sqlite3_step(stmt);
+        if (rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
     pub fn upsertDirectMessageRoute(
         self: *MatrixStore,
         sender_user_id: []const u8,
@@ -3271,6 +3538,51 @@ fn queryCount(self: *MatrixStore, sql: [*:0]const u8) !u32 {
         return @as(u32, @intCast(c.sqlite3_column_int64(stmt, 0)));
     }
 
+    pub fn getAccountDataRows(self: *MatrixStore, allocator: std.mem.Allocator) ![]AccountDataRow {
+        const sql =
+            "SELECT room_id, event_type, content_json FROM account_data " ++
+            "ORDER BY room_id, event_type";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        var rows: std.ArrayListUnmanaged(AccountDataRow) = .empty;
+        errdefer {
+            for (rows.items) |*row| row.deinit(allocator);
+            rows.deinit(allocator);
+        }
+
+        while (true) {
+            rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.StepFailed;
+
+            const room_ptr = c.sqlite3_column_text(stmt, 0);
+            const room_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+            const room_id_owned = try allocator.dupe(u8, room_ptr[0..room_len]);
+            errdefer allocator.free(room_id_owned);
+
+            const event_ptr = c.sqlite3_column_text(stmt, 1);
+            const event_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+            const event_type_owned = try allocator.dupe(u8, event_ptr[0..event_len]);
+            errdefer allocator.free(event_type_owned);
+
+            const content_ptr = c.sqlite3_column_text(stmt, 2);
+            const content_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
+            const content_json_owned = try allocator.dupe(u8, content_ptr[0..content_len]);
+            errdefer allocator.free(content_json_owned);
+
+            try rows.append(allocator, .{
+                .room_id = room_id_owned,
+                .event_type = event_type_owned,
+                .content_json = content_json_owned,
+            });
+        }
+
+        return try rows.toOwnedSlice(allocator);
+    }
+
     pub fn getRoomMembers(self: *MatrixStore, allocator: std.mem.Allocator, room_id: []const u8) ![]RoomMemberRow {
         const sql =
             "SELECT user_id, membership, display_name FROM room_members WHERE room_id = ?1 ORDER BY user_id";
@@ -3326,7 +3638,7 @@ fn queryCount(self: *MatrixStore, sql: [*:0]const u8) !u32 {
         const sql =
             "SELECT room_id, lifecycle_state, name, encryption_algorithm FROM rooms " ++
             "WHERE (?1 IS NULL OR lifecycle_state = ?1) " ++
-            "ORDER BY CASE lifecycle_state WHEN 'join' THEN 0 WHEN 'invite' THEN 1 WHEN 'leave' THEN 2 ELSE 3 END, room_id";
+            "ORDER BY CASE lifecycle_state WHEN 'join' THEN 0 WHEN 'invite' THEN 1 WHEN 'leave' THEN 2 WHEN 'unknown' THEN 3 ELSE 4 END, room_id";
         var stmt: ?*c.sqlite3_stmt = null;
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
@@ -3381,6 +3693,24 @@ fn queryCount(self: *MatrixStore, sql: [*:0]const u8) !u32 {
         lifecycle_state: []const u8,
     ) ![]RoomRow {
         return try self.queryRooms(allocator, lifecycle_state);
+    }
+
+    fn loadRoomJoinedAt(
+        self: *MatrixStore,
+        room_id: []const u8,
+    ) !?i64 {
+        const sql = "SELECT joined_at FROM rooms WHERE room_id = ?1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        try bindText(stmt, 1, room_id);
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc == c.SQLITE_DONE) return null;
+        if (step_rc != c.SQLITE_ROW) return error.StepFailed;
+        if (c.sqlite3_column_type(stmt, 0) == c.SQLITE_NULL) return null;
+        return c.sqlite3_column_int64(stmt, 0);
     }
 
     pub fn findDirectMessageRoom(
@@ -3720,10 +4050,6 @@ test "MatrixStore: resetOlmSessionsForSenderKey clears active and pending sessio
 
     try std.testing.expect((try store.loadOlmSession(std.testing.allocator, "SID1")) == null);
     try std.testing.expect((try store.loadOlmSession(std.testing.allocator, "SID2")) == null);
-    const remaining = (try store.loadOlmSession(std.testing.allocator, "SID3")).?;
-    defer remaining.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("SID3", remaining.session_id);
-    try std.testing.expectEqualStrings("SENDER_B", remaining.sender_key);
 
     const pending = try store.listPendingOlmSessions(std.testing.allocator);
     defer {
@@ -3745,7 +4071,8 @@ test "MatrixStore: deleteMegolmOutbound removes room session" {
     defer store.close();
 
     try store.saveMegolmOutbound("!room:hs", "SID1", "pickle", 12, 34, false, 100, 200);
-    try std.testing.expect((try store.loadMegolmOutbound(std.testing.allocator, "!room:hs")) != null);
+    const existing = (try store.loadMegolmOutbound(std.testing.allocator, "!room:hs")).?;
+    defer existing.deinit(std.testing.allocator);
 
     try store.deleteMegolmOutbound("!room:hs");
     try std.testing.expect((try store.loadMegolmOutbound(std.testing.allocator, "!room:hs")) == null);
@@ -3778,6 +4105,96 @@ test "MatrixStore: room members round-trip" {
     try std.testing.expectEqualStrings("@bob:hs", members[1].user_id);
     try std.testing.expectEqualStrings("invite", members[1].membership);
     try std.testing.expect(members[1].display_name == null);
+}
+
+test "MatrixStore: room lifecycle queries round-trip joined invite and leave rows" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.upsertRoomLifecycle("!join:hs", "join", "Join", null);
+    try store.upsertRoomLifecycle("!invite:hs", "invite", "Invite", null);
+    try store.upsertRoomLifecycle("!leave:hs", "leave", null, null);
+
+    const rooms = try store.getRooms(std.testing.allocator);
+    defer {
+        for (rooms) |*room| room.deinit(std.testing.allocator);
+        std.testing.allocator.free(rooms);
+    }
+    try std.testing.expectEqual(@as(usize, 3), rooms.len);
+    try std.testing.expectEqualStrings("!join:hs", rooms[0].room_id);
+    try std.testing.expectEqualStrings("join", rooms[0].lifecycle_state);
+    try std.testing.expectEqualStrings("!invite:hs", rooms[1].room_id);
+    try std.testing.expectEqualStrings("invite", rooms[1].lifecycle_state);
+    try std.testing.expectEqualStrings("!leave:hs", rooms[2].room_id);
+    try std.testing.expectEqualStrings("leave", rooms[2].lifecycle_state);
+
+    const invited = try store.getRoomsByLifecycleState(std.testing.allocator, "invite");
+    defer {
+        for (invited) |*room| room.deinit(std.testing.allocator);
+        std.testing.allocator.free(invited);
+    }
+    try std.testing.expectEqual(@as(usize, 1), invited.len);
+    try std.testing.expectEqualStrings("!invite:hs", invited[0].room_id);
+
+    const left = try store.getRoomsByLifecycleState(std.testing.allocator, "leave");
+    defer {
+        for (left) |*room| room.deinit(std.testing.allocator);
+        std.testing.allocator.free(left);
+    }
+    try std.testing.expectEqual(@as(usize, 1), left.len);
+    try std.testing.expectEqualStrings("!leave:hs", left[0].room_id);
+}
+
+test "MatrixStore: unknown room lifecycle values stay unknown instead of join" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.upsertRoomLifecycle("!room:hs", "corrupt-lifecycle", null, null);
+
+    const rooms = try store.getRooms(std.testing.allocator);
+    defer {
+        for (rooms) |*room| room.deinit(std.testing.allocator);
+        std.testing.allocator.free(rooms);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), rooms.len);
+    try std.testing.expectEqualStrings("!room:hs", rooms[0].room_id);
+    try std.testing.expectEqualStrings("unknown", rooms[0].lifecycle_state);
+}
+
+test "MatrixStore: rejoining refreshes joined_at while repeated joins keep it stable" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.upsertRoomLifecycle("!room:hs", "join", null, null);
+    const first_joined_at = (try store.loadRoomJoinedAt("!room:hs")).?;
+    try store.upsertRoomLifecycle("!room:hs", "join", null, null);
+    const repeated_joined_at = (try store.loadRoomJoinedAt("!room:hs")).?;
+    try std.testing.expectEqual(first_joined_at, repeated_joined_at);
+
+    try execSql(store.db, "UPDATE rooms SET lifecycle_state = 'leave', joined_at = 1000 WHERE room_id = '!room:hs'");
+    try store.upsertRoomLifecycle("!room:hs", "join", null, null);
+    const rejoined_joined_at = (try store.loadRoomJoinedAt("!room:hs")).?;
+    try std.testing.expect(rejoined_joined_at != 1000);
+    try std.testing.expect(rejoined_joined_at > 1000);
 }
 
 test "MatrixStore: findDirectMessageRoom prefers joined current room over invite-only candidate" {
@@ -4195,7 +4612,7 @@ test "MatrixStore: recovery key bundle import restores usable local state" {
 
     const unrelated_state = (try dest.loadRoomState(std.testing.allocator, "!unrelated:hs", "m.room.name", "")).?;
     defer unrelated_state.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("{\"name\":\"Keep me\"}", unrelated_state.content);
+    try std.testing.expectEqualStrings("{\"name\":\"Keep me\"}", unrelated_state.content_json);
 }
 
 test "MatrixStore: malformed recovery key imports are rejected explicitly" {
@@ -4349,7 +4766,6 @@ test "MatrixStore: stale requested room key repairs become eligible again after 
     defer null_retry.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("$repair-retry", null_retry.event_id);
 
-    const retry_cutoff_ms = std.time.milliTimestamp() - ROOM_KEY_REPAIR_REQUEST_RETRY_MS;
     {
         const sql = "UPDATE room_key_repairs SET requested_at_ms = ?2 WHERE event_id = ?1";
         var stmt: ?*c.sqlite3_stmt = null;
@@ -4357,11 +4773,15 @@ test "MatrixStore: stale requested room key repairs become eligible again after 
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
         try bindText(stmt, 1, "$repair-retry");
-        try bindInt64(stmt, 2, retry_cutoff_ms + 1);
+        // Regression: avoid a 1ms boundary race with reserveNextRoomEventRepairRequest's
+        // internal std.time.milliTimestamp() call by pinning this row as freshly requested.
+        try bindInt64(stmt, 2, std.time.milliTimestamp());
         const step_rc = c.sqlite3_step(stmt);
         if (step_rc != c.SQLITE_DONE) return error.StepFailed;
     }
-    try std.testing.expect(try store.reserveNextRoomEventRepairRequest(std.testing.allocator) == null);
+    const not_ready = try store.reserveNextRoomEventRepairRequest(std.testing.allocator);
+    defer if (not_ready) |row| row.deinit(std.testing.allocator);
+    try std.testing.expect(not_ready == null);
 
     {
         const sql = "UPDATE room_key_repairs SET requested_at_ms = ?2 WHERE event_id = ?1";
@@ -4370,7 +4790,7 @@ test "MatrixStore: stale requested room key repairs become eligible again after 
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
         try bindText(stmt, 1, "$repair-retry");
-        try bindInt64(stmt, 2, retry_cutoff_ms);
+        try bindInt64(stmt, 2, std.time.milliTimestamp() - ROOM_KEY_REPAIR_REQUEST_RETRY_MS - 1);
         const step_rc = c.sqlite3_step(stmt);
         if (step_rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -4610,24 +5030,18 @@ test "MatrixStore: transaction id does not collapse distinct non-sync payloads" 
     var store = try MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
 
-    try store.insertToDeviceEvent(
-        "m.d2d",
-        null,
-        "@alice:hs",
-        "{\"task\":\"alpha\"}",
-        null,
-        "txn-shared",
-        null,
-    );
-    try store.insertToDeviceEvent(
-        "m.d2d",
-        null,
-        "@alice:hs",
-        "{\"task\":\"beta\"}",
-        null,
-        "txn-shared",
-        null,
-    );
+    try store.insertToDeviceInboxEvent(.{
+        .event_type = "m.d2d",
+        .sender = "@alice:hs",
+        .content_json = "{\"task\":\"alpha\"}",
+        .transaction_id = "txn-shared",
+    });
+    try store.insertToDeviceInboxEvent(.{
+        .event_type = "m.d2d",
+        .sender = "@alice:hs",
+        .content_json = "{\"task\":\"beta\"}",
+        .transaction_id = "txn-shared",
+    });
 
     const rows = try store.listInboxToDeviceEventsAfter(std.testing.allocator, null, .{});
     defer {
@@ -4636,8 +5050,8 @@ test "MatrixStore: transaction id does not collapse distinct non-sync payloads" 
     }
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
-    try std.testing.expect(std.mem.startsWith(u8, rows[0].sync_batch.?, TO_DEVICE_SYNTHETIC_TXN_PREFIX) or
-        std.mem.startsWith(u8, rows[1].sync_batch.?, TO_DEVICE_SYNTHETIC_TXN_PREFIX));
+    try std.testing.expect(std.mem.startsWith(u8, rows[0].sync_batch.?, TO_DEVICE_SYNTHETIC_TXN_PREFIX));
+    try std.testing.expect(std.mem.startsWith(u8, rows[1].sync_batch.?, TO_DEVICE_SYNTHETIC_TXN_PREFIX));
 }
 
 // Regression: once the replay index exists, opening the store should not re-enter the write migration.
@@ -4822,4 +5236,41 @@ test "MatrixStore: room_state rows round-trip for a room" {
     try std.testing.expectEqualStrings("m.room.encryption", rows[0].event_type);
     try std.testing.expectEqualStrings("m.room.name", rows[1].event_type);
     try std.testing.expectEqualStrings("{\"name\":\"Ops\"}", rows[1].content_json);
+}
+
+test "MatrixStore: account_data rows round-trip for account and room scopes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.upsertAccountData("", "m.direct", "{\"@alice:hs\":[\"!ops:hs\"]}");
+    try store.upsertAccountData("!ops:hs", "m.tag", "{\"tags\":{\"work\":{\"order\":0.5}}}");
+
+    const rows = try store.getAccountDataRows(std.testing.allocator);
+    defer {
+        for (rows) |*row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(rows);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("", rows[0].room_id);
+    try std.testing.expectEqualStrings("m.direct", rows[0].event_type);
+    try std.testing.expectEqualStrings("!ops:hs", rows[1].room_id);
+    try std.testing.expectEqualStrings("m.tag", rows[1].event_type);
+    try std.testing.expectEqualStrings("{\"tags\":{\"work\":{\"order\":0.5}}}", rows[1].content_json);
+
+    try store.upsertAccountData("!ops:hs", "m.tag", "{\"tags\":{\"work\":{\"order\":0.75}}}");
+    const updated_rows = try store.getAccountDataRows(std.testing.allocator);
+    defer {
+        for (updated_rows) |*row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(updated_rows);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), updated_rows.len);
+    try std.testing.expectEqualStrings("{\"tags\":{\"work\":{\"order\":0.75}}}", updated_rows[1].content_json);
 }

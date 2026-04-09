@@ -10,6 +10,7 @@ const setup_mod = @import("setup.zig");
 const ops_models_mod = @import("runtime/ops_models.zig");
 const read_mod = @import("runtime/read.zig");
 const ingress_mod = @import("runtime/ingress.zig");
+const olm_mod = @import("crypto/olm.zig");
 
 fn ensureLocalRuntimeReady(
     allocator: std.mem.Allocator,
@@ -31,6 +32,30 @@ fn ensureLocalRuntimeReady(
     if (readiness.state != .ready) return error.RuntimeNotReady;
 }
 
+fn waitForRefreshedLease(
+    allocator: std.mem.Allocator,
+    credentials_path: []const u8,
+    agent_selector: []const u8,
+) !void {
+    const lease_dir = try runtime_root.leaseDirForCredentialsPath(allocator, credentials_path);
+    defer allocator.free(lease_dir);
+
+    var lease_store = try runtime_root.LeaseStore.init(allocator, lease_dir);
+    defer lease_store.deinit();
+
+    var attempt: usize = 0;
+    while (attempt < 20) : (attempt += 1) {
+        var active_lease = try lease_store.loadActiveForSelector(allocator, agent_selector, std.time.milliTimestamp());
+        if (active_lease) |*lease| {
+            defer lease.deinit(allocator);
+            return;
+        }
+        std.Thread.sleep(250 * std.time.ns_per_ms);
+    }
+
+    return error.NoActiveRuntimeLease;
+}
+
 fn requestContextViaImmediateIngress(
     runner: *LocalChatExecutor,
     agent_selector: []const u8,
@@ -38,7 +63,17 @@ fn requestContextViaImmediateIngress(
     creds: setup_mod.Credentials,
     transport: setup_mod.TransportFn,
 ) !void {
-    try ensureLocalRuntimeReady(runner.allocator, credentials_path, creds);
+    const owner_running = try setup_mod.syncLoopOwnerRunning(
+        runner.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        credentials_path,
+    );
+
+    if (owner_running) {
+        try ensureLocalRuntimeReady(runner.allocator, credentials_path, creds);
+    }
 
     var runtime = try ingress_mod.IngressRuntime.initFromLogin(
         runner.allocator,
@@ -51,7 +86,11 @@ fn requestContextViaImmediateIngress(
     );
     defer runtime.deinit();
 
+    if (!owner_running) {
+        try runtime.start();
+    }
     try runtime.requestContextFromSelectedAgent(agent_selector, "chat-local-refresh");
+    try waitForRefreshedLease(runner.allocator, credentials_path, agent_selector);
 }
 
 const requester_impl = if (builtin.is_test)
@@ -99,14 +138,79 @@ pub const ParsedCli = struct {
 };
 
 const TestIngressTransportState = struct {
+    allocator: std.mem.Allocator,
     query_keys_calls: usize = 0,
     claim_keys_calls: usize = 0,
     send_to_device_calls: usize = 0,
     sync_calls: usize = 0,
     list_agents_calls: usize = 0,
+    query_response_body: ?[]u8 = null,
+    claim_response_body: ?[]u8 = null,
+
+    fn init(allocator: std.mem.Allocator) TestIngressTransportState {
+        return .{ .allocator = allocator };
+    }
+
+    fn deinit(self: *TestIngressTransportState) void {
+        if (self.query_response_body) |value| self.allocator.free(value);
+        if (self.claim_response_body) |value| self.allocator.free(value);
+    }
 };
 
 var test_ingress_transport_state: ?*TestIngressTransportState = null;
+
+fn seedIngressRemoteKeys(
+    allocator: std.mem.Allocator,
+    state: *TestIngressTransportState,
+    user_id: []const u8,
+    device_id: []const u8,
+) !void {
+    var remote_account = try olm_mod.OlmAccount.init(allocator);
+    defer remote_account.deinit(allocator);
+    try remote_account.generateOneTimeKeys(allocator, 1);
+
+    const remote_identity_keys = try remote_account.identityKeys(allocator);
+    defer allocator.free(remote_identity_keys);
+    const remote_otk_keys = try remote_account.oneTimeKeys(allocator);
+    defer allocator.free(remote_otk_keys);
+
+    const remote_curve25519 = olm_mod.extractCurve25519Key(remote_identity_keys);
+    const remote_one_time_key = olm_mod.extractOneTimeKey(remote_otk_keys);
+
+    var query_response: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer query_response.deinit(allocator);
+    {
+        const writer = query_response.writer(allocator);
+        try writer.print(
+            "{{\"device_keys\":{{{f}:{{{f}:{{\"user_id\":{f},\"device_id\":{f},\"keys\":{{\"curve25519:{s}\":{f},\"ed25519:{s}\":\"sign-kimi\"}}}}}}}}}}",
+            .{
+                std.json.fmt(user_id, .{}),
+                std.json.fmt(device_id, .{}),
+                std.json.fmt(user_id, .{}),
+                std.json.fmt(device_id, .{}),
+                device_id,
+                std.json.fmt(remote_curve25519, .{}),
+                device_id,
+            },
+        );
+    }
+    state.query_response_body = try query_response.toOwnedSlice(allocator);
+
+    var claim_response: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer claim_response.deinit(allocator);
+    {
+        const writer = claim_response.writer(allocator);
+        try writer.print(
+            "{{\"one_time_keys\":{{{f}:{{{f}:{{\"signed_curve25519:AAAA\":{{\"key\":{f}}}}}}}}}}}",
+            .{
+                std.json.fmt(user_id, .{}),
+                std.json.fmt(device_id, .{}),
+                std.json.fmt(remote_one_time_key, .{}),
+            },
+        );
+    }
+    state.claim_response_body = try claim_response.toOwnedSlice(allocator);
+}
 
 fn testIngressTransport(
     allocator: std.mem.Allocator,
@@ -127,23 +231,19 @@ fn testIngressTransport(
 
     if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/keys/query") != null) {
         state.query_keys_calls += 1;
+        const response_body = state.query_response_body orelse return error.TestUnexpectedResult;
         return .{
             .status = 200,
-            .body = try allocator.dupe(
-                u8,
-                \\{"device_keys":{"@kimi:keepsecret.io":{"KIMIDEV":{"user_id":"@kimi:keepsecret.io","device_id":"KIMIDEV","keys":{"curve25519:KIMIDEV":"curve-kimi","ed25519:KIMIDEV":"ed-kimi"}}}}}
-            ),
+            .body = try allocator.dupe(u8, response_body),
         };
     }
 
     if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/keys/claim") != null) {
         state.claim_keys_calls += 1;
+        const response_body = state.claim_response_body orelse return error.TestUnexpectedResult;
         return .{
             .status = 200,
-            .body = try allocator.dupe(
-                u8,
-                \\{"one_time_keys":{"@kimi:keepsecret.io":{"KIMIDEV":{"signed_curve25519:AAAA":{"key":"otk-kimi"}}}}}
-            ),
+            .body = try allocator.dupe(u8, response_body),
         };
     }
 
@@ -764,7 +864,41 @@ test "run online chat json includes dm and reply metadata" {
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"repaired\"") == null);
 }
 
-test "local ingress refresh requires a ready runtime session" {
+const DelayedLeaseWriteArgs = struct {
+    allocator: std.mem.Allocator,
+    credentials_path: []const u8,
+    agent_selector: []const u8,
+};
+
+fn writeLeaseAfterDelay(args: DelayedLeaseWriteArgs) void {
+    std.Thread.sleep(100 * std.time.ns_per_ms);
+
+    const lease_dir = runtime_root.leaseDirForCredentialsPath(args.allocator, args.credentials_path) catch return;
+    defer args.allocator.free(lease_dir);
+    std.fs.cwd().makePath(lease_dir) catch return;
+
+    var lease_store = runtime_root.LeaseStore.init(args.allocator, lease_dir) catch return;
+    defer lease_store.deinit();
+
+    var lease = runtime_root.RuntimeLease{
+        .sender_user_id = args.allocator.dupe(u8, "@kimi:keepsecret.io") catch return,
+        .sender_device_id = args.allocator.dupe(u8, "BOT_KIMI") catch return,
+        .agent_id = args.allocator.dupe(u8, args.agent_selector) catch return,
+        .provider = args.allocator.dupe(u8, "openai") catch return,
+        .model = args.allocator.dupe(u8, "gpt-4.1") catch return,
+        .api_key = args.allocator.dupe(u8, "test-key") catch return,
+        .base_url = args.allocator.dupe(u8, "https://api.example.com") catch return,
+        .soul = args.allocator.dupe(u8, "runtime soul") catch return,
+        .sts = args.allocator.dupe(u8, "{\"role\":\"device\"}") catch return,
+        .assigned_at_ms = std.time.milliTimestamp(),
+        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .content_hash = args.allocator.dupe(u8, "placeholder") catch return,
+    };
+    defer lease.deinit(args.allocator);
+    _ = lease_store.save(lease) catch {};
+}
+
+test "local ingress refresh falls back to a short lived sync loop when no owner lock exists" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -786,27 +920,36 @@ test "local ingress refresh requires a ready runtime session" {
     var runner = LocalChatExecutor.init(testing.allocator);
     defer runner.deinit();
 
-    var state = TestIngressTransportState{};
+    const delayed_args = DelayedLeaseWriteArgs{
+        .allocator = testing.allocator,
+        .credentials_path = creds_path,
+        .agent_selector = "@kimi:keepsecret.io",
+    };
+    const lease_thread = try std.Thread.spawn(.{}, writeLeaseAfterDelay, .{delayed_args});
+    defer lease_thread.join();
+
+    var state = TestIngressTransportState.init(testing.allocator);
+    defer state.deinit();
+    try seedIngressRemoteKeys(testing.allocator, &state, "@kimi:keepsecret.io", "KIMIDEV");
     test_ingress_transport_state = &state;
     defer test_ingress_transport_state = null;
 
-    try testing.expectError(
-        error.RuntimeNotReady,
-        requestContextViaImmediateIngress(
-            &runner,
-            "@kimi:keepsecret.io",
-            creds_path,
-            creds,
-            testIngressTransport,
-        ),
+    try requestContextViaImmediateIngress(
+        &runner,
+        "@kimi:keepsecret.io",
+        creds_path,
+        creds,
+        testIngressTransport,
     );
 
-    try testing.expectEqual(@as(usize, 0), state.list_agents_calls);
-    try testing.expectEqual(@as(usize, 0), state.send_to_device_calls);
-    try testing.expectEqual(@as(usize, 0), state.sync_calls);
+    try testing.expectEqual(@as(usize, 1), state.list_agents_calls);
+    try testing.expect(state.query_keys_calls >= 1);
+    try testing.expect(state.claim_keys_calls >= 1);
+    try testing.expectEqual(@as(usize, 2), state.send_to_device_calls);
+    try testing.expect(state.sync_calls >= 1);
 }
 
-test "local ingress refresh sends context request without starting an extra sync loop" {
+test "local ingress refresh reuses the active sync owner when a live lock exists" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -836,10 +979,43 @@ test "local ingress refresh sends context request without starting an extra sync
     try store.recordRuntimeStartup();
     try store.recordSyncSuccess();
 
+    const lock_path = try setup_mod.syncLoopLockPath(
+        testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer {
+        std.fs.deleteFileAbsolute(lock_path) catch {};
+        testing.allocator.free(lock_path);
+    }
+    {
+        var file = try std.fs.createFileAbsolute(lock_path, .{ .truncate = true });
+        defer file.close();
+        const payload = try std.fmt.allocPrint(
+            testing.allocator,
+            "{{\"pid\":{},\"started_at_ms\":{}}}",
+            .{ std.c.getpid(), std.time.milliTimestamp() },
+        );
+        defer testing.allocator.free(payload);
+        try file.writeAll(payload);
+    }
+
+    const delayed_args = DelayedLeaseWriteArgs{
+        .allocator = testing.allocator,
+        .credentials_path = creds_path,
+        .agent_selector = "@kimi:keepsecret.io",
+    };
+    const lease_thread = try std.Thread.spawn(.{}, writeLeaseAfterDelay, .{delayed_args});
+    defer lease_thread.join();
+
     var runner = LocalChatExecutor.init(testing.allocator);
     defer runner.deinit();
 
-    var state = TestIngressTransportState{};
+    var state = TestIngressTransportState.init(testing.allocator);
+    defer state.deinit();
+    try seedIngressRemoteKeys(testing.allocator, &state, "@kimi:keepsecret.io", "KIMIDEV");
     test_ingress_transport_state = &state;
     defer test_ingress_transport_state = null;
 
@@ -851,9 +1027,94 @@ test "local ingress refresh sends context request without starting an extra sync
         testIngressTransport,
     );
 
+    const lease_dir = try runtime_root.leaseDirForCredentialsPath(testing.allocator, creds_path);
+    defer testing.allocator.free(lease_dir);
+    var lease_store = try runtime_root.LeaseStore.init(testing.allocator, lease_dir);
+    defer lease_store.deinit();
+    var lease = (try lease_store.loadActiveForSelector(
+        testing.allocator,
+        "@kimi:keepsecret.io",
+        std.time.milliTimestamp(),
+    )) orelse return error.TestUnexpectedResult;
+    defer lease.deinit(testing.allocator);
+    try testing.expectEqualStrings("@kimi:keepsecret.io", lease.agent_id);
     try testing.expectEqual(@as(usize, 1), state.list_agents_calls);
     try testing.expect(state.query_keys_calls >= 1);
     try testing.expect(state.claim_keys_calls >= 1);
-    try testing.expectEqual(@as(usize, 1), state.send_to_device_calls);
+    try testing.expectEqual(@as(usize, 2), state.send_to_device_calls);
     try testing.expectEqual(@as(usize, 0), state.sync_calls);
+}
+
+test "local ingress refresh ignores stale lock with dead pid" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(root_dir);
+
+    const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
+    defer testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
+    defer testing.allocator.free(creds_path);
+    try makeCredentialsFixture(testing.allocator, creds_path);
+
+    var creds = (try setup_mod.loadCredentials(testing.allocator, creds_path)) orelse return error.TestUnexpectedResult;
+    defer creds.deinit(testing.allocator);
+
+    const lock_path = try setup_mod.syncLoopLockPath(
+        testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer {
+        std.fs.deleteFileAbsolute(lock_path) catch {};
+        testing.allocator.free(lock_path);
+    }
+    {
+        const lock_dir = std.fs.path.dirname(lock_path) orelse return error.TestUnexpectedResult;
+        try std.fs.cwd().makePath(lock_dir);
+        var file = try std.fs.createFileAbsolute(lock_path, .{ .truncate = true });
+        defer file.close();
+        try file.writeAll("{\"pid\":999999,\"started_at_ms\":1234}");
+    }
+
+    const delayed_args = DelayedLeaseWriteArgs{
+        .allocator = testing.allocator,
+        .credentials_path = creds_path,
+        .agent_selector = "@kimi:keepsecret.io",
+    };
+    const lease_thread = try std.Thread.spawn(.{}, writeLeaseAfterDelay, .{delayed_args});
+    defer lease_thread.join();
+
+    var runner = LocalChatExecutor.init(testing.allocator);
+    defer runner.deinit();
+
+    var state = TestIngressTransportState.init(testing.allocator);
+    defer state.deinit();
+    try seedIngressRemoteKeys(testing.allocator, &state, "@kimi:keepsecret.io", "KIMIDEV");
+    test_ingress_transport_state = &state;
+    defer test_ingress_transport_state = null;
+
+    try requestContextViaImmediateIngress(
+        &runner,
+        "@kimi:keepsecret.io",
+        creds_path,
+        creds,
+        testIngressTransport,
+    );
+
+    try testing.expect(state.sync_calls >= 1);
+    const maybe_file = std.fs.openFileAbsolute(lock_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (maybe_file) |file| {
+        file.close();
+        return error.TestUnexpectedResult;
+    }
 }

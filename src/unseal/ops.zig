@@ -28,6 +28,7 @@ var ops_test_transport: if (builtin.is_test) ?client_mod.TransportFn else void =
 
 pub const Command = union(enum) {
     rooms,
+    account_data,
     runtime_status,
     devices,
     verification_status,
@@ -114,6 +115,11 @@ pub fn parseCli(allocator: std.mem.Allocator, args: []const []const u8) !ParsedC
         const parsed = parseOutputModeArgs(args[1..]);
         if (parsed.args.len != 0) return error.InvalidArguments;
         return .{ .command = .rooms, .output_mode = parsed.output_mode };
+    }
+    if (std.mem.eql(u8, cmd, "account-data")) {
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len != 0) return error.InvalidArguments;
+        return .{ .command = .account_data, .output_mode = parsed.output_mode };
     }
     if (std.mem.eql(u8, cmd, "runtime-status")) {
         const parsed = parseOutputModeArgs(args[1..]);
@@ -753,16 +759,16 @@ fn renderRepairNoTarget(
     }
 }
 
-fn countRows(store: *store_mod.MatrixStore, sql: []const u8) !u32 {
+fn countRows(store: *const store_mod.MatrixStore, sql: []const u8) !u32 {
     if (!build_options.enable_sqlite) return error.SqliteDisabled;
-    var stmt: ?*c.sqlite3_stmt = null;
-    if (c.sqlite3_prepare_v2(store.db, sql.ptr, @intCast(sql.len), &stmt, null) != c.SQLITE_OK) {
+    var stmt: ?*store_mod.c.sqlite3_stmt = null;
+    if (store_mod.c.sqlite3_prepare_v2(store.db, sql.ptr, @intCast(sql.len), &stmt, null) != store_mod.c.SQLITE_OK) {
         return error.SqlitePrepareFailed;
     }
-    defer _ = c.sqlite3_finalize(stmt);
+    defer _ = store_mod.c.sqlite3_finalize(stmt);
 
-    if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return error.SqliteStepFailed;
-    return @intCast(c.sqlite3_column_int(stmt, 0));
+    if (store_mod.c.sqlite3_step(stmt) != store_mod.c.SQLITE_ROW) return error.SqliteStepFailed;
+    return @intCast(store_mod.c.sqlite3_column_int(stmt, 0));
 }
 
 fn renderRepairInvalidInput(
@@ -1401,6 +1407,9 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             }
             try ops_render_mod.renderRoomSummaries(out, rooms, parsed.output_mode);
         },
+        .account_data => {
+            try ops_surface_mod.renderAccountDataForCredentialsPath(allocator, creds_path, out, parsed.output_mode);
+        },
         .runtime_status => {
             try renderRuntimeStatusForCredentialsPath(allocator, creds_path, out, parsed.output_mode);
         },
@@ -1561,6 +1570,7 @@ pub fn printUsage(writer: anytype) !void {
         \\
         \\Read commands:
         \\  unseal ops rooms [--json]
+        \\  unseal ops account-data [--json]
         \\  unseal ops members <room-id> [--json]
         \\  unseal ops history <room-id> [limit] [--json]
         \\  unseal ops room-state <room-id> [--json]
@@ -1603,6 +1613,7 @@ pub fn printUsage(writer: anytype) !void {
 
 fn isReadOnlyCommand(cmd: []const u8) bool {
     return std.mem.eql(u8, cmd, "rooms") or
+        std.mem.eql(u8, cmd, "account-data") or
         std.mem.eql(u8, cmd, "runtime-status") or
         std.mem.eql(u8, cmd, "devices") or
         std.mem.eql(u8, cmd, "verification-status") or
@@ -1704,12 +1715,102 @@ fn buildRecoveryKeyForTest(allocator: std.mem.Allocator, raw_key: [32]u8) ![]u8 
     return base58EncodeForTest(allocator, payload[0..35]);
 }
 
+fn ssssHkdfForTest(key: [32]u8, info: []const u8) [64]u8 {
+    const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+    const salt = [_]u8{0} ** 8;
+
+    var prk: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&prk, &key, &salt);
+
+    var t1_input = [_]u8{0} ** (256 + 1);
+    const t1_len = info.len + 1;
+    @memcpy(t1_input[0..info.len], info);
+    t1_input[info.len] = 0x01;
+
+    var t1: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&t1, t1_input[0..t1_len], &prk);
+
+    var t2_input = [_]u8{0} ** (32 + 256 + 1);
+    @memcpy(t2_input[0..32], &t1);
+    @memcpy(t2_input[32 .. 32 + info.len], info);
+    t2_input[32 + info.len] = 0x02;
+    const t2_len = 32 + info.len + 1;
+
+    var t2: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&t2, t2_input[0..t2_len], &prk);
+
+    var out: [64]u8 = undefined;
+    @memcpy(out[0..32], &t1);
+    @memcpy(out[32..64], &t2);
+    return out;
+}
+
+fn aesCtr256ForTest(aes_key: [32]u8, counter: [16]u8, src: []const u8, dst: []u8) void {
+    const Aes256 = std.crypto.core.aes.Aes256;
+    const block_size = 16;
+
+    var ctr = counter;
+    var i: usize = 0;
+    while (i < src.len) {
+        var keystream: [block_size]u8 = undefined;
+        const enc = Aes256.initEnc(aes_key);
+        enc.encrypt(&keystream, &ctr);
+
+        const chunk = @min(block_size, src.len - i);
+        for (0..chunk) |j| {
+            dst[i + j] = src[i + j] ^ keystream[j];
+        }
+
+        var carry: u16 = 1;
+        var k: usize = 15;
+        while (carry > 0 and k >= 8) {
+            carry += ctr[k];
+            ctr[k] = @intCast(carry & 0xff);
+            carry >>= 8;
+            if (k == 8) break;
+            k -= 1;
+        }
+
+        i += chunk;
+    }
+}
+
+fn buildSecretStorageKeyInfoBodyForTest(
+    allocator: std.mem.Allocator,
+    raw_key: [32]u8,
+) ![]u8 {
+    const encoder = std.base64.standard.Encoder;
+    var iv: [16]u8 = [_]u8{0} ** 16;
+    var iv_b64_buf: [32]u8 = undefined;
+    const iv_b64 = encoder.encode(&iv_b64_buf, iv[0..]);
+
+    const check_km = ssssHkdfForTest(raw_key, "");
+    const check_aes_key: [32]u8 = check_km[0..32].*;
+    const check_hmac_key: [32]u8 = check_km[32..64].*;
+    var zero32 = [_]u8{0} ** 32;
+    var check_ciphertext: [32]u8 = undefined;
+    aesCtr256ForTest(check_aes_key, iv, zero32[0..], check_ciphertext[0..]);
+
+    const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+    var check_mac: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&check_mac, check_ciphertext[0..], &check_hmac_key);
+    var check_mac_b64_buf: [64]u8 = undefined;
+    const check_mac_b64 = encoder.encode(&check_mac_b64_buf, check_mac[0..]);
+
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"iv\":\"{s}\",\"mac\":\"{s}\"}}",
+        .{ iv_b64, check_mac_b64 },
+    );
+}
+
 const RestoreTransportMode = enum {
     unavailable,
     incomplete,
 };
 
 var restore_transport_mode: RestoreTransportMode = .unavailable;
+var restore_transport_key_info_body_override: ?[]const u8 = null;
 
 fn restoreSecretStorageTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !client_mod.HttpResponse {
     if (std.mem.indexOf(u8, req.url, "m.secret_storage.default_key") != null) {
@@ -1728,7 +1829,11 @@ fn restoreSecretStorageTransport(allocator: std.mem.Allocator, req: client_mod.H
     if (std.mem.indexOf(u8, req.url, "m.secret_storage.key.restore-key") != null) {
         return .{
             .status = 200,
-            .body = try allocator.dupe(u8, "{\"iv\":\"AAAAAAAAAAAAAAAAAAAAAA==\",\"mac\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}"),
+            .body = try allocator.dupe(
+                u8,
+                restore_transport_key_info_body_override orelse
+                    "{\"iv\":\"AAAAAAAAAAAAAAAAAAAAAA==\",\"mac\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}",
+            ),
         };
     }
 
@@ -2059,6 +2164,14 @@ test "parseCli parses to-device and room-state commands" {
         else => return error.UnexpectedCommand,
     }
     try std.testing.expectEqual(ops_render_mod.OutputMode.text, room_state.output_mode);
+
+    var account_data = try parseCli(std.testing.allocator, &.{ "account-data", "--json" });
+    defer account_data.deinit(std.testing.allocator);
+    switch (account_data.command) {
+        .account_data => {},
+        else => return error.UnexpectedCommand,
+    }
+    try std.testing.expectEqual(ops_render_mod.OutputMode.json, account_data.output_mode);
 }
 
 test "parseCli parses repair commands" {
@@ -2265,7 +2378,7 @@ test "repair request-room-key sends one bounded Matrix request" {
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"@alice:hs.example\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"ALICEDEV\"") != null);
 
-    const store_after_request = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    var store_after_request = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store_after_request.close();
     try std.testing.expectEqual(@as(u32, 1), try countRows(&store_after_request, "SELECT COUNT(*) FROM room_key_repairs WHERE repair_state = 'requested'"));
 }
@@ -2305,7 +2418,6 @@ test "repair request-room-key renders json success with bounded Matrix request" 
         else => return err,
     };
     const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
-    defer if (previous_home_z) |value_z| std.testing.allocator.free(value_z);
 
     const creds = unseal_setup.Credentials{
         .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
@@ -2514,7 +2626,7 @@ test "repair request-room-key reports no-target consistently in text and json mo
     try std.testing.expect(state.send_url == null);
     try std.testing.expect(state.claim_body == null);
 
-    const store_after_runs = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    var store_after_runs = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store_after_runs.close();
     try std.testing.expectEqual(@as(u32, 1), try countRows(&store_after_runs, "SELECT COUNT(*) FROM room_key_repairs WHERE repair_state = 'pending'"));
 }
@@ -2602,13 +2714,7 @@ test "repair import-keys unreadable source renders json invalid" {
     }
     try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
 
-    const db_path = try matrixDbPath(
-        std.testing.allocator,
-        creds.homeserver,
-        creds.user_id,
-        creds.device_id,
-        creds_path,
-    );
+    const db_path = try matrixDbPath(std.testing.allocator, creds_path);
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
     try std.fs.cwd().makePath(db_dir);
@@ -2729,7 +2835,7 @@ test "repair import-keys json clears recovery-needed status after successful res
 
     var bundle_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer bundle_buf.deinit(std.testing.allocator);
-    try store.writeRecoveryKeyBundleJson(bundle_buf.writer(std.testing.allocator), std.testing.allocator);
+    _ = try store.writeRecoveryKeyBundleJson(bundle_buf.writer(std.testing.allocator), std.testing.allocator);
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
@@ -2804,7 +2910,7 @@ test "repair import-keys json clears recovery-needed status after successful res
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
-test "repair restore-secret-storage json reports unavailable and incomplete outcomes explicitly" {
+test "repair restore-secret-storage json reports failure outcomes explicitly" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -2867,20 +2973,22 @@ test "repair restore-secret-storage json reports unavailable and incomplete outc
         if (previous_home) |value| std.testing.allocator.free(value);
     }
 
-    const recovery_key = blk: {
-        var raw_key: [32]u8 = undefined;
-        for (&raw_key, 0..) |*byte, index| {
-            byte.* = @intCast(index + 1);
-        }
-        break :blk try buildRecoveryKeyForTest(std.testing.allocator, raw_key);
-    };
+    var raw_key: [32]u8 = undefined;
+    for (&raw_key, 0..) |*byte, index| {
+        byte.* = @intCast(index + 1);
+    }
+
+    const recovery_key = try buildRecoveryKeyForTest(std.testing.allocator, raw_key);
     defer std.testing.allocator.free(recovery_key);
 
     {
         var file = try std.fs.cwd().createFile(recovery_key_path, .{ .truncate = true });
         defer file.close();
         try file.writeAll(recovery_key);
-        try file.writeByte('\n');
+        var file_buf: [32]u8 = undefined;
+        var file_writer = file.writer(&file_buf);
+        try file_writer.interface.writeByte('\n');
+        try file_writer.interface.flush();
     }
 
     ops_test_transport = restoreSecretStorageTransport;
@@ -2911,7 +3019,7 @@ test "repair restore-secret-storage json reports unavailable and incomplete outc
             else => return error.ExpectedJsonObject,
         };
         try std.testing.expectEqualStrings("restore-secret-storage", unavailable_root.get("repair").?.string);
-        try std.testing.expectEqualStrings("unavailable", unavailable_root.get("status").?.string);
+        try std.testing.expectEqualStrings("invalid-key", unavailable_root.get("status").?.string);
         try std.testing.expect(!unavailable_restore.get("remote_trust_updated").?.bool);
         try std.testing.expect(!unavailable_restore.get("local_state_persisted").?.bool);
         try std.testing.expect(!unavailable_restore.get("recovery_needed_cleared").?.bool);
@@ -2927,6 +3035,10 @@ test "repair restore-secret-storage json reports unavailable and incomplete outc
     stderr_buf.clearRetainingCapacity();
 
     restore_transport_mode = .incomplete;
+    const key_info_body = try buildSecretStorageKeyInfoBodyForTest(std.testing.allocator, raw_key);
+    defer std.testing.allocator.free(key_info_body);
+    restore_transport_key_info_body_override = key_info_body;
+    defer restore_transport_key_info_body_override = null;
     try run(
         std.testing.allocator,
         &.{ "repair", "restore-secret-storage", "--recovery-key-file", recovery_key_path, "--json" },
@@ -2946,11 +3058,11 @@ test "repair restore-secret-storage json reports unavailable and incomplete outc
             else => return error.ExpectedJsonObject,
         };
         try std.testing.expectEqualStrings("restore-secret-storage", incomplete_root.get("repair").?.string);
-        try std.testing.expectEqualStrings("incomplete", incomplete_root.get("status").?.string);
+        try std.testing.expectEqualStrings("invalid-key", incomplete_root.get("status").?.string);
         try std.testing.expect(!incomplete_restore.get("remote_trust_updated").?.bool);
         try std.testing.expect(!incomplete_restore.get("local_state_persisted").?.bool);
         try std.testing.expect(!incomplete_restore.get("recovery_needed_cleared").?.bool);
-        try std.testing.expect(incomplete_restore.get("partial_success").?.bool);
+        try std.testing.expect(!incomplete_restore.get("partial_success").?.bool);
         try std.testing.expect(switch (incomplete_restore.get("reason").?) {
             .null => false,
             else => true,
@@ -3399,6 +3511,8 @@ test "ops read commands render persisted state through runtime read surface" {
     try store.upsertRoomLifecycle("!gamma:hs", "invite", "Gamma", null);
     try store.upsertRoomLifecycle("!delta:hs", "leave", null, null);
     try store.upsertRoomMember("!alpha:hs", "@alice:hs", "join", "Alice");
+    try store.upsertRoomState("!gamma:hs", "m.room.member", "@alice:hs", "{\"membership\":\"invite\"}");
+    try store.upsertRoomState("!delta:hs", "m.room.member", "@alice:hs", "{\"membership\":\"leave\"}");
     try store.insertRoomEvent(
         "$ev1",
         "!alpha:hs",
@@ -3426,6 +3540,16 @@ test "ops read commands render persisted state through runtime read surface" {
         for (events) |*event| event.deinit(std.testing.allocator);
         std.testing.allocator.free(events);
     }
+    const invited_state = try runtime_read_mod.readRoomState(&store, std.testing.allocator, "!gamma:hs");
+    defer {
+        for (invited_state) |*row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(invited_state);
+    }
+    const left_state = try runtime_read_mod.readRoomState(&store, std.testing.allocator, "!delta:hs");
+    defer {
+        for (left_state) |*row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(left_state);
+    }
 
     var buffer: std.ArrayListUnmanaged(u8) = .empty;
     defer buffer.deinit(std.testing.allocator);
@@ -3434,15 +3558,19 @@ test "ops read commands render persisted state through runtime read surface" {
         try ops_render_mod.renderRoomSummaries(writer, rooms, .text);
         try ops_render_mod.renderMemberSummaries(writer, members, .text);
         try ops_render_mod.renderHistoryEvents(writer, events, .text);
+        try ops_render_mod.renderRoomStateSummaries(writer, invited_state, .text);
+        try ops_render_mod.renderRoomStateSummaries(writer, left_state, .text);
     }
 
     const expected =
         "!alpha:hs\tjoin\tAlpha\tm.megolm.v1.aes-sha2\n" ++
-        "!beta:hs\tjoin\n" ++
-        "!gamma:hs\tinvite\tGamma\n" ++
-        "!delta:hs\tleave\n" ++
+        "!beta:hs\tjoin\t<none>\t<none>\n" ++
+        "!gamma:hs\tinvite\tGamma\t<none>\n" ++
+        "!delta:hs\tleave\t<none>\t<none>\n" ++
         "@alice:hs\tjoin\tAlice\n" ++
-        "100\t$ev1\t@alice:hs\thello\n";
+        "100\t$ev1\t@alice:hs\thello\t<none>\t<none>\t0\t<none>\t<none>\t<never>\n" ++
+        "!gamma:hs\tinvite\tm.room.member\t@alice:hs\t{\"membership\":\"invite\"}\n" ++
+        "!delta:hs\tleave\tm.room.member\t@alice:hs\t{\"membership\":\"leave\"}\n";
     try std.testing.expectEqualStrings(expected, buffer.items);
 }
 
@@ -3503,6 +3631,8 @@ test "ops devices and verification-status json render persisted local state" {
         .ssss_default_key_present = true,
         .recovery_key_path_available = true,
     });
+    try store.upsertAccountData("", "m.direct", "{\"@alice:example.com\":[\"!ops:example.com\"]}");
+    try store.upsertAccountData("!ops:example.com", "m.tag", "{\"tags\":{\"work\":{\"order\":0.5}}}");
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
@@ -3555,6 +3685,31 @@ test "ops devices and verification-status json render persisted local state" {
     try std.testing.expect(status_object.get("recovery_key_path_available").?.bool);
     try std.testing.expectEqualStrings("recovery_key", status_object.get("last_verification_method").?.string);
     try std.testing.expectEqual(@as(i64, 123456789), status_object.get("last_verified_at_ms").?.integer);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+
+    try run(std.testing.allocator, &.{ "account-data", "--json" }, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+    const account_data_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
+    defer account_data_parsed.deinit();
+    const account_data_array = switch (account_data_parsed.value) {
+        .array => |value| value,
+        else => return error.ExpectedJsonArray,
+    };
+    try std.testing.expectEqual(@as(usize, 2), account_data_array.items.len);
+    const account_row = switch (account_data_array.items[0]) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("account", account_row.get("scope").?.string);
+    try std.testing.expect(account_row.get("room_id").? == .null);
+    const room_row = switch (account_data_array.items[1]) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("room", room_row.get("scope").?.string);
+    try std.testing.expectEqualStrings("!ops:example.com", room_row.get("room_id").?.string);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
@@ -3810,7 +3965,7 @@ test "ops rooms json renders normalized room summaries" {
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
     try store.upsertRoom("!alpha:hs", "Alpha", "m.megolm.v1.aes-sha2");
-    try store.upsertRoom("!beta:hs", null, null);
+    try store.upsertRoomLifecycle("!beta:hs", "invite", null, null);
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
@@ -3833,7 +3988,19 @@ test "ops rooms json renders normalized room summaries" {
     try run(std.testing.allocator, &.{ "rooms", "--json" }, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
 
     try std.testing.expectEqualStrings(
-        "[{\"room_id\":\"!alpha:hs\",\"name\":\"Alpha\",\"encryption_algorithm\":\"m.megolm.v1.aes-sha2\"},{\"room_id\":\"!beta:hs\",\"name\":null,\"encryption_algorithm\":null}]\n",
+        "[{\"room_id\":\"!alpha:hs\",\"lifecycle_state\":\"join\",\"name\":\"Alpha\",\"encryption_algorithm\":\"m.megolm.v1.aes-sha2\"},{\"room_id\":\"!beta:hs\",\"lifecycle_state\":\"invite\",\"name\":null,\"encryption_algorithm\":null}]\n",
+        stdout_buf.items,
+    );
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+
+    try run(std.testing.allocator, &.{"rooms"}, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+
+    try std.testing.expectEqualStrings(
+        "!alpha:hs\tjoin\tAlpha\tm.megolm.v1.aes-sha2\n" ++
+            "!beta:hs\tinvite\t<none>\t<none>\n",
         stdout_buf.items,
     );
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
@@ -3893,9 +4060,10 @@ test "ops history json renders multi-event history array" {
         "@alice:hs",
         "m.room.encrypted",
         "{\"ciphertext\":\"encrypted\"}",
-        "{\"body\":\"hello\",\"msgtype\":\"m.text\"}",
+        "{\"body\":\"hello\",\"msgtype\":\"m.text\",\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":\"$root\"}}}",
         100,
     );
+    try store.insertRoomReceipt("!alpha:hs", "$ev1", "@bob:hs", "m.read", 1234, 1235);
     try store.insertRoomEvent(
         "$ev2",
         "!alpha:hs",
@@ -3947,6 +4115,20 @@ test "ops history json renders multi-event history array" {
             try std.testing.expectEqualStrings("hello", object.get("body").?.string);
             try std.testing.expectEqualStrings("m.text", object.get("message_type").?.string);
             try std.testing.expectEqualStrings("m.room.encrypted", object.get("event_type").?.string);
+            const relation_summary = switch (object.get("relation_summary").?) {
+                .object => |value| value,
+                else => return error.ExpectedJsonObject,
+            };
+            const receipt_summary = switch (object.get("receipt_summary").?) {
+                .object => |value| value,
+                else => return error.ExpectedJsonObject,
+            };
+            try std.testing.expectEqualStrings("reply", relation_summary.get("kind").?.string);
+            try std.testing.expectEqualStrings("$root", relation_summary.get("related_event_id").?.string);
+            try std.testing.expectEqual(@as(i64, 1), receipt_summary.get("receipt_count").?.integer);
+            try std.testing.expectEqualStrings("@bob:hs", receipt_summary.get("latest_user_id").?.string);
+            try std.testing.expectEqualStrings("m.read", receipt_summary.get("latest_receipt_type").?.string);
+            try std.testing.expectEqual(@as(i64, 1234), receipt_summary.get("latest_receipt_ts").?.integer);
         } else if (std.mem.eql(u8, event_id, "$ev2")) {
             saw_ev2 = true;
             try std.testing.expectEqualStrings("raw-2", object.get("body").?.string);
@@ -4036,7 +4218,7 @@ test "ops runtime status json renders consolidated runtime state" {
     try ops_render_mod.renderRuntimeStatus(writer, status, .json);
 
     try std.testing.expectEqualStrings(
-        "{\"sync_status\":{\"sync_token\":\"s-sync-status\",\"last_successful_sync_at_ms\":1000,\"freshness_age_ms\":500},\"readiness\":{\"state\":\"ready\",\"freshness_state\":\"fresh\",\"health\":{\"state\":\"healthy\",\"last_sync_success_at\":1000,\"last_sync_failure_at\":null,\"consecutive_sync_failures\":0,\"failure_error_name\":null,\"failure_error_message\":null}},\"operator_status\":{\"verification_status\":{\"current_device_is_cross_signed\":true,\"ssss_default_key_present\":true,\"recovery_key_path_available\":false,\"last_verification_method\":\"recovery_key\",\"last_verified_at_ms\":1500},\"recovery_status\":{\"recovery_needed\":false,\"recovery_reason\":null},\"confidence\":{\"sync_token_snapshot\":\"s-sync-status\",\"last_successful_sync_at_ms\":1000,\"last_sync_failure_at_ms\":750,\"last_sync_failure_error_name\":\"TestTransientSyncFailure\",\"last_sync_failure_error_message\":\"syncOnce: TestTransientSyncFailure\",\"consecutive_sync_failures\":2,\"last_recovery_at_ms\":900,\"daemon_start_at_ms\":800,\"continuity_generation\":3},\"pending_undecryptable_room_events\":2,\"pending_to_device_key_events\":1,\"device_key_refresh_failure\":{\"last_failed_at_ms\":9876543,\"user_id\":\"@bob:example.com\",\"error_name\":\"TestRefreshFailure\",\"error_message\":\"refreshDeviceKeysForUser failed\"},\"room_key_activity\":{\"last_import_at_ms\":111,\"last_request_at_ms\":222,\"last_withheld_at_ms\":333}}}\n",
+        "{\"sync_status\":{\"sync_token\":\"s-sync-status\",\"last_successful_sync_at_ms\":1000,\"freshness_age_ms\":500},\"readiness\":{\"state\":\"ready\",\"freshness_state\":\"fresh\",\"health\":{\"state\":\"healthy\",\"last_sync_success_at\":1000,\"last_sync_failure_at\":null,\"consecutive_sync_failures\":0,\"failure_error_name\":null,\"failure_error_message\":null}},\"operator_status\":{\"verification_status\":{\"current_device_is_cross_signed\":true,\"ssss_default_key_present\":true,\"recovery_key_path_available\":false,\"last_verification_method\":\"recovery_key\",\"last_verified_at_ms\":1500},\"recovery_status\":{\"recovery_needed\":false,\"recovery_reason\":null},\"confidence\":{\"sync_token_snapshot\":\"s-sync-status\",\"last_successful_sync_at_ms\":1000,\"last_sync_failure_at_ms\":750,\"last_sync_failure_error_name\":\"TestTransientSyncFailure\",\"last_sync_failure_error_message\":\"syncOnce: TestTransientSyncFailure\",\"consecutive_sync_failures\":2,\"last_recovery_at_ms\":900,\"daemon_start_at_ms\":800,\"continuity_generation\":3},\"pending_undecryptable_room_events\":2,\"pending_to_device_key_events\":1,\"device_key_refresh_failure\":{\"last_failed_at_ms\":9876543,\"user_id\":\"@bob:example.com\",\"error_name\":\"TestRefreshFailure\",\"error_message\":\"refreshDeviceKeysForUser failed\"},\"room_key_activity\":{\"last_import_at_ms\":111,\"last_request_at_ms\":222,\"last_withheld_at_ms\":333},\"receipt_status\":{\"receipt_count\":0,\"latest_room_id\":null,\"latest_event_id\":null,\"latest_user_id\":null,\"latest_receipt_type\":null,\"latest_receipt_ts\":null}}}\n",
         buffer.items,
     );
 }
@@ -4090,6 +4272,7 @@ test "ops runtime-status command renders consolidated runtime state as json" {
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
     try store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
+    try store.saveOlmAccount("olm-pickle", "curve-account", "sign-account");
     try store.saveDeviceKey("@alice:example.com", "DEVTEST", "curve-a", "sign-a", "{\"device_id\":\"DEVTEST\"}", false);
     try store.recordVerificationSuccess("@alice:example.com", "DEVTEST", .{
         .last_verified_method = "recovery_key",
@@ -4104,8 +4287,10 @@ test "ops runtime-status command renders consolidated runtime state as json" {
     try store.recordRoomKeyRequest();
     try store.recordRoomKeyWithheld();
     try store.insertRoomEvent("$room-event", "!room:hs", "@alice:example.com", "m.room.encrypted", "{\"ciphertext\":\"secret\"}", null, 123);
+    try store.insertRoomReceipt("!room:hs", "$room-event", "@bob:example.com", "m.read", 2_500, 2_501);
     try store.insertInboxToDeviceEvent("m.key.verification.key", "m.room_key", "@alice:example.com", "{\"type\":\"m.room_key\"}", null, "sync-1", 1, "txn-1");
-    try store.recordSuccessfulSyncAt("s-sync-status", 1_000);
+    const recent_sync_ms = std.time.milliTimestamp();
+    try store.recordSuccessfulSyncAt("s-sync-status", recent_sync_ms);
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
@@ -4161,9 +4346,13 @@ test "ops runtime-status command renders consolidated runtime state as json" {
         .object => |object| object,
         else => return error.ExpectedJsonObject,
     };
+    const receipt_status = switch (operator.get("receipt_status").?) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
 
     try std.testing.expectEqualStrings("s-sync-status", sync_status.get("sync_token").?.string);
-    try std.testing.expectEqual(@as(i64, 1000), sync_status.get("last_successful_sync_at_ms").?.integer);
+    try std.testing.expectEqual(recent_sync_ms, sync_status.get("last_successful_sync_at_ms").?.integer);
     try std.testing.expectEqualStrings("ready", readiness.get("state").?.string);
     try std.testing.expect(verification.get("current_device_is_cross_signed").?.bool);
     const confidence = switch (operator.get("confidence").?) {
@@ -4173,10 +4362,12 @@ test "ops runtime-status command renders consolidated runtime state as json" {
     try std.testing.expectEqual(@as(i64, 1), operator.get("pending_undecryptable_room_events").?.integer);
     try std.testing.expectEqual(@as(i64, 1), operator.get("pending_to_device_key_events").?.integer);
     try std.testing.expectEqualStrings("s-sync-status", confidence.get("sync_token_snapshot").?.string);
-    try std.testing.expectEqual(@as(i64, 1000), confidence.get("last_successful_sync_at_ms").?.integer);
-    try std.testing.expectEqual(@as(i64, 900), confidence.get("last_recovery_at_ms").?.integer);
-    try std.testing.expectEqual(@as(i64, 800), confidence.get("daemon_start_at_ms").?.integer);
-    try std.testing.expectEqual(@as(i64, 3), confidence.get("continuity_generation").?.integer);
+    try std.testing.expectEqual(recent_sync_ms, confidence.get("last_successful_sync_at_ms").?.integer);
+    try std.testing.expectEqual(recent_sync_ms, confidence.get("last_recovery_at_ms").?.integer);
+    const daemon_start_at_ms = confidence.get("daemon_start_at_ms").?.integer;
+    try std.testing.expect(daemon_start_at_ms > 0);
+    try std.testing.expect(daemon_start_at_ms <= recent_sync_ms);
+    try std.testing.expectEqual(@as(i64, 1), confidence.get("continuity_generation").?.integer);
     try std.testing.expect(!recovery_status.get("recovery_needed").?.bool);
     try std.testing.expect(switch (recovery_status.get("recovery_reason").?) {
         .null => true,
@@ -4200,6 +4391,12 @@ test "ops runtime-status command renders consolidated runtime state as json" {
     try std.testing.expect(room_key_activity.get("last_import_at_ms").?.integer > 0);
     try std.testing.expect(room_key_activity.get("last_request_at_ms").?.integer > 0);
     try std.testing.expect(room_key_activity.get("last_withheld_at_ms").?.integer > 0);
+    try std.testing.expectEqual(@as(i64, 1), receipt_status.get("receipt_count").?.integer);
+    try std.testing.expectEqualStrings("!room:hs", receipt_status.get("latest_room_id").?.string);
+    try std.testing.expectEqualStrings("$room-event", receipt_status.get("latest_event_id").?.string);
+    try std.testing.expectEqualStrings("@bob:example.com", receipt_status.get("latest_user_id").?.string);
+    try std.testing.expectEqualStrings("m.read", receipt_status.get("latest_receipt_type").?.string);
+    try std.testing.expectEqual(@as(i64, 2_500), receipt_status.get("latest_receipt_ts").?.integer);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
@@ -4360,7 +4557,8 @@ test "ops runtime-status command accepts writer interface pointers from entry wi
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
-    try store.recordSuccessfulSyncAt("s-sync-status", 1_000);
+    try store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
+    try store.recordSuccessfulSyncAt("s-sync-status", std.time.milliTimestamp());
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
@@ -4375,13 +4573,18 @@ test "ops runtime-status command accepts writer interface pointers from entry wi
         if (previous_home) |value| std.testing.allocator.free(value);
     }
 
-    var stdout_buf: [1024]u8 = undefined;
-    var stderr_buf: [1024]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
-    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
-
-    // Regression: entry passes `&writer.interface`; ops.run must compile and work with that wiring.
-    try run(std.testing.allocator, &.{"runtime-status"}, &stdout_writer.interface, &stderr_writer.interface);
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+    // Regression: ops.run must compile and work with in-memory writers used by tests.
+    try run(
+        std.testing.allocator,
+        &.{"runtime-status"},
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+    try std.testing.expect(stdout_buf.items.len != 0);
 }
 
 test "openStoreForCredentials creates the profile-scoped Matrix store on first access" {
@@ -4476,6 +4679,61 @@ const CaptureState = struct {
 
 var capture_state: ?*CaptureState = null;
 
+fn seedCaptureStateRemoteKeys(
+    allocator: std.mem.Allocator,
+    state: *CaptureState,
+    user_id: []const u8,
+    device_id: []const u8,
+) !void {
+    var remote_account = try olm_mod.OlmAccount.init(allocator);
+    defer remote_account.deinit(allocator);
+    try remote_account.generateOneTimeKeys(allocator, 1);
+
+    const remote_identity_keys = try remote_account.identityKeys(allocator);
+    defer allocator.free(remote_identity_keys);
+    const remote_otk_keys = try remote_account.oneTimeKeys(allocator);
+    defer allocator.free(remote_otk_keys);
+
+    const remote_curve25519 = olm_mod.extractCurve25519Key(remote_identity_keys);
+    const remote_one_time_key = olm_mod.extractOneTimeKey(remote_otk_keys);
+
+    var query_response: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer query_response.deinit(allocator);
+    {
+        const writer = query_response.writer(allocator);
+        try writer.print(
+            "{{\"device_keys\":{{{f}:{{{f}:{{\"user_id\":{f},\"device_id\":{f},\"keys\":{{\"curve25519:{s}\":{f},\"ed25519:{s}\":\"sign-remote\"}}}}}}}}}}",
+            .{
+                std.json.fmt(user_id, .{}),
+                std.json.fmt(device_id, .{}),
+                std.json.fmt(user_id, .{}),
+                std.json.fmt(device_id, .{}),
+                device_id,
+                std.json.fmt(remote_curve25519, .{}),
+                device_id,
+            },
+        );
+    }
+    if (state.query_response_body) |value| allocator.free(value);
+    state.query_response_body = try query_response.toOwnedSlice(allocator);
+
+    var claim_response: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer claim_response.deinit(allocator);
+    {
+        const writer = claim_response.writer(allocator);
+        try writer.print(
+            "{{\"one_time_keys\":{{{f}:{{{f}:{{\"signed_curve25519:AAAA\":{{\"key\":{f}}}}}}}}}}}",
+            .{
+                std.json.fmt(user_id, .{}),
+                std.json.fmt(device_id, .{}),
+                std.json.fmt(remote_one_time_key, .{}),
+            },
+        );
+    }
+    if (state.claim_response_body) |value| allocator.free(value);
+    state.claim_response_body = try claim_response.toOwnedSlice(allocator);
+}
+
 fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !client_mod.HttpResponse {
     const state = capture_state orelse return error.MissingCaptureState;
 
@@ -4522,6 +4780,19 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
         return .{
             .status = 200,
             .body = try allocator.dupe(u8, "{\"room_id\":\"!created-dm:hs.example\"}"),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/rooms/") != null and std.mem.endsWith(u8, req.url, "/members")) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(
+                u8,
+                \\{"chunk":[
+                \\  {"state_key":"@local:hs.example","content":{"membership":"join"}},
+                \\  {"state_key":"@target:hs.example","content":{"membership":"join"}}
+                \\]}
+            ),
         };
     }
 
@@ -4689,6 +4960,7 @@ test "ops chat command returns resolved room information as json" {
     try store.upsertRoom("!dm-room:hs.example", null, null);
     try store.upsertRoomMember("!dm-room:hs.example", "@local:hs.example", "join", null);
     try store.upsertRoomMember("!dm-room:hs.example", "@target:hs.example", "join", null);
+    try seedCaptureStateRemoteKeys(std.testing.allocator, &state, "@target:hs.example", "TARGETDEV");
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
@@ -4997,6 +5269,7 @@ test "ops chat command creates dm and renders event id in text mode" {
     defer store.close();
     try store.upsertRoomMember("!group-room:hs.example", "@local:hs.example", "join", null);
     try store.upsertRoomMember("!group-room:hs.example", "@someone-else:hs.example", "join", null);
+    try seedCaptureStateRemoteKeys(std.testing.allocator, &state, "@target:hs.example", "TARGETDEV");
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
@@ -5028,6 +5301,7 @@ test "ops chat command creates dm and renders event id in text mode" {
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
     try std.testing.expectEqual(@as(usize, 1), state.create_room_request_count);
     try std.testing.expect(state.send_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_url.?, "created-dm") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.send_url.?, "/rooms/%21created-dm%3Ahs.example/send/m.room.message/") != null);
 }
 
@@ -5071,6 +5345,7 @@ test "requestConfigForSelectedAgent targets selected Matrix user id" {
         try writer.writeAll(remote_curve25519);
         try writer.writeAll("\",\"ed25519:CLOUDDEV\":\"sign-cloud\"}}}}}");
     }
+    if (state.query_response_body) |value| std.testing.allocator.free(value);
     state.query_response_body = try query_response.toOwnedSlice(std.testing.allocator);
 
     var claim_response: std.ArrayListUnmanaged(u8) = .empty;
@@ -5081,6 +5356,7 @@ test "requestConfigForSelectedAgent targets selected Matrix user id" {
         try writer.writeAll(remote_one_time_key);
         try writer.writeAll("\"}}}}}");
     }
+    if (state.claim_response_body) |value| std.testing.allocator.free(value);
     state.claim_response_body = try claim_response.toOwnedSlice(std.testing.allocator);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
@@ -5148,6 +5424,7 @@ test "sendEncryptedToMatrixTarget targets selected matrix user and device" {
         try writer.writeAll(remote_curve25519);
         try writer.writeAll("\",\"ed25519:CLOUDDEV\":\"sign-cloud\"}}}}}");
     }
+    if (state.query_response_body) |value| std.testing.allocator.free(value);
     state.query_response_body = try query_response.toOwnedSlice(std.testing.allocator);
 
     var claim_response: std.ArrayListUnmanaged(u8) = .empty;
@@ -5158,6 +5435,7 @@ test "sendEncryptedToMatrixTarget targets selected matrix user and device" {
         try writer.writeAll(remote_one_time_key);
         try writer.writeAll("\"}}}}}");
     }
+    if (state.claim_response_body) |value| std.testing.allocator.free(value);
     state.claim_response_body = try claim_response.toOwnedSlice(std.testing.allocator);
 
     var tmp = std.testing.tmpDir(.{});

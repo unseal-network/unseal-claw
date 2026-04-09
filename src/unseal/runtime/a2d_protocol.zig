@@ -164,6 +164,24 @@ pub const ContextRequestContent = struct {
     want_skill_index: ?bool = null,
 };
 
+fn normalizeContextRequestReason(reason: ?[]const u8) ?[]const u8 {
+    const value = reason orelse return null;
+    if (value.len == 0) return null;
+    if (std.mem.eql(u8, value, "startup") or
+        std.mem.eql(u8, value, "initial") or
+        std.mem.eql(u8, value, "refresh") or
+        std.mem.eql(u8, value, "expired") or
+        std.mem.eql(u8, value, "invalidated"))
+    {
+        return value;
+    }
+    if (std.mem.indexOf(u8, value, "startup") != null) return "startup";
+    if (std.mem.indexOf(u8, value, "refresh") != null) return "refresh";
+    if (std.mem.indexOf(u8, value, "expired") != null) return "expired";
+    if (std.mem.indexOf(u8, value, "invalid") != null) return "invalidated";
+    return "initial";
+}
+
 pub fn serializeContextRequest(allocator: std.mem.Allocator, content: ContextRequestContent) ![]u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
@@ -173,7 +191,7 @@ pub fn serializeContextRequest(allocator: std.mem.Allocator, content: ContextReq
     try writer.writeAll(",\"content\":{");
 
     var wrote_field = false;
-    if (content.reason) |value| {
+    if (normalizeContextRequestReason(content.reason)) |value| {
         try writer.print("\"reason\":{f}", .{std.json.fmt(value, .{})});
         wrote_field = true;
     }

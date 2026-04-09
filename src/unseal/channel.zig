@@ -11,22 +11,13 @@ const events_mod = @import("matrix/events.zig");
 const approval_mod = @import("approval.zig");
 const key_manager_mod = @import("crypto/key_manager.zig");
 const store_mod = @import("matrix/store.zig");
+const runtime_a2d_mod = @import("runtime/a2d_protocol.zig");
 const runtime_host_mod = @import("runtime/device_host.zig");
 
 const log = std.log.scoped(.unseal);
 
 const test_config_types = struct {
-    pub const UnsealConfig = struct {
-        account_id: []const u8 = "default",
-        homeserver: []const u8,
-        device_id: []const u8 = "",
-        user_id: []const u8 = "",
-        credentials_path: ?[]const u8 = null,
-        approval_mode: []const u8 = "first_task",
-        approval_timeout_s: u32 = 300,
-        context_request_timeout_s: u32 = 60,
-        poll_interval_ms: u32 = 2000,
-    };
+    pub const UnsealConfig = @import("../config_types.zig").UnsealConfig;
 };
 
 const test_a2d = struct {
@@ -35,6 +26,9 @@ const test_a2d = struct {
         tool_execute,
         context_request,
         context_assign,
+        task_result,
+        task_forward,
+        task_progress,
         unknown,
     };
 
@@ -387,15 +381,28 @@ pub const UnsealChannel = struct {
         target_device_id: ?[]const u8,
         reason: ?[]const u8,
     ) !void {
-        const content_json = try a2d_mod.serializeContextRequest(self.allocator, reason);
-        defer self.allocator.free(content_json);
-
         self.txn_counter += 1;
         const txn_id = try std.fmt.allocPrint(self.allocator, "ctx-req-{d}-{d}", .{
             std.time.nanoTimestamp(),
             self.txn_counter,
         });
         defer self.allocator.free(txn_id);
+
+        const content_json = try runtime_a2d_mod.serializeContextRequest(self.allocator, .{
+            .meta = .{
+                .id = txn_id,
+                .agent_id = target_user_id,
+                .lease_id = null,
+                .reply_to = null,
+                .causation_id = null,
+                .ts = std.time.milliTimestamp(),
+                .attempt = 1,
+                .deadline_ms = null,
+            },
+            .reason = reason,
+            .known_lease_id = null,
+        });
+        defer self.allocator.free(content_json);
 
         if (self.key_manager) |key_manager| {
             log.info("unseal: sending encrypted context.request to {s}{s}", .{
@@ -994,7 +1001,7 @@ test "eventHandler task.execute rolls back pending approval on send failure" {
     const sender_key = try approval_mod.buildSenderDeviceKey(std.testing.allocator, "@alice:hs", "ALICEDEV");
     defer std.testing.allocator.free(sender_key);
     try std.testing.expectEqual(@as(usize, 0), ch.approval_table.?.pendingCount());
-    try std.testing.expectEqual(approval_mod.SenderState.pending, ch.approval_table.?.decisionFor(sender_key));
+    try std.testing.expect(ch.approval_table.?.decisionFor(sender_key) == .pending);
     try std.testing.expectEqual(@as(usize, 0), ch.runtime_host.?.executor.runtime_manager.runtimes.count());
     try std.testing.expect(std.mem.indexOf(u8, state.url.?, "/sendToDevice/io.unseal.d2d/") != null);
 }

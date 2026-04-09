@@ -356,6 +356,51 @@ pub fn buildRoomStateSummary(
     };
 }
 
+pub const AccountDataSummary = struct {
+    scope: []u8,
+    room_id: ?[]u8,
+    event_type: []u8,
+    content_json: []u8,
+
+    pub fn deinit(self: AccountDataSummary, allocator: std.mem.Allocator) void {
+        allocator.free(self.scope);
+        if (self.room_id) |value| allocator.free(value);
+        allocator.free(self.event_type);
+        allocator.free(self.content_json);
+    }
+};
+
+pub const AccountDataSummaryInput = struct {
+    scope: []const u8,
+    room_id: ?[]const u8,
+    event_type: []const u8,
+    content_json: []const u8,
+};
+
+pub fn buildAccountDataSummary(
+    allocator: std.mem.Allocator,
+    input: AccountDataSummaryInput,
+) !AccountDataSummary {
+    const scope = try allocator.dupe(u8, input.scope);
+    errdefer allocator.free(scope);
+    const room_id = if (input.room_id) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (room_id) |value| allocator.free(value);
+    const event_type = try allocator.dupe(u8, input.event_type);
+    errdefer allocator.free(event_type);
+    const content_json = try allocator.dupe(u8, input.content_json);
+    errdefer allocator.free(content_json);
+
+    return .{
+        .scope = scope,
+        .room_id = room_id,
+        .event_type = event_type,
+        .content_json = content_json,
+    };
+}
+
 pub const VerificationStatus = struct {
     current_device_is_cross_signed: bool,
     ssss_default_key_present: bool,
@@ -484,6 +529,137 @@ pub const MatrixRuntimeRoomKeyActivityStatus = struct {
     }
 };
 
+pub const MatrixRuntimeReceiptStatus = struct {
+    receipt_count: u32 = 0,
+    latest_room_id: ?[]u8 = null,
+    latest_event_id: ?[]u8 = null,
+    latest_user_id: ?[]u8 = null,
+    latest_receipt_type: ?[]u8 = null,
+    latest_receipt_ts: ?i64 = null,
+
+    pub fn deinit(self: MatrixRuntimeReceiptStatus, allocator: std.mem.Allocator) void {
+        if (self.latest_room_id) |value| allocator.free(value);
+        if (self.latest_event_id) |value| allocator.free(value);
+        if (self.latest_user_id) |value| allocator.free(value);
+        if (self.latest_receipt_type) |value| allocator.free(value);
+    }
+};
+
+pub const MatrixRuntimeReceiptStatusInput = struct {
+    receipt_count: u32,
+    latest_room_id: ?[]const u8,
+    latest_event_id: ?[]const u8,
+    latest_user_id: ?[]const u8,
+    latest_receipt_type: ?[]const u8,
+    latest_receipt_ts: ?i64,
+};
+
+pub fn buildMatrixRuntimeReceiptStatus(
+    allocator: std.mem.Allocator,
+    input: MatrixRuntimeReceiptStatusInput,
+) !MatrixRuntimeReceiptStatus {
+    const latest_room_id = if (input.latest_room_id) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (latest_room_id) |value| allocator.free(value);
+    const latest_event_id = if (input.latest_event_id) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (latest_event_id) |value| allocator.free(value);
+    const latest_user_id = if (input.latest_user_id) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (latest_user_id) |value| allocator.free(value);
+    const latest_receipt_type = if (input.latest_receipt_type) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (latest_receipt_type) |value| allocator.free(value);
+
+    return .{
+        .receipt_count = input.receipt_count,
+        .latest_room_id = latest_room_id,
+        .latest_event_id = latest_event_id,
+        .latest_user_id = latest_user_id,
+        .latest_receipt_type = latest_receipt_type,
+        .latest_receipt_ts = input.latest_receipt_ts,
+    };
+}
+
+pub const ReceiptSummary = struct {
+    receipt_count: u32 = 0,
+    latest_user_id: ?[]u8 = null,
+    latest_receipt_type: ?[]u8 = null,
+    latest_receipt_ts: ?i64 = null,
+
+    pub fn deinit(self: ReceiptSummary, allocator: std.mem.Allocator) void {
+        if (self.latest_user_id) |value| allocator.free(value);
+        if (self.latest_receipt_type) |value| allocator.free(value);
+    }
+};
+
+pub const ReceiptSummaryInput = struct {
+    receipt_count: u32,
+    latest_user_id: ?[]const u8,
+    latest_receipt_type: ?[]const u8,
+    latest_receipt_ts: ?i64,
+};
+
+pub fn buildReceiptSummary(
+    allocator: std.mem.Allocator,
+    input: ReceiptSummaryInput,
+) !ReceiptSummary {
+    const latest_user_id = if (input.latest_user_id) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (latest_user_id) |value| allocator.free(value);
+    const latest_receipt_type = if (input.latest_receipt_type) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (latest_receipt_type) |value| allocator.free(value);
+
+    return .{
+        .receipt_count = input.receipt_count,
+        .latest_user_id = latest_user_id,
+        .latest_receipt_type = latest_receipt_type,
+        .latest_receipt_ts = input.latest_receipt_ts,
+    };
+}
+
+pub const RelationSummary = struct {
+    kind: ?[]u8 = null,
+    related_event_id: ?[]u8 = null,
+
+    pub fn deinit(self: RelationSummary, allocator: std.mem.Allocator) void {
+        if (self.kind) |value| allocator.free(value);
+        if (self.related_event_id) |value| allocator.free(value);
+    }
+};
+
+pub const RelationSummaryInput = struct {
+    kind: []const u8,
+    related_event_id: []const u8,
+};
+
+pub fn buildRelationSummary(
+    allocator: std.mem.Allocator,
+    input: RelationSummaryInput,
+) !RelationSummary {
+    const kind = try allocator.dupe(u8, input.kind);
+    errdefer allocator.free(kind);
+    const related_event_id = try allocator.dupe(u8, input.related_event_id);
+    errdefer allocator.free(related_event_id);
+    return .{
+        .kind = kind,
+        .related_event_id = related_event_id,
+    };
+}
+
 pub const MatrixRuntimeOperatorStatus = struct {
     verification_status: VerificationStatus,
     recovery_status: MatrixRuntimeRecoveryStatus,
@@ -492,6 +668,7 @@ pub const MatrixRuntimeOperatorStatus = struct {
     pending_to_device_key_events: u32,
     device_key_refresh_failure: MatrixRuntimeDeviceKeyRefreshFailureStatus,
     room_key_activity: MatrixRuntimeRoomKeyActivityStatus,
+    receipt_status: MatrixRuntimeReceiptStatus = .{},
 
     pub fn deinit(self: MatrixRuntimeOperatorStatus, allocator: std.mem.Allocator) void {
         self.verification_status.deinit(allocator);
@@ -499,6 +676,7 @@ pub const MatrixRuntimeOperatorStatus = struct {
         self.confidence.deinit(allocator);
         self.device_key_refresh_failure.deinit(allocator);
         self.room_key_activity.deinit(allocator);
+        self.receipt_status.deinit(allocator);
     }
 };
 
@@ -515,6 +693,8 @@ pub const HistoryEvent = struct {
     is_decrypted: bool,
     raw_content_json: []u8,
     normalized_content_json: []u8,
+    receipt_summary: ReceiptSummary = .{},
+    relation_summary: RelationSummary = .{},
 
     pub fn deinit(self: HistoryEvent, allocator: std.mem.Allocator) void {
         allocator.free(self.room_id);
@@ -525,6 +705,8 @@ pub const HistoryEvent = struct {
         if (self.message_type) |value| allocator.free(value);
         allocator.free(self.raw_content_json);
         allocator.free(self.normalized_content_json);
+        self.receipt_summary.deinit(allocator);
+        self.relation_summary.deinit(allocator);
     }
 };
 
@@ -541,6 +723,8 @@ pub const HistoryEventInput = struct {
     is_decrypted: bool,
     raw_content_json: []const u8,
     normalized_content_json: []const u8,
+    receipt_summary: ?ReceiptSummaryInput = null,
+    relation_summary: ?RelationSummaryInput = null,
 };
 
 pub fn buildHistoryEvent(
@@ -569,6 +753,16 @@ pub fn buildHistoryEvent(
     errdefer allocator.free(raw_content_json);
     const normalized_content_json = try allocator.dupe(u8, input.normalized_content_json);
     errdefer allocator.free(normalized_content_json);
+    var receipt_summary: ReceiptSummary = .{};
+    if (input.receipt_summary) |value| {
+        receipt_summary = try buildReceiptSummary(allocator, value);
+    }
+    errdefer receipt_summary.deinit(allocator);
+    var relation_summary: RelationSummary = .{};
+    if (input.relation_summary) |value| {
+        relation_summary = try buildRelationSummary(allocator, value);
+    }
+    errdefer relation_summary.deinit(allocator);
 
     return .{
         .event_order = input.event_order,
@@ -583,6 +777,8 @@ pub fn buildHistoryEvent(
         .is_decrypted = input.is_decrypted,
         .raw_content_json = raw_content_json,
         .normalized_content_json = normalized_content_json,
+        .receipt_summary = receipt_summary,
+        .relation_summary = relation_summary,
     };
 }
 
@@ -654,3 +850,52 @@ pub const MatrixRecoveryKeyTransferSummary = struct {
     device_key_count: u32,
     trust_payloads_present: bool,
 };
+
+test "buildRoomSummary preserves lifecycle state labels" {
+    const allocator = std.testing.allocator;
+
+    const invited = try buildRoomSummary(allocator, .{
+        .room_id = "!invite:hs",
+        .lifecycle_state = "invite",
+        .name = "Invite Room",
+        .encryption_algorithm = null,
+    });
+    defer invited.deinit(allocator);
+
+    const left = try buildRoomSummary(allocator, .{
+        .room_id = "!leave:hs",
+        .lifecycle_state = "leave",
+        .name = null,
+        .encryption_algorithm = null,
+    });
+    defer left.deinit(allocator);
+
+    try std.testing.expectEqualStrings("invite", invited.lifecycle_state);
+    try std.testing.expectEqualStrings("leave", left.lifecycle_state);
+    try std.testing.expectEqualStrings("Invite Room", invited.name.?);
+}
+
+test "buildAccountDataSummary preserves account and room scopes" {
+    const allocator = std.testing.allocator;
+
+    const account = try buildAccountDataSummary(allocator, .{
+        .scope = "account",
+        .room_id = null,
+        .event_type = "m.direct",
+        .content_json = "{\"@alice:hs\":[\"!ops:hs\"]}",
+    });
+    defer account.deinit(allocator);
+
+    const room = try buildAccountDataSummary(allocator, .{
+        .scope = "room",
+        .room_id = "!ops:hs",
+        .event_type = "m.tag",
+        .content_json = "{\"tags\":{\"work\":{\"order\":0.5}}}",
+    });
+    defer room.deinit(allocator);
+
+    try std.testing.expectEqualStrings("account", account.scope);
+    try std.testing.expect(account.room_id == null);
+    try std.testing.expectEqualStrings("room", room.scope);
+    try std.testing.expectEqualStrings("!ops:hs", room.room_id.?);
+}

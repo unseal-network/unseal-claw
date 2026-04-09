@@ -13,6 +13,7 @@ pub const OutputMode = ops_render_mod.OutputMode;
 
 pub const Command = union(enum) {
     rooms,
+    account_data,
     runtime_status,
     devices,
     verification_status,
@@ -61,6 +62,11 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
         const parsed = parseOutputModeArgs(args[1..]);
         if (parsed.args.len != 0) return error.InvalidArguments;
         return .{ .command = .rooms, .output_mode = parsed.output_mode };
+    }
+    if (std.mem.eql(u8, cmd, "account-data")) {
+        const parsed = parseOutputModeArgs(args[1..]);
+        if (parsed.args.len != 0) return error.InvalidArguments;
+        return .{ .command = .account_data, .output_mode = parsed.output_mode };
     }
     if (std.mem.eql(u8, cmd, "runtime-status")) {
         const parsed = parseOutputModeArgs(args[1..]);
@@ -381,11 +387,30 @@ pub fn renderRoomStateForCredentialsPath(
     try ops_render_mod.renderRoomStateSummaries(writer, rows, mode);
 }
 
+pub fn renderAccountDataForCredentialsPath(
+    allocator: std.mem.Allocator,
+    creds_path: []const u8,
+    writer: anytype,
+    mode: OutputMode,
+) !void {
+    var store = try openStoreForCredentials(allocator, creds_path);
+    defer store.close();
+
+    const rows = try runtime_read_mod.listAccountData(&store, allocator);
+    defer {
+        for (rows) |*row| row.deinit(allocator);
+        allocator.free(rows);
+    }
+
+    try ops_render_mod.renderAccountDataSummaries(writer, rows, mode);
+}
+
 pub fn printUsage(writer: anytype) !void {
     const out = writer;
     try out.writeAll(
         \\Usage:
         \\  unseal ops rooms [--json]
+        \\  unseal ops account-data [--json]
         \\  unseal ops runtime-status [--json]
         \\  unseal ops devices [--json]
         \\  unseal ops verification-status [--json]
@@ -416,6 +441,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
 
     switch (parsed.command) {
         .rooms => try renderRoomsForCredentialsPath(allocator, creds_path, out, parsed.output_mode),
+        .account_data => try renderAccountDataForCredentialsPath(allocator, creds_path, out, parsed.output_mode),
         .runtime_status => try renderRuntimeStatusForCredentialsPath(allocator, creds_path, out, parsed.output_mode),
         .devices => try renderDevicesForCredentialsPath(allocator, creds_path, out, parsed.output_mode),
         .verification_status => try renderVerificationStatusForCredentialsPath(allocator, creds_path, out, parsed.output_mode),
@@ -447,7 +473,7 @@ test "ops parser accepts devices and verification-status commands" {
     }
     try std.testing.expectEqual(OutputMode.json, devices.output_mode);
 
-    const verification_status = try parseCli(&.{ "verification-status" });
+    const verification_status = try parseCli(&.{"verification-status"});
     switch (verification_status.command) {
         .verification_status => {},
         else => return error.UnexpectedCommand,
@@ -467,6 +493,13 @@ test "ops parser accepts devices and verification-status commands" {
         else => return error.UnexpectedCommand,
     }
     try std.testing.expectEqual(OutputMode.text, room_state.output_mode);
+
+    const account_data = try parseCli(&.{ "account-data", "--json" });
+    switch (account_data.command) {
+        .account_data => {},
+        else => return error.UnexpectedCommand,
+    }
+    try std.testing.expectEqual(OutputMode.json, account_data.output_mode);
 }
 
 test "ops devices and verification-status commands render persisted local state" {
@@ -520,6 +553,12 @@ test "ops devices and verification-status commands render persisted local state"
         .ssss_default_key_present = true,
         .recovery_key_path_available = false,
     });
+    try store.upsertRoomLifecycle("!join:example.com", "join", "Join Room", "m.megolm.v1.aes-sha2");
+    try store.upsertRoomLifecycle("!invite:example.com", "invite", "Invite Room", null);
+    try store.upsertRoomLifecycle("!leave:example.com", "leave", null, null);
+    try store.upsertRoomState("!leave:example.com", "m.room.member", "@alice:example.com", "{\"membership\":\"leave\"}");
+    try store.upsertAccountData("", "m.direct", "{\"@alice:example.com\":[\"!join:example.com\"]}");
+    try store.upsertAccountData("!ops:example.com", "m.tag", "{\"tags\":{\"work\":{\"order\":0.5}}}");
 
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer stdout_buf.deinit(allocator);
@@ -554,6 +593,23 @@ test "ops devices and verification-status commands render persisted local state"
     try std.testing.expectEqualStrings("emoji", status_object.get("last_verification_method").?.string);
     try std.testing.expectEqual(@as(i64, 1_234_567), status_object.get("last_verified_at_ms").?.integer);
 
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+    try run(allocator, &.{ "rooms", "--json" }, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+    const rooms_parsed = try std.json.parseFromSlice(std.json.Value, allocator, stdout_buf.items, .{});
+    defer rooms_parsed.deinit();
+    const rooms_array = switch (rooms_parsed.value) {
+        .array => |value| value,
+        else => return error.ExpectedJsonArray,
+    };
+    try std.testing.expectEqual(@as(usize, 3), rooms_array.items.len);
+    try std.testing.expectEqualStrings("!join:example.com", rooms_array.items[0].object.get("room_id").?.string);
+    try std.testing.expectEqualStrings("join", rooms_array.items[0].object.get("lifecycle_state").?.string);
+    try std.testing.expectEqualStrings("!invite:example.com", rooms_array.items[1].object.get("room_id").?.string);
+    try std.testing.expectEqualStrings("invite", rooms_array.items[1].object.get("lifecycle_state").?.string);
+    try std.testing.expectEqualStrings("!leave:example.com", rooms_array.items[2].object.get("room_id").?.string);
+    try std.testing.expectEqualStrings("leave", rooms_array.items[2].object.get("lifecycle_state").?.string);
+
     try store.insertToDeviceInboxEvent(.{
         .event_type = "m.key.verification.key",
         .inner_type = "m.room_key",
@@ -564,6 +620,7 @@ test "ops devices and verification-status commands render persisted local state"
         .sync_batch_index = 1,
         .transaction_id = "txn-1",
     });
+    try store.upsertRoomLifecycle("!ops:example.com", "leave", "Ops", null);
     try store.upsertRoomState("!ops:example.com", "m.room.encryption", "", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}");
 
     stdout_buf.clearRetainingCapacity();
@@ -590,6 +647,205 @@ test "ops devices and verification-status commands render persisted local state"
     };
     try std.testing.expectEqual(@as(usize, 1), room_state_array.items.len);
     try std.testing.expectEqualStrings("m.room.encryption", room_state_array.items[0].object.get("event_type").?.string);
+    try std.testing.expectEqualStrings("leave", room_state_array.items[0].object.get("lifecycle_state").?.string);
+
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+    try run(allocator, &.{ "account-data", "--json" }, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+    const account_data_parsed = try std.json.parseFromSlice(std.json.Value, allocator, stdout_buf.items, .{});
+    defer account_data_parsed.deinit();
+    const account_data_array = switch (account_data_parsed.value) {
+        .array => |value| value,
+        else => return error.ExpectedJsonArray,
+    };
+    try std.testing.expectEqual(@as(usize, 2), account_data_array.items.len);
+    var saw_account = false;
+    var saw_room = false;
+    for (account_data_array.items) |item| {
+        const row = switch (item) {
+            .object => |value| value,
+            else => return error.ExpectedJsonObject,
+        };
+        const scope = row.get("scope").?.string;
+        if (std.mem.eql(u8, scope, "account")) {
+            saw_account = true;
+            try std.testing.expect(row.get("room_id").? == .null);
+            try std.testing.expectEqualStrings("m.direct", row.get("event_type").?.string);
+        } else if (std.mem.eql(u8, scope, "room")) {
+            saw_room = true;
+            try std.testing.expectEqualStrings("!ops:example.com", row.get("room_id").?.string);
+            try std.testing.expectEqualStrings("m.tag", row.get("event_type").?.string);
+        } else {
+            return error.UnexpectedScope;
+        }
+    }
+    try std.testing.expect(saw_account);
+    try std.testing.expect(saw_room);
+}
+
+test "ops surface read-only projections stay local and complete" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(root);
+    const home_dir = try std.fs.path.join(allocator, &.{ root, "home" });
+    defer allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ config_dir, "credentials.json" });
+    defer allocator.free(creds_path);
+    {
+        const file = try std.fs.cwd().createFile(creds_path, .{});
+        defer file.close();
+        try file.writeAll("{\"homeserver\":\"https://example.com\",\"access_token\":\"token\",\"device_id\":\"DEVICE\",\"user_id\":\"@alice:hs\"}");
+    }
+
+    const previous_home = std.process.getEnvVarOwned(allocator, "HOME") catch null;
+    defer if (previous_home) |value| allocator.free(value);
+    const previous_home_z = if (previous_home) |value| try allocator.dupeZ(u8, value) else null;
+    defer if (previous_home_z) |value| allocator.free(value);
+    const home_dir_z = try allocator.dupeZ(u8, home_dir);
+    defer allocator.free(home_dir_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_dir_z.ptr, 1));
+    defer if (previous_home_z) |value| {
+        _ = c.setenv("HOME", value.ptr, 1);
+    } else {
+        _ = c.unsetenv("HOME");
+    };
+
+    const db_path = try matrixDbPath(allocator, "https://example.com", "@alice:hs", "DEVICE", creds_path);
+    defer allocator.free(db_path);
+    if (std.fs.path.dirname(db_path)) |dir| try std.fs.cwd().makePath(dir);
+
+    var store = try store_mod.MatrixStore.open(allocator, db_path);
+    defer store.close();
+    try store.recordProfileScope("https://example.com", "@alice:hs", "DEVICE");
+    try store.upsertRoom("!join:hs", "Join Room", "m.megolm.v1.aes-sha2");
+    try store.upsertRoomLifecycle("!invite:hs", "invite", null, null);
+    try store.upsertAccountData("", "m.direct", "{\"@alice:hs\":[\"!join:hs\"]}");
+    try store.upsertAccountData("!join:hs", "m.tag", "{\"tags\":{\"work\":{\"order\":0.5}}}");
+    try store.insertRoomEvent(
+        "$ev1",
+        "!join:hs",
+        "@alice:hs",
+        "m.room.message",
+        "{\"body\":\"hello\",\"msgtype\":\"m.text\",\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":\"$root\"}}}",
+        null,
+        100,
+    );
+    try store.insertRoomReceipt("!join:hs", "$ev1", "@bob:hs", "m.read", 1234, 1235);
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(allocator);
+
+    try run(allocator, &.{"rooms"}, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+    try std.testing.expectEqualStrings(
+        "!join:hs\tjoin\tJoin Room\tm.megolm.v1.aes-sha2\n" ++
+            "!invite:hs\tinvite\t<none>\t<none>\n",
+        stdout_buf.items,
+    );
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+
+    try run(allocator, &.{ "account-data", "--json" }, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+    const account_parsed = try std.json.parseFromSlice(std.json.Value, allocator, stdout_buf.items, .{});
+    defer account_parsed.deinit();
+    const account_rows = switch (account_parsed.value) {
+        .array => |value| value,
+        else => return error.ExpectedJsonArray,
+    };
+    try std.testing.expectEqual(@as(usize, 2), account_rows.items.len);
+    var saw_account = false;
+    var saw_room = false;
+    for (account_rows.items) |item| {
+        const row = switch (item) {
+            .object => |value| value,
+            else => return error.ExpectedJsonObject,
+        };
+        const scope = row.get("scope").?.string;
+        if (std.mem.eql(u8, scope, "account")) {
+            saw_account = true;
+            try std.testing.expect(row.get("room_id").? == .null);
+            try std.testing.expectEqualStrings("m.direct", row.get("event_type").?.string);
+        } else if (std.mem.eql(u8, scope, "room")) {
+            saw_room = true;
+            try std.testing.expectEqualStrings("!join:hs", row.get("room_id").?.string);
+            try std.testing.expectEqualStrings("m.tag", row.get("event_type").?.string);
+        } else {
+            return error.UnexpectedScope;
+        }
+    }
+    try std.testing.expect(saw_account);
+    try std.testing.expect(saw_room);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+
+    try run(allocator, &.{"account-data"}, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "account\t<account>\tm.direct\t{\"@alice:hs\":[\"!join:hs\"]}\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "room\t!join:hs\tm.tag\t{\"tags\":{\"work\":{\"order\":0.5}}}\n") != null);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+
+    try run(allocator, &.{ "history", "!join:hs" }, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+    try std.testing.expectEqualStrings(
+        "100\t$ev1\t@alice:hs\thello\treply\t$root\t1\t@bob:hs\tm.read\t1234\n",
+        stdout_buf.items,
+    );
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+
+    try run(allocator, &.{ "history", "!join:hs", "--json" }, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+    const history_parsed = try std.json.parseFromSlice(std.json.Value, allocator, stdout_buf.items, .{});
+    defer history_parsed.deinit();
+    const history_rows = switch (history_parsed.value) {
+        .array => |value| value,
+        else => return error.ExpectedJsonArray,
+    };
+    try std.testing.expectEqual(@as(usize, 1), history_rows.items.len);
+    const history_row = switch (history_rows.items[0]) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("hello", history_row.get("body").?.string);
+    try std.testing.expectEqualStrings("m.text", history_row.get("message_type").?.string);
+    const relation_summary = switch (history_row.get("relation_summary").?) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    const receipt_summary = switch (history_row.get("receipt_summary").?) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("reply", relation_summary.get("kind").?.string);
+    try std.testing.expectEqualStrings("$root", relation_summary.get("related_event_id").?.string);
+    try std.testing.expectEqual(@as(i64, 1), receipt_summary.get("receipt_count").?.integer);
+    try std.testing.expectEqualStrings("@bob:hs", receipt_summary.get("latest_user_id").?.string);
+    try std.testing.expectEqualStrings("m.read", receipt_summary.get("latest_receipt_type").?.string);
+    try std.testing.expectEqual(@as(i64, 1234), receipt_summary.get("latest_receipt_ts").?.integer);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+
+    try run(allocator, &.{ "history", "!join:hs" }, stdout_buf.writer(allocator), stderr_buf.writer(allocator));
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\treply\t$root\t1\t@bob:hs\tm.read\t1234") != null);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
 test "ops with no command prints usage without error" {

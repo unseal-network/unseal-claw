@@ -21,6 +21,7 @@ const unseal_verification_mod = @import("verification_ui.zig");
 const olm_mod = @import("crypto/olm.zig");
 
 const log = std.log.scoped(.unseal_setup);
+const SYNC_LOOP_LOCK_FILE_NAME = "sync.lock";
 
 // Re-export HTTP transport types from matrix/client for callers.
 pub const TransportFn = matrix_client_mod.TransportFn;
@@ -331,6 +332,127 @@ fn resolveMatrixDbPath(
     return profile_db_path;
 }
 
+pub fn syncLoopLockPath(
+    allocator: std.mem.Allocator,
+    homeserver: []const u8,
+    user_id: []const u8,
+    device_id: []const u8,
+    credentials_path: []const u8,
+) ![]u8 {
+    const db_path = try resolveMatrixDbPath(allocator, homeserver, user_id, device_id, credentials_path);
+    defer allocator.free(db_path);
+
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.InvalidMatrixDbPath;
+    return try std.fs.path.join(allocator, &.{ db_dir, SYNC_LOOP_LOCK_FILE_NAME });
+}
+
+fn processExists(pid: std.posix.pid_t) bool {
+    std.posix.kill(pid, 0) catch |err| switch (err) {
+        error.ProcessNotFound => return false,
+        else => return true,
+    };
+    return true;
+}
+
+const SyncLoopLockRecord = struct {
+    pid: i64,
+    started_at_ms: i64,
+};
+
+fn loadSyncLoopLockRecord(allocator: std.mem.Allocator, lock_path: []const u8) !?SyncLoopLockRecord {
+    const file = std.fs.openFileAbsolute(lock_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close();
+
+    const contents = try file.readToEndAlloc(allocator, 4 * 1024);
+    defer allocator.free(contents);
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, contents, .{}) catch {
+        return error.InvalidSyncLoopLock;
+    };
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    const pid_value = root.get("pid") orelse return error.InvalidSyncLoopLock;
+    const started_at_value = root.get("started_at_ms") orelse return error.InvalidSyncLoopLock;
+    if (pid_value != .integer or started_at_value != .integer) return error.InvalidSyncLoopLock;
+    return .{
+        .pid = pid_value.integer,
+        .started_at_ms = started_at_value.integer,
+    };
+}
+
+pub fn syncLoopOwnerRunning(
+    allocator: std.mem.Allocator,
+    homeserver: []const u8,
+    user_id: []const u8,
+    device_id: []const u8,
+    credentials_path: []const u8,
+) !bool {
+    const lock_path = try syncLoopLockPath(allocator, homeserver, user_id, device_id, credentials_path);
+    defer allocator.free(lock_path);
+    return try syncLoopOwnerRunningAtPath(allocator, lock_path);
+}
+
+fn syncLoopOwnerRunningAtPath(allocator: std.mem.Allocator, lock_path: []const u8) !bool {
+    const record = loadSyncLoopLockRecord(allocator, lock_path) catch |err| switch (err) {
+        error.InvalidSyncLoopLock => {
+            log.warn("removing invalid sync loop lock {s}", .{lock_path});
+            std.fs.deleteFileAbsolute(lock_path) catch |delete_err| switch (delete_err) {
+                error.FileNotFound => {},
+                else => return delete_err,
+            };
+            return false;
+        },
+        else => return err,
+    };
+    if (record == null) return false;
+
+    const pid: std.posix.pid_t = @intCast(record.?.pid);
+    if (!processExists(pid)) {
+        log.warn("removing stale sync loop lock {s} for dead pid {}", .{ lock_path, pid });
+        std.fs.deleteFileAbsolute(lock_path) catch |delete_err| switch (delete_err) {
+            error.FileNotFound => {},
+            else => return delete_err,
+        };
+        return false;
+    }
+    return true;
+}
+
+fn acquireSyncLoopLock(allocator: std.mem.Allocator, lock_path: []const u8) !void {
+    while (true) {
+        var file = std.fs.createFileAbsolute(lock_path, .{ .exclusive = true }) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                if (try syncLoopOwnerRunningAtPath(allocator, lock_path)) {
+                    return error.SyncLoopAlreadyRunning;
+                }
+                continue;
+            },
+            else => return err,
+        };
+        defer file.close();
+
+        const payload = try std.fmt.allocPrint(
+            allocator,
+            "{{\"pid\":{},\"started_at_ms\":{}}}",
+            .{ std.c.getpid(), std.time.milliTimestamp() },
+        );
+        defer allocator.free(payload);
+        try file.writeAll(payload);
+        return;
+    }
+}
+
+fn releaseSyncLoopLock(lock_path: []const u8) void {
+    std.fs.deleteFileAbsolute(lock_path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => log.warn("failed to remove sync loop lock {s}: {}", .{ lock_path, err }),
+    };
+}
+
 fn legacyStoreMatchesProfile(
     store: *store_mod.MatrixStore,
     allocator: std.mem.Allocator,
@@ -396,11 +518,21 @@ const MatrixRuntime = struct {
 pub const MatrixRuntimeSession = struct {
     allocator: std.mem.Allocator,
     runtime: *MatrixRuntime,
+    sync_lock_path: []u8,
+    owns_sync_lock: bool = false,
     test_daemon_key_manager: if (builtin.is_test) ?*daemon_mod.TestKeyManager else void = if (builtin.is_test) null else {},
     daemon_thread: ?std.Thread = null,
 
     pub fn startSync(self: *MatrixRuntimeSession) !void {
         if (self.daemon_thread != null) return;
+        try acquireSyncLoopLock(self.allocator, self.sync_lock_path);
+        self.owns_sync_lock = true;
+        errdefer {
+            if (self.owns_sync_lock) {
+                releaseSyncLoopLock(self.sync_lock_path);
+                self.owns_sync_lock = false;
+            }
+        }
         self.daemon_thread = try std.Thread.spawn(.{}, runMatrixDaemonThread, .{&self.runtime.daemon});
     }
 
@@ -426,6 +558,11 @@ pub const MatrixRuntimeSession = struct {
             thread.join();
             self.daemon_thread = null;
         }
+        if (self.owns_sync_lock) {
+            releaseSyncLoopLock(self.sync_lock_path);
+            self.owns_sync_lock = false;
+        }
+        self.allocator.free(self.sync_lock_path);
         if (builtin.is_test) {
             if (self.test_daemon_key_manager) |key_manager| {
                 key_manager.pending_a2d.deinit(self.allocator);
@@ -526,9 +663,15 @@ pub fn startMatrixRuntimeSession(
         user_id,
         credentials_path,
     );
+    const lock_path = try syncLoopLockPath(allocator, homeserver, user_id, device_id, credentials_path);
+    errdefer allocator.free(lock_path);
+    // Reconcile any stale lock before returning a session so callers never inherit
+    // a dead PID lock as if a live sync owner still existed.
+    _ = try syncLoopOwnerRunningAtPath(allocator, lock_path);
     var session = MatrixRuntimeSession{
         .allocator = allocator,
         .runtime = runtime,
+        .sync_lock_path = lock_path,
         .daemon_thread = null,
     };
     if (builtin.is_test) {
@@ -1994,6 +2137,49 @@ test "MatrixRuntimeSession.startSync starts and owns a live daemon thread" {
 
     try std.testing.expect(state.sync_calls.load(.acquire) > 0);
     try std.testing.expect(session.daemon_thread != null);
+}
+
+test "syncLoopOwnerRunning removes stale lock file for dead pid" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
+    defer allocator.free(creds_path);
+
+    const homeserver = "https://example.com";
+    const user_id = "@alice:example.com";
+    const device_id = "DEVICE1234";
+    const lock_path = try syncLoopLockPath(allocator, homeserver, user_id, device_id, creds_path);
+    defer allocator.free(lock_path);
+
+    const lock_dir = std.fs.path.dirname(lock_path) orelse return error.TestUnexpectedResult;
+    try std.fs.cwd().makePath(lock_dir);
+    {
+        var file = try std.fs.createFileAbsolute(lock_path, .{ .truncate = true });
+        defer file.close();
+        try file.writeAll("{\"pid\":999999,\"started_at_ms\":1234}");
+    }
+
+    try std.testing.expect(!try syncLoopOwnerRunning(
+        allocator,
+        homeserver,
+        user_id,
+        device_id,
+        creds_path,
+    ));
+
+    const maybe_file = std.fs.openFileAbsolute(lock_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (maybe_file) |file| {
+        file.close();
+        return error.TestUnexpectedResult;
+    }
 }
 
 const RuntimeSessionRefreshState = struct {

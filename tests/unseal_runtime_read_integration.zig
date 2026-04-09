@@ -18,6 +18,7 @@ test "Matrix read runtime helpers integration against SQLite store" {
         var store = try store_mod.MatrixStore.open(allocator, db_path);
         defer store.close();
 
+        try store.recordProfileScope("https://example.com", "@alice:example.com", "DEVTEST");
         try store.upsertRoom("!alpha:hs", "Alpha", "m.megolm.v1.aes-sha2");
         try store.upsertRoomMember("!alpha:hs", "@alice:hs", "join", "Alice");
         try store.insertRoomEvent(
@@ -29,8 +30,7 @@ test "Matrix read runtime helpers integration against SQLite store" {
             "{\"body\":\"hello\",\"msgtype\":\"m.text\"}",
             100,
         );
-        try store.setSyncTokenAt("s1", 1_000);
-        try store.recordSyncSuccess();
+        try store.recordSuccessfulSyncAt("s1", 1_000);
     }
 
     var reopened = try store_mod.MatrixStore.open(allocator, db_path);

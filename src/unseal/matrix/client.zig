@@ -91,6 +91,31 @@ pub const ToDeviceEvent = struct {
     content_json: []const u8,
 };
 
+pub const ReceiptEvent = struct {
+    room_id: []u8,
+    event_id: []u8,
+    user_id: []u8,
+    receipt_type: []u8,
+    receipt_ts: ?i64,
+
+    pub fn deinit(self: ReceiptEvent, allocator: std.mem.Allocator) void {
+        allocator.free(self.room_id);
+        allocator.free(self.event_id);
+        allocator.free(self.user_id);
+        allocator.free(self.receipt_type);
+    }
+};
+
+pub const AccountDataEvent = struct {
+    event_type: []const u8,
+    content_json: []const u8,
+
+    pub fn deinit(self: AccountDataEvent, allocator: std.mem.Allocator) void {
+        allocator.free(self.event_type);
+        allocator.free(self.content_json);
+    }
+};
+
 pub const WhoamiResult = struct {
     user_id: []u8,
     device_id: ?[]u8,
@@ -136,22 +161,30 @@ pub const JoinedRoom = struct {
     room_id: []u8,
     timeline: []TimelineEvent,
     state: []StateEvent,
+    account_data: []AccountDataEvent,
+
     pub fn deinit(self: JoinedRoom, allocator: std.mem.Allocator) void {
         allocator.free(self.room_id);
         for (self.timeline) |*ev| ev.deinit(allocator);
         allocator.free(self.timeline);
         for (self.state) |*ev| ev.deinit(allocator);
         allocator.free(self.state);
+        for (self.account_data) |*event| event.deinit(allocator);
+        allocator.free(self.account_data);
     }
 };
 
 pub const InvitedRoom = struct {
     room_id: []u8,
     state: []StateEvent,
+    account_data: []AccountDataEvent,
+
     pub fn deinit(self: InvitedRoom, allocator: std.mem.Allocator) void {
         allocator.free(self.room_id);
         for (self.state) |*ev| ev.deinit(allocator);
         allocator.free(self.state);
+        for (self.account_data) |*event| event.deinit(allocator);
+        allocator.free(self.account_data);
     }
 };
 
@@ -183,6 +216,8 @@ pub const RoomMessagesResult = struct {
 pub const SyncResult = struct {
     next_batch: []u8,
     to_device_events: []ToDeviceEvent,
+    receipt_events: []ReceiptEvent = &.{},
+    account_data: []AccountDataEvent,
     joined_rooms: []JoinedRoom,
     invited_rooms: []InvitedRoom,
     left_rooms: []LeftRoom,
@@ -197,6 +232,10 @@ pub const SyncResult = struct {
             allocator.free(ev.content_json);
         }
         allocator.free(self.to_device_events);
+        for (self.receipt_events) |*receipt| receipt.deinit(allocator);
+        allocator.free(self.receipt_events);
+        for (self.account_data) |event| event.deinit(allocator);
+        allocator.free(self.account_data);
         for (self.joined_rooms) |*jr| jr.deinit(allocator);
         allocator.free(self.joined_rooms);
         for (self.invited_rooms) |*room| room.deinit(allocator);
@@ -659,12 +698,53 @@ fn expectNonNegativeU32(value: std.json.Value) !u32 {
     return std.math.cast(u32, integer) orelse return error.ExpectedNonNegativeJsonInteger;
 }
 
+fn parseAccountDataEvents(
+    allocator: std.mem.Allocator,
+    room_obj: std.json.ObjectMap,
+    account_data_field: []const u8,
+) ![]AccountDataEvent {
+    var account_data: std.ArrayListUnmanaged(AccountDataEvent) = .empty;
+    errdefer {
+        for (account_data.items) |*event| event.deinit(allocator);
+        account_data.deinit(allocator);
+    }
+
+    if (room_obj.get(account_data_field)) |account_data_val| {
+        const account_data_obj = try expectObjectValue(account_data_val);
+        if (account_data_obj.get("events")) |account_events_val| {
+            const account_events = try expectArrayValue(account_events_val);
+            for (account_events.items) |event| {
+                const event_obj = try expectObjectValue(event);
+                const event_type = try allocator.dupe(
+                    u8,
+                    try expectStringValue(event_obj.get("type") orelse return error.MissingType),
+                );
+                errdefer allocator.free(event_type);
+                const content = event_obj.get("content") orelse return error.MissingContent;
+                const content_json = try std.json.Stringify.valueAlloc(allocator, content, .{});
+                errdefer allocator.free(content_json);
+                try account_data.append(allocator, .{
+                    .event_type = event_type,
+                    .content_json = content_json,
+                });
+            }
+        }
+    }
+
+    return try account_data.toOwnedSlice(allocator);
+}
+
 fn freeToDeviceEvents(allocator: std.mem.Allocator, events: []ToDeviceEvent) void {
     for (events) |event| {
         allocator.free(event.event_type);
         allocator.free(event.sender);
         allocator.free(event.content_json);
     }
+    allocator.free(events);
+}
+
+fn freeReceiptEvents(allocator: std.mem.Allocator, events: []ReceiptEvent) void {
+    for (events) |*receipt| receipt.deinit(allocator);
     allocator.free(events);
 }
 
@@ -676,6 +756,86 @@ fn freeTimelineEvents(allocator: std.mem.Allocator, events: []TimelineEvent) voi
 fn freeStateEvents(allocator: std.mem.Allocator, events: []StateEvent) void {
     for (events) |*event| event.deinit(allocator);
     allocator.free(events);
+}
+
+fn freeAccountDataEvents(allocator: std.mem.Allocator, events: []AccountDataEvent) void {
+    for (events) |*event| event.deinit(allocator);
+    allocator.free(events);
+}
+
+fn parseReceiptEvents(
+    allocator: std.mem.Allocator,
+    room_id: []const u8,
+    room_obj: std.json.ObjectMap,
+) ![]ReceiptEvent {
+    var receipts: std.ArrayListUnmanaged(ReceiptEvent) = .empty;
+    errdefer {
+        for (receipts.items) |*receipt| receipt.deinit(allocator);
+        receipts.deinit(allocator);
+    }
+
+    const ephemeral_val = room_obj.get("ephemeral") orelse return try receipts.toOwnedSlice(allocator);
+    const ephemeral_obj = try expectObjectValue(ephemeral_val);
+    const events_val = ephemeral_obj.get("events") orelse return try receipts.toOwnedSlice(allocator);
+    const event_items = try expectArrayValue(events_val);
+    for (event_items.items) |event| {
+        const event_obj = try expectObjectValue(event);
+        const event_type = if (event_obj.get("type")) |value| switch (value) {
+            .string => |string| string,
+            else => continue,
+        } else continue;
+        if (!std.mem.eql(u8, event_type, "m.receipt")) continue;
+
+        const content_val = event_obj.get("content") orelse continue;
+        const content_obj = try expectObjectValue(content_val);
+        var receipt_it = content_obj.iterator();
+        while (receipt_it.next()) |event_entry| {
+            const event_id = event_entry.key_ptr.*;
+            const receipt_types_val = event_entry.value_ptr.*;
+            if (receipt_types_val != .object) continue;
+
+            var receipt_types_it = receipt_types_val.object.iterator();
+            while (receipt_types_it.next()) |receipt_type_entry| {
+                const receipt_type = receipt_type_entry.key_ptr.*;
+                const users_val = receipt_type_entry.value_ptr.*;
+                if (users_val != .object) continue;
+
+                var users_it = users_val.object.iterator();
+                while (users_it.next()) |user_entry| {
+                    const user_id = user_entry.key_ptr.*;
+                    const receipt_info_val = user_entry.value_ptr.*;
+                    const receipt_ts: ?i64 = if (receipt_info_val == .object) blk: {
+                        if (receipt_info_val.object.get("ts")) |ts_value| {
+                            break :blk switch (ts_value) {
+                                .integer => |integer| integer,
+                                else => null,
+                            };
+                        }
+                        break :blk null;
+                    } else null;
+
+                    const room_id_copy = try allocator.dupe(u8, room_id);
+                    errdefer allocator.free(room_id_copy);
+                    const event_id_copy = try allocator.dupe(u8, event_id);
+                    errdefer allocator.free(event_id_copy);
+                    const user_id_copy = try allocator.dupe(u8, user_id);
+                    errdefer allocator.free(user_id_copy);
+                    const receipt_type_copy = try allocator.dupe(u8, receipt_type);
+                    errdefer allocator.free(receipt_type_copy);
+
+                    try receipts.append(allocator, .{
+                        .room_id = room_id_copy,
+                        .event_id = event_id_copy,
+                        .user_id = user_id_copy,
+                        .receipt_type = receipt_type_copy,
+                        .receipt_ts = receipt_ts,
+                    });
+                }
+            }
+        }
+    }
+
+    return try receipts.toOwnedSlice(allocator);
 }
 
 fn freeJoinedRooms(allocator: std.mem.Allocator, rooms: []JoinedRoom) void {
@@ -724,6 +884,11 @@ fn parseRoomTimelineEvents(
                     try expectStringValue(event_obj.get("type") orelse return error.MissingType),
                 );
                 errdefer allocator.free(event_type);
+                const state_key: ?[]u8 = if (event_obj.get("state_key")) |sk|
+                    try allocator.dupe(u8, try expectStringValue(sk))
+                else
+                    null;
+                errdefer if (state_key) |value| allocator.free(value);
                 const content_json = if (event_obj.get("content")) |content|
                     try std.json.Stringify.valueAlloc(allocator, content, .{})
                 else
@@ -737,6 +902,7 @@ fn parseRoomTimelineEvents(
                     .event_id = event_id,
                     .sender = sender,
                     .event_type = event_type,
+                    .state_key = state_key,
                     .content_json = content_json,
                     .origin_server_ts = origin_server_ts,
                 });
@@ -791,7 +957,7 @@ fn parseRoomStateEvents(
     return try state.toOwnedSlice(allocator);
 }
 
-fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult {
+pub fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
     const root = try expectObjectValue(parsed.value);
@@ -839,6 +1005,15 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
         }
     }
 
+    const account_data = try parseAccountDataEvents(allocator, root, "account_data");
+    errdefer freeAccountDataEvents(allocator, account_data);
+
+    var receipt_events: std.ArrayListUnmanaged(ReceiptEvent) = .empty;
+    errdefer {
+        for (receipt_events.items) |*receipt| receipt.deinit(allocator);
+        receipt_events.deinit(allocator);
+    }
+
     var joined_rooms: std.ArrayListUnmanaged(JoinedRoom) = .empty;
     errdefer {
         for (joined_rooms.items) |*jr| jr.deinit(allocator);
@@ -867,12 +1042,19 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
                 errdefer freeTimelineEvents(allocator, owned_timeline);
                 const owned_state = try parseRoomStateEvents(allocator, room_obj, "state");
                 errdefer freeStateEvents(allocator, owned_state);
+                const owned_account_data = try parseAccountDataEvents(allocator, room_obj, "account_data");
+                errdefer freeAccountDataEvents(allocator, owned_account_data);
+                const owned_receipts = try parseReceiptEvents(allocator, entry.key_ptr.*, room_obj);
+                errdefer freeReceiptEvents(allocator, owned_receipts);
 
                 try joined_rooms.append(allocator, JoinedRoom{
                     .room_id = room_id,
                     .timeline = owned_timeline,
                     .state = owned_state,
+                    .account_data = owned_account_data,
                 });
+                try receipt_events.appendSlice(allocator, owned_receipts);
+                allocator.free(owned_receipts);
             }
         }
         if (rooms_obj.get("invite")) |invite_val| {
@@ -884,11 +1066,18 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
                 const room_obj = try expectObjectValue(entry.value_ptr.*);
                 const owned_state = try parseRoomStateEvents(allocator, room_obj, "invite_state");
                 errdefer freeStateEvents(allocator, owned_state);
+                const owned_account_data = try parseAccountDataEvents(allocator, room_obj, "account_data");
+                errdefer freeAccountDataEvents(allocator, owned_account_data);
+                const owned_receipts = try parseReceiptEvents(allocator, entry.key_ptr.*, room_obj);
+                errdefer freeReceiptEvents(allocator, owned_receipts);
 
                 try invited_rooms.append(allocator, .{
                     .room_id = room_id,
                     .state = owned_state,
+                    .account_data = owned_account_data,
                 });
+                try receipt_events.appendSlice(allocator, owned_receipts);
+                allocator.free(owned_receipts);
             }
         }
         if (rooms_obj.get("leave")) |leave_val| {
@@ -902,12 +1091,19 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
                 errdefer freeTimelineEvents(allocator, owned_timeline);
                 const owned_state = try parseRoomStateEvents(allocator, room_obj, "state");
                 errdefer freeStateEvents(allocator, owned_state);
+                const owned_account_data = try parseAccountDataEvents(allocator, room_obj, "account_data");
+                errdefer freeAccountDataEvents(allocator, owned_account_data);
+                const owned_receipts = try parseReceiptEvents(allocator, entry.key_ptr.*, room_obj);
+                errdefer freeReceiptEvents(allocator, owned_receipts);
 
                 try left_rooms.append(allocator, .{
                     .room_id = room_id,
                     .timeline = owned_timeline,
                     .state = owned_state,
+                    .account_data = owned_account_data,
                 });
+                try receipt_events.appendSlice(allocator, owned_receipts);
+                allocator.free(owned_receipts);
             }
         }
     }
@@ -943,6 +1139,9 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
     const owned_events = try events.toOwnedSlice(allocator);
     errdefer freeToDeviceEvents(allocator, owned_events);
 
+    const owned_receipt_events = try receipt_events.toOwnedSlice(allocator);
+    errdefer freeReceiptEvents(allocator, owned_receipt_events);
+
     const owned_joined_rooms = try joined_rooms.toOwnedSlice(allocator);
     errdefer freeJoinedRooms(allocator, owned_joined_rooms);
 
@@ -958,6 +1157,8 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
     return SyncResult{
         .next_batch = next_batch,
         .to_device_events = owned_events,
+        .receipt_events = owned_receipt_events,
+        .account_data = account_data,
         .joined_rooms = owned_joined_rooms,
         .invited_rooms = owned_invited_rooms,
         .left_rooms = owned_left_rooms,

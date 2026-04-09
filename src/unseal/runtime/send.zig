@@ -188,15 +188,6 @@ fn roomUsesMegolmEncryption(
     return state != null;
 }
 
-fn markRoomEncrypted(store: *store_mod.MatrixStore, room_id: []const u8) !void {
-    try store.upsertRoomState(
-        room_id,
-        "m.room.encryption",
-        "",
-        "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}",
-    );
-}
-
 fn refreshDirectMessageMembers(
     store: *store_mod.MatrixStore,
     matrix: *client_mod.MatrixClient,
@@ -325,7 +316,6 @@ pub fn resolveDirectMessageRoom(
         errdefer allocator.free(room_id);
 
         try store.upsertRoom(room_id, null, null);
-        try markRoomEncrypted(store, room_id);
         try store.upsertRoomMember(room_id, sender_user_id, "join", null);
         try store.upsertRoomMember(room_id, target_user_id, "invite", null);
 
@@ -346,7 +336,6 @@ pub fn resolveDirectMessageRoom(
     errdefer allocator.free(room_id);
 
     try store.upsertRoom(room_id, null, null);
-    try markRoomEncrypted(store, room_id);
     try store.upsertRoomMember(room_id, sender_user_id, "join", null);
     try store.upsertRoomMember(room_id, target_user_id, "invite", null);
 
@@ -376,10 +365,11 @@ pub fn sendDirectMessage(
     );
     defer allocator.free(route.room_id);
 
-    try markRoomEncrypted(store, route.room_id);
-    waitForJoinedDirectMessageMember(store, matrix, route.room_id, target_user_id) catch |err| {
-        log.warn("failed to refresh direct-message membership before encrypted send: {}", .{err});
-    };
+    if (route.resolution == .created) {
+        waitForJoinedDirectMessageMember(store, matrix, route.room_id, target_user_id) catch |err| {
+            log.warn("failed to refresh direct-message membership before direct-message send: {}", .{err});
+        };
+    }
 
     const content_json = try buildRoomMessageContentJson(allocator, message, mentions, reply_to);
     defer allocator.free(content_json);
@@ -873,6 +863,7 @@ test "chat reuses existing dm room for target user id" {
     try std.testing.expectEqual(ops_models_mod.SendRouteKind.direct_message, result.route_kind);
     try std.testing.expectEqual(ops_models_mod.DirectMessageResolution.existing, result.direct_message_route.?.resolution);
     try std.testing.expectEqualStrings("@target:hs.example", result.target_user_id.?);
+    try std.testing.expectEqual(@as(usize, 0), state.members_request_count);
 
     const route = (try store.loadDirectMessageRoute(allocator, "@local:hs.example", "@target:hs.example")) orelse return error.ExpectedRoute;
     defer route.deinit(allocator);
@@ -944,6 +935,7 @@ test "sendDirectMessage reuses persisted dm route after reopen" {
     try std.testing.expectEqual(ops_models_mod.DirectMessageResolution.existing, result.direct_message_route.?.resolution);
     try std.testing.expectEqualStrings("@target:hs.example", result.target_user_id.?);
     try std.testing.expect(result.direct_message_route.?.last_confirmed_at_ms.? > 0);
+    try std.testing.expectEqual(@as(usize, 0), state.members_request_count);
 
     const route = (try store.loadDirectMessageRoute(allocator, "@local:hs.example", "@target:hs.example")) orelse return error.ExpectedRoute;
     defer route.deinit(allocator);
@@ -1008,6 +1000,7 @@ test "sendDirectMessage does not repair stale route into ambiguous two-person ro
     try std.testing.expectEqual(ops_models_mod.DirectMessageResolution.created, result.direct_message_route.?.resolution);
     try std.testing.expectEqualStrings("@target:hs.example", result.target_user_id.?);
     try std.testing.expect(result.direct_message_route.?.last_confirmed_at_ms.? > 0);
+    try std.testing.expectEqual(@as(usize, 1), state.members_request_count);
 
     const route = (try store.loadDirectMessageRoute(allocator, "@local:hs.example", "@target:hs.example")) orelse return error.ExpectedRoute;
     defer route.deinit(allocator);
@@ -1017,8 +1010,9 @@ test "sendDirectMessage does not repair stale route into ambiguous two-person ro
 
     const resolved_room_id = try store.findDirectMessageRoom(allocator, "@local:hs.example", "@target:hs.example");
     defer if (resolved_room_id) |room_id| allocator.free(room_id);
-    try std.testing.expectEqualStrings("!repair:hs.example", resolved_room_id.?);
-    try std.testing.expect(!std.mem.eql(u8, result.destination, resolved_room_id.?));
+    try std.testing.expectEqualStrings("!created-dm:hs.example", resolved_room_id.?);
+    try std.testing.expect(!std.mem.eql(u8, resolved_room_id.?, "!repair:hs.example"));
+    try std.testing.expectEqualStrings(result.destination, resolved_room_id.?);
 }
 
 test "chat creates dm room when stale route must be recreated" {
@@ -1080,6 +1074,7 @@ test "chat creates dm room when stale route must be recreated" {
     try std.testing.expectEqual(ops_models_mod.DirectMessageResolution.created, result.direct_message_route.?.resolution);
     try std.testing.expectEqualStrings("@target:hs.example", result.target_user_id.?);
     try std.testing.expect(result.direct_message_route.?.last_confirmed_at_ms.? > 0);
+    try std.testing.expectEqual(@as(usize, 1), state.members_request_count);
 
     const route = (try store.loadDirectMessageRoute(allocator, "@local:hs.example", "@target:hs.example")) orelse return error.ExpectedRoute;
     defer route.deinit(allocator);
@@ -1089,7 +1084,7 @@ test "chat creates dm room when stale route must be recreated" {
 
     const resolved_room_id = try store.findDirectMessageRoom(allocator, "@local:hs.example", "@target:hs.example");
     defer if (resolved_room_id) |room_id| allocator.free(room_id);
-    try std.testing.expect(resolved_room_id == null);
+    try std.testing.expectEqualStrings("!created-dm:hs.example", resolved_room_id.?);
 }
 
 test "sendEncryptedToDevice does not require the sync loop" {
@@ -1286,6 +1281,7 @@ const CaptureState = struct {
     claim_response_body: ?[]u8 = null,
     last_url: ?[]u8 = null,
     send_body: ?[]u8 = null,
+    members_request_count: usize = 0,
     sync_request_count: usize = 0,
 
     fn deinit(self: *CaptureState) void {
@@ -1352,6 +1348,14 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
     state.last_url = try allocator.dupe(u8, req.url);
     if (state.send_body) |value| allocator.free(value);
     state.send_body = if (req.body) |value| try allocator.dupe(u8, value) else null;
+
+    if (std.mem.indexOf(u8, req.url, "/members") != null) {
+        state.members_request_count += 1;
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{\"chunk\":[{\"state_key\":\"@local:hs.example\",\"content\":{\"membership\":\"join\"}},{\"state_key\":\"@target:hs.example\",\"content\":{\"membership\":\"join\"}}]}"),
+        };
+    }
 
     if (std.mem.indexOf(u8, req.url, "/rooms/") != null) {
         return .{

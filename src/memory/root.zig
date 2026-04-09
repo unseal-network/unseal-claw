@@ -2116,10 +2116,13 @@ test "syncVectorAfterStore enqueues when durable outbox is active" {
     var ws = try TestWorkspace.init(std.testing.allocator);
     defer ws.deinit(std.testing.allocator);
 
+    // Regression: these durable-outbox tests only verify local enqueue behavior.
+    // Use the factory fallback to NoopEmbedding while still enabling the
+    // vector plane and durable outbox path under test.
     var rt = initRuntime(std.testing.allocator, &.{
         .backend = "sqlite",
         .search = .{
-            .provider = "openai",
+            .provider = "noop",
             .query = .{ .hybrid = .{ .enabled = true } },
             .sync = .{
                 .mode = "durable_outbox",
@@ -2143,7 +2146,7 @@ test "deleteFromVectorStore enqueues delete when durable outbox is active" {
     var rt = initRuntime(std.testing.allocator, &.{
         .backend = "sqlite",
         .search = .{
-            .provider = "openai",
+            .provider = "noop",
             .query = .{ .hybrid = .{ .enabled = true } },
             .sync = .{
                 .mode = "durable_outbox",
@@ -2180,7 +2183,7 @@ test "initRuntime hygiene preserve enqueues vector sync when durable outbox is a
     var rt = initRuntime(std.testing.allocator, &.{
         .backend = "sqlite",
         .search = .{
-            .provider = "openai",
+            .provider = "noop",
             .query = .{ .hybrid = .{ .enabled = true } },
             .sync = .{
                 .mode = "durable_outbox",

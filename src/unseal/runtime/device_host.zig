@@ -1331,11 +1331,13 @@ const DeviceHostFixture = struct {
         self.state.send_to_device_count = 0;
         self.state.clearSendToDeviceHistory();
 
-        const task_execute_json = try std.fmt.allocPrint(
-            self.allocator,
-            "{{\"v\":1,\"msgtype\":\"task.execute\",\"id\":\"req-1\",\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"taskId\":\"task-1\",\"prompt\":\"hello\"}}}}",
-            .{std.json.fmt(lease_id, .{})},
-        );
+        var task_execute_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer task_execute_buf.deinit(self.allocator);
+        const task_writer = task_execute_buf.writer(self.allocator);
+        try task_writer.writeAll("{\"v\":1,\"msgtype\":\"task.execute\",\"id\":\"req-1\",\"agent_id\":\"agent-a\",\"lease_id\":");
+        try task_writer.print("{f}", .{std.json.fmt(lease_id, .{})});
+        try task_writer.writeAll(",\"ts\":2,\"attempt\":1,\"content\":{\"taskId\":\"task-1\",\"prompt\":\"hello\",\"d2d_payload\":{\"room_id\":\"!room:hs\",\"event_type\":\"m.room.message\",\"content\":{\"body\":\"reply\"}}}}");
+        const task_execute_json = try task_execute_buf.toOwnedSlice(self.allocator);
         defer self.allocator.free(task_execute_json);
         try self.host.handleVerifiedA2D("@alice:example.com", "device-a", task_execute_json, 1_700_000_000_001);
 
@@ -1368,11 +1370,15 @@ const DeviceHostFixture = struct {
         self.state.send_to_device_count = 0;
         self.state.clearSendToDeviceHistory();
 
-        const task_execute_json = try std.fmt.allocPrint(
-            self.allocator,
-            "{{\"v\":1,\"msgtype\":\"task.execute\",\"id\":{f},\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"taskId\":\"task-1\",\"prompt\":\"hello\"}}}}",
-            .{ std.json.fmt(request_id, .{}), std.json.fmt(lease_id, .{}) },
-        );
+        var task_execute_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer task_execute_buf.deinit(self.allocator);
+        const task_writer = task_execute_buf.writer(self.allocator);
+        try task_writer.writeAll("{\"v\":1,\"msgtype\":\"task.execute\",\"id\":");
+        try task_writer.print("{f}", .{std.json.fmt(request_id, .{})});
+        try task_writer.writeAll(",\"agent_id\":\"agent-a\",\"lease_id\":");
+        try task_writer.print("{f}", .{std.json.fmt(lease_id, .{})});
+        try task_writer.writeAll(",\"ts\":2,\"attempt\":1,\"content\":{\"taskId\":\"task-1\",\"prompt\":\"hello\",\"d2d_payload\":{\"room_id\":\"!room:hs\",\"event_type\":\"m.room.message\",\"content\":{\"body\":\"reply\"}}}}");
+        const task_execute_json = try task_execute_buf.toOwnedSlice(self.allocator);
         defer self.allocator.free(task_execute_json);
         try self.host.handleVerifiedA2D("@alice:example.com", "device-a", task_execute_json, 1_700_000_000_001);
     }
@@ -1930,7 +1936,7 @@ test "tool.execute skill discovery merges cloud and local catalogs" {
     const user_object = outer_messages.get("@alice:example.com").?.object;
     const device_message = user_object.get("device-a").?.object;
     const message_content = device_message.get("content").?.object;
-    const payload_json = message_content.get("message").?.string;
+    const payload_json = message_content.get("output_text").?.string;
 
     try testing.expect(std.mem.indexOf(u8, payload_json, "\"cloud-docs\"") != null);
     try testing.expect(std.mem.indexOf(u8, payload_json, "\"local-helper\"") != null);
@@ -2047,7 +2053,7 @@ test "DeviceRuntimeHost clears accepted replay when execution fails before termi
         \\{"v":1,"msgtype":"task.execute","id":"req-bad","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"taskId":"task-1"}}
     ;
     try testing.expectError(
-        error.MissingRequiredField,
+        error.MissingPrompt,
         fixture.host.handleVerifiedA2D("@alice:example.com", "device-a", malformed_task_execute_json, 1_700_000_000_001),
     );
 

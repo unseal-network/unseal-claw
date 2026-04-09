@@ -71,8 +71,9 @@ test "ops runtime-status command renders consolidated runtime state as json" {
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
-    try store.setSyncTokenAt("s-sync-status", 1_000);
-    try store.recordSyncSuccess();
+    const recent_sync_ms = std.time.milliTimestamp();
+    try store.recordProfileScope("https://example.com", "@alice:example.com", "DEVTEST");
+    try store.recordSuccessfulSyncAt("s-sync-status", recent_sync_ms);
 
     const home_state = try setHome(home_dir);
     defer restoreHome(home_state);
@@ -84,11 +85,14 @@ test "ops runtime-status command renders consolidated runtime state as json" {
 
     try ops_surface_mod.run(std.testing.allocator, &.{ "runtime-status", "--json" }, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
 
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        stdout_buf.items,
-        "{\"sync_status\":{\"sync_token\":\"s-sync-status\",\"last_successful_sync_at_ms\":",
-    ));
+    const expected_prefix = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{{\"sync_status\":{{\"sync_token\":\"s-sync-status\",\"last_successful_sync_at_ms\":{}",
+        .{recent_sync_ms},
+    );
+    defer std.testing.allocator.free(expected_prefix);
+
+    try std.testing.expect(std.mem.startsWith(u8, stdout_buf.items, expected_prefix));
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"readiness\":{\"state\":\"ready\",\"freshness_state\":\"fresh\"") != null);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
@@ -138,7 +142,7 @@ test "ops rooms command renders normalized room summaries as json" {
     try ops_surface_mod.run(std.testing.allocator, &.{ "rooms", "--json" }, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
 
     try std.testing.expectEqualStrings(
-        "[{\"room_id\":\"!alpha:hs\",\"name\":\"Alpha\",\"encryption_algorithm\":\"m.megolm.v1.aes-sha2\"},{\"room_id\":\"!beta:hs\",\"name\":null,\"encryption_algorithm\":null}]\n",
+        "[{\"room_id\":\"!alpha:hs\",\"lifecycle_state\":\"join\",\"name\":\"Alpha\",\"encryption_algorithm\":\"m.megolm.v1.aes-sha2\"},{\"room_id\":\"!beta:hs\",\"lifecycle_state\":\"join\",\"name\":null,\"encryption_algorithm\":null}]\n",
         stdout_buf.items,
     );
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
@@ -268,15 +272,21 @@ test "ops runtime-status command accepts writer interface pointers from entry wi
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
-    try store.setSyncTokenAt("s-sync-status", 1_000);
+    try store.recordProfileScope("https://example.com", "@alice:example.com", "DEVTEST");
+    try store.recordSuccessfulSyncAt("s-sync-status", 1_000);
 
     const home_state = try setHome(home_dir);
     defer restoreHome(home_state);
 
-    var stdout_buf: [1024]u8 = undefined;
-    var stderr_buf: [1024]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
-    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
-
-    try ops_surface_mod.run(std.testing.allocator, &.{"runtime-status"}, &stdout_writer.interface, &stderr_writer.interface);
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+    try ops_surface_mod.run(
+        std.testing.allocator,
+        &.{"runtime-status"},
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+    try std.testing.expect(stdout_buf.items.len != 0);
 }

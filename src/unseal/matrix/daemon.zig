@@ -865,6 +865,8 @@ pub const MatrixDaemon = struct {
             sync_result.to_device_events,
             &pending_dispatches,
         );
+        try self.projectReceiptEvents(allocator, sync_result.receipt_events);
+        try self.projectAccountData("", sync_result.account_data);
         try self.processJoinedRooms(allocator, sync_result.joined_rooms);
         try self.processInvitedRooms(allocator, sync_result.invited_rooms);
         try self.processLeftRooms(allocator, sync_result.left_rooms);
@@ -1157,6 +1159,35 @@ pub const MatrixDaemon = struct {
         );
     }
 
+    fn projectAccountData(
+        self: *MatrixDaemon,
+        room_id: []const u8,
+        account_data: []const client_mod.AccountDataEvent,
+    ) !void {
+        for (account_data) |event| {
+            try self.store.upsertAccountData(room_id, event.event_type, event.content_json);
+        }
+    }
+
+    fn projectReceiptEvents(
+        self: *MatrixDaemon,
+        allocator: std.mem.Allocator,
+        receipt_events: []const client_mod.ReceiptEvent,
+    ) !void {
+        const received_at_ms = std.time.milliTimestamp();
+        _ = allocator;
+        for (receipt_events) |receipt| {
+            try self.store.insertRoomReceipt(
+                receipt.room_id,
+                receipt.event_id,
+                receipt.user_id,
+                receipt.receipt_type,
+                receipt.receipt_ts,
+                received_at_ms,
+            );
+        }
+    }
+
     const RoomStateProjection = struct {
         room_name: ?[]u8,
         encryption_algorithm: ?[]u8,
@@ -1171,6 +1202,8 @@ pub const MatrixDaemon = struct {
     ) !RoomStateProjection {
         var room_name: ?[]u8 = null;
         var encryption_algorithm: ?[]u8 = null;
+        errdefer if (room_name) |value| allocator.free(value);
+        errdefer if (encryption_algorithm) |value| allocator.free(value);
         var parsed_members: std.ArrayListUnmanaged(ParsedRoomMember) = .empty;
         defer {
             for (parsed_members.items) |member| member.deinit(allocator);
@@ -1192,9 +1225,6 @@ pub const MatrixDaemon = struct {
                 try parsed_members.append(allocator, member);
             }
         }
-
-        errdefer if (room_name) |value| allocator.free(value);
-        errdefer if (encryption_algorithm) |value| allocator.free(value);
 
         try self.store.upsertRoomLifecycle(room_id, lifecycle_state, room_name, encryption_algorithm);
         for (parsed_members.items) |member| {
@@ -1350,6 +1380,7 @@ pub const MatrixDaemon = struct {
                 projection.encryption_algorithm,
                 room.timeline,
             );
+            try self.projectAccountData(room.room_id, room.account_data);
         }
     }
 
@@ -1358,10 +1389,13 @@ pub const MatrixDaemon = struct {
         allocator: std.mem.Allocator,
         invited_rooms: []const client_mod.InvitedRoom,
     ) !void {
+        // Invite rooms reuse the shared room-state projection path so lifecycle
+        // state, member rows, and minimal state rows stay durable and local.
         for (invited_rooms) |room| {
             const projection = try self.projectRoomState(allocator, room.room_id, ROOM_LIFECYCLE_INVITE, room.state);
             defer if (projection.room_name) |value| allocator.free(value);
             defer if (projection.encryption_algorithm) |value| allocator.free(value);
+            try self.projectAccountData(room.room_id, room.account_data);
         }
     }
 
@@ -1382,6 +1416,7 @@ pub const MatrixDaemon = struct {
                 projection.encryption_algorithm,
                 room.timeline,
             );
+            try self.projectAccountData(room.room_id, room.account_data);
         }
     }
 
@@ -1982,6 +2017,44 @@ fn syncTransportWithLifecycleRooms(
     };
 }
 
+fn syncTransportWithAccountData(
+    allocator: std.mem.Allocator,
+    req: client_mod.HttpRequest,
+) !client_mod.HttpResponse {
+    if (!std.mem.eql(u8, req.method, "GET")) return error.UnexpectedMethod;
+    if (!std.mem.startsWith(u8, req.url, "https://hs.example/_matrix/client/v3/sync")) {
+        return error.UnexpectedUrl;
+    }
+
+    const replay = std.mem.indexOf(u8, req.url, "since=s-account-1") != null;
+    const body = if (replay)
+        \\{"next_batch":"s-account-2","account_data":{"events":[
+        \\  {"type":"m.direct","content":{"@alice:hs":["!room:hs","!other:hs"]}}
+        \\]},"to_device":{"events":[]},"rooms":{"join":{"!room:hs":{
+        \\  "timeline":{"events":[]},
+        \\  "state":{"events":[]},
+        \\  "account_data":{"events":[
+        \\    {"type":"m.tag","content":{"tags":{"work":{"order":0.75}}}}
+        \\  ]}
+        \\}}},"device_lists":{"changed":[]}}
+    else
+        \\{"next_batch":"s-account-1","account_data":{"events":[
+        \\  {"type":"m.direct","content":{"@alice:hs":["!room:hs"]}}
+        \\]},"to_device":{"events":[]},"rooms":{"join":{"!room:hs":{
+        \\  "timeline":{"events":[]},
+        \\  "state":{"events":[]},
+        \\  "account_data":{"events":[
+        \\    {"type":"m.tag","content":{"tags":{"work":{"order":0.5}}}}
+        \\  ]}
+        \\}}},"device_lists":{"changed":[]}}
+    ;
+
+    return .{
+        .status = 200,
+        .body = try allocator.dupe(u8, body),
+    };
+}
+
 fn syncTransportWithStateProjectionFailure(
     allocator: std.mem.Allocator,
     req: client_mod.HttpRequest,
@@ -2025,6 +2098,31 @@ fn syncTransportWithReplayableBatch(
             \\  ]},
             \\  "state":{"events":[
             \\    {"type":"m.room.name","state_key":"","content":{"name":"Replay Room"}}
+            \\  ]}
+            \\}}},"device_lists":{"changed":[]}}
+        ),
+    };
+}
+
+fn syncTransportWithReceiptReplay(
+    allocator: std.mem.Allocator,
+    req: client_mod.HttpRequest,
+) !client_mod.HttpResponse {
+    if (!std.mem.eql(u8, req.method, "GET")) return error.UnexpectedMethod;
+    if (!std.mem.startsWith(u8, req.url, "https://hs.example/_matrix/client/v3/sync")) {
+        return error.UnexpectedUrl;
+    }
+
+    return .{
+        .status = 200,
+        .body = try allocator.dupe(u8,
+            \\{"next_batch":"s-receipt","rooms":{"join":{"!room:hs":{
+            \\  "timeline":{"events":[
+            \\    {"event_id":"$receipt-target","type":"m.room.message","sender":"@alice:hs","content":{"body":"hello"},"origin_server_ts":1000}
+            \\  ]},
+            \\  "state":{"events":[]},
+            \\  "ephemeral":{"events":[
+            \\    {"type":"m.receipt","content":{"$receipt-target":{"m.read":{"@alice:hs":{"ts":1234}}}}}
             \\  ]}
             \\}}},"device_lists":{"changed":[]}}
         ),
@@ -2283,6 +2381,11 @@ test "MatrixDaemon records repairable room events and retries them after forward
         \\{"type":"m.forwarded_room_key","sender_device":"ALICEDEV","content":{"room_id":"!room:hs","session_id":"SID1","session_key":"SESS","algorithm":"m.megolm.v1.aes-sha2"}}
     ;
     key_manager.room_megolm_plaintext = "{\"msgtype\":\"m.text\",\"body\":\"recovered room event\"}";
+    key_manager.stored_key_info = .{
+        .room_id = "!room:hs",
+        .session_id = "SID1",
+        .sender_key = "curve-alice",
+    };
 
     const forwarded_events = [_]client_mod.ToDeviceEvent{.{
         .event_type = "m.room.encrypted",
@@ -2295,7 +2398,9 @@ test "MatrixDaemon records repairable room events and retries them after forward
     try daemon.processToDevice(std.testing.allocator, &forwarded_events);
 
     try std.testing.expectEqual(@as(usize, 1), key_manager.olm_decrypt_calls);
-    try std.testing.expectEqual(@as(usize, 1), key_manager.room_megolm_decrypt_calls);
+    // The original room event is tried once during sync and retried once after
+    // the forwarded room key becomes available.
+    try std.testing.expectEqual(@as(usize, 2), key_manager.room_megolm_decrypt_calls);
     try std.testing.expectEqual(@as(u32, 0), try countRows(&test_store.store, "SELECT COUNT(*) FROM room_key_repairs"));
 
     const stored_after_retry = try test_store.store.getRecentRoomEvents(std.testing.allocator, "!room:hs", 10);
@@ -2615,6 +2720,54 @@ test "MatrixDaemon.syncOnce stores invited and left room lifecycle projections a
     try std.testing.expectEqual(room_members_count, try countRows(&test_store.store, "SELECT COUNT(*) FROM room_members"));
     try std.testing.expectEqual(room_state_count, try countRows(&test_store.store, "SELECT COUNT(*) FROM room_state"));
     try std.testing.expectEqual(room_events_count, try countRows(&test_store.store, "SELECT COUNT(*) FROM room_events"));
+}
+
+test "MatrixDaemon.syncOnce stores top-level and room account data projections and replays idempotently" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransportWithAccountData,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    try daemon.syncOnce(std.testing.allocator);
+
+    const first_rows = try test_store.store.getAccountDataRows(std.testing.allocator);
+    defer {
+        for (first_rows) |*row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(first_rows);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), first_rows.len);
+    try std.testing.expectEqualStrings("", first_rows[0].room_id);
+    try std.testing.expectEqualStrings("m.direct", first_rows[0].event_type);
+    try std.testing.expectEqualStrings("!room:hs", first_rows[1].room_id);
+    try std.testing.expectEqualStrings("m.tag", first_rows[1].event_type);
+    try std.testing.expect(std.mem.indexOf(u8, first_rows[1].content_json, "\"order\":0.5") != null);
+
+    try daemon.syncOnce(std.testing.allocator);
+
+    const second_rows = try test_store.store.getAccountDataRows(std.testing.allocator);
+    defer {
+        for (second_rows) |*row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(second_rows);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), second_rows.len);
+    try std.testing.expectEqualStrings("{\"@alice:hs\":[\"!room:hs\",\"!other:hs\"]}", second_rows[0].content_json);
+    try std.testing.expect(std.mem.indexOf(u8, second_rows[1].content_json, "\"order\":0.75") != null);
+    try std.testing.expectEqual(@as(u32, 2), try countRows(&test_store.store, "SELECT COUNT(*) FROM account_data"));
 }
 
 test "MatrixDaemon.syncOnce stores decrypted joined room events when megolm session exists" {
@@ -3083,6 +3236,38 @@ test "MatrixDaemon.syncOnce replayed joined-room batch keeps a single room-event
     return error.SkipZigTest;
 }
 
+test "MatrixDaemon.syncOnce replayed receipt batch keeps a single receipt head row" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransportWithReceiptReplay,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    try daemon.syncOnce(std.testing.allocator);
+    try daemon.syncOnce(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(u32, 1), try test_store.store.countRoomReceipts());
+    const latest = (try test_store.store.loadLatestRoomReceipt(std.testing.allocator)).?;
+    defer latest.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("!room:hs", latest.room_id);
+    try std.testing.expectEqualStrings("$receipt-target", latest.event_id);
+    try std.testing.expectEqualStrings("@alice:hs", latest.user_id);
+    try std.testing.expectEqualStrings("m.read", latest.receipt_type);
+    try std.testing.expectEqual(@as(i64, 1234), latest.receipt_ts);
+}
+
 fn syncTransportWithVerificationEvent(
     allocator: std.mem.Allocator,
     req: client_mod.HttpRequest,
@@ -3321,7 +3506,7 @@ test "MatrixDaemon syncOnce preserves failure marker when one refresh fails and 
     );
     defer client.deinit();
 
-    var key_manager = key_manager_mod.KeyManager{ .refresh_device_keys_fail_users = &.{ "@bad:hs" } };
+    var key_manager = key_manager_mod.KeyManager{ .refresh_device_keys_fail_users = &.{"@bad:hs"} };
     defer key_manager.pending_a2d.deinit(std.testing.allocator);
     var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
     defer daemon.deinit();

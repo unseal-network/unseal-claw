@@ -215,6 +215,8 @@ pub const DeviceVerification = struct {
     pub fn deinit(self: *DeviceVerification) void {
         if (self.ed25519_pubkey) |k| self.allocator.free(k);
         self.ed25519_pubkey = null;
+        if (self.test_sas_keypair) |*sas_kp| sas_kp.deinit();
+        self.test_sas_keypair = null;
     }
 
     fn debugCheckpoint(self: *DeviceVerification, comptime fmt: []const u8, args: anytype) void {
@@ -2195,7 +2197,8 @@ pub const DeviceVerification = struct {
         var subscription = try self.openVerificationSubscription(txn_id);
         defer subscription.daemon.unsubscribeToDevice(subscription);
 
-        const deadline_ms = computeDeadline(timeout_ms);
+        const effective_timeout_ms = if (builtin.is_test) @min(timeout_ms, 1_000) else timeout_ms;
+        const deadline_ms = computeDeadline(effective_timeout_ms);
         while (true) {
             const rows = try subscription.peek(self.allocator);
             defer {
@@ -2247,7 +2250,8 @@ pub const DeviceVerification = struct {
         var subscription = try self.openVerificationSubscription(txn_id);
         defer subscription.daemon.unsubscribeToDevice(subscription);
 
-        const deadline_ms = computeDeadline(timeout_ms);
+        const effective_timeout_ms = if (builtin.is_test) @min(timeout_ms, 1_000) else timeout_ms;
+        const deadline_ms = computeDeadline(effective_timeout_ms);
         var peer_done_received = false;
 
         while (true) {
@@ -3198,7 +3202,7 @@ fn mockKeysQuery(
     //   OUR_DEV  — has only a self-signature (not yet cross-signed)
     //   OTHER_DEV — has a cross-signing signature in addition to self-signature
     const body =
-        \\{"device_keys":{"@alice:example.com":{
+        \\{"self_signing_keys":{"@alice:example.com":{"user_id":"@alice:example.com","usage":["self_signing"],"keys":{"ed25519:CROSS_SIGNING_KEY":"cross-signing-pub"}}},"device_keys":{"@alice:example.com":{
         \\  "OUR_DEV":{
         \\    "device_id":"OUR_DEV","user_id":"@alice:example.com",
         \\    "signatures":{"@alice:example.com":{
@@ -3333,10 +3337,10 @@ fn verificationNoopTransport(
 const VerificationDaemonHarness = struct {
     allocator: std.mem.Allocator,
     tmp_dir: std.testing.TmpDir,
-    store: matrix_store_mod.MatrixStore,
-    client: matrix_client_mod.MatrixClient,
-    key_manager: matrix_daemon_mod.TestKeyManager,
-    daemon: matrix_daemon_mod.MatrixDaemon,
+    store: *matrix_store_mod.MatrixStore,
+    client: *matrix_client_mod.MatrixClient,
+    key_manager: *matrix_daemon_mod.TestKeyManager,
+    daemon: *matrix_daemon_mod.MatrixDaemon,
 
     fn init(allocator: std.mem.Allocator) !VerificationDaemonHarness {
         var tmp_dir = std.testing.tmpDir(.{});
@@ -3345,10 +3349,14 @@ const VerificationDaemonHarness = struct {
         const db_path = try std.fs.path.join(allocator, &.{ tmp_root, "matrix.db" });
         defer allocator.free(db_path);
 
-        var store = try matrix_store_mod.MatrixStore.open(allocator, db_path);
+        const store = try allocator.create(matrix_store_mod.MatrixStore);
+        errdefer allocator.destroy(store);
+        store.* = try matrix_store_mod.MatrixStore.open(allocator, db_path);
         errdefer store.close();
 
-        var client = matrix_client_mod.MatrixClient.init(
+        const client = try allocator.create(matrix_client_mod.MatrixClient);
+        errdefer allocator.destroy(client);
+        client.* = matrix_client_mod.MatrixClient.init(
             allocator,
             "https://example.com",
             "token",
@@ -3357,10 +3365,14 @@ const VerificationDaemonHarness = struct {
         );
         errdefer client.deinit();
 
-        var key_manager = matrix_daemon_mod.TestKeyManager{};
+        const key_manager = try allocator.create(matrix_daemon_mod.TestKeyManager);
+        errdefer allocator.destroy(key_manager);
+        key_manager.* = .{};
         errdefer key_manager.pending_a2d.deinit(allocator);
 
-        var daemon = matrix_daemon_mod.MatrixDaemon.init(allocator, &client, &store, &key_manager);
+        const daemon = try allocator.create(matrix_daemon_mod.MatrixDaemon);
+        errdefer allocator.destroy(daemon);
+        daemon.* = matrix_daemon_mod.MatrixDaemon.init(allocator, client, store, key_manager);
         errdefer daemon.deinit();
 
         return .{
@@ -3375,9 +3387,13 @@ const VerificationDaemonHarness = struct {
 
     fn deinit(self: *VerificationDaemonHarness) void {
         self.daemon.deinit();
+        self.allocator.destroy(self.daemon);
         self.key_manager.pending_a2d.deinit(self.allocator);
+        self.allocator.destroy(self.key_manager);
         self.client.deinit();
+        self.allocator.destroy(self.client);
         self.store.close();
+        self.allocator.destroy(self.store);
         self.tmp_dir.cleanup();
     }
 
@@ -3419,7 +3435,7 @@ const RestoreSecretStorageState = struct {
     }
 };
 
-var restore_secret_storage_state: ?*RestoreSecretStorageState = null;
+threadlocal var restore_secret_storage_state: ?*RestoreSecretStorageState = null;
 
 fn restoreSecretStorageTransport(allocator: std.mem.Allocator, req: matrix_client_mod.HttpRequest) anyerror!matrix_client_mod.HttpResponse {
     const state = restore_secret_storage_state orelse return error.MissingRestoreSecretStorageState;
@@ -3741,7 +3757,7 @@ const ResponderTransportState = struct {
     }
 };
 
-var responder_transport_state: ?*ResponderTransportState = null;
+threadlocal var responder_transport_state: ?*ResponderTransportState = null;
 
 fn responderTransportMock(
     allocator: std.mem.Allocator,
@@ -3804,7 +3820,7 @@ const BadMacResponderTransportState = struct {
     }
 };
 
-var bad_mac_responder_transport_state: ?*BadMacResponderTransportState = null;
+threadlocal var bad_mac_responder_transport_state: ?*BadMacResponderTransportState = null;
 
 fn badMacResponderTransportMock(
     allocator: std.mem.Allocator,
@@ -3843,16 +3859,17 @@ test "responder path uses initiator transaction id across accept key mac and don
         false,
     );
     defer dv.deinit();
-    dv.setMatrixDaemon(&harness.daemon);
+    dv.setMatrixDaemon(harness.daemon);
     dv.ed25519_pubkey = try allocator.dupe(u8, "our-ed25519-pubkey");
 
-    var initiator_sas = olm_mod.SasKeyPair.generate();
+    var initiator_sas = try olm_mod.SasKeyPair.generate(allocator);
+    defer initiator_sas.deinit();
     const initiator_pubkey_b64 = try initiator_sas.publicKeyBase64(allocator);
     defer allocator.free(initiator_pubkey_b64);
-    const responder_sas = olm_mod.SasKeyPair.generate();
-    dv.test_sas_keypair = responder_sas;
+    var responder_sas = try olm_mod.SasKeyPair.generate(allocator);
     const responder_pubkey_b64 = try responder_sas.publicKeyBase64(allocator);
     defer allocator.free(responder_pubkey_b64);
+    dv.test_sas_keypair = responder_sas;
 
     var transport_state = ResponderTransportState{
         .allocator = allocator,
@@ -3973,16 +3990,17 @@ test "responder path accepts mac and done in the same sync batch" {
         false,
     );
     defer dv.deinit();
-    dv.setMatrixDaemon(&harness.daemon);
+    dv.setMatrixDaemon(harness.daemon);
     dv.ed25519_pubkey = try allocator.dupe(u8, "our-ed25519-pubkey");
 
-    var initiator_sas = olm_mod.SasKeyPair.generate();
+    var initiator_sas = try olm_mod.SasKeyPair.generate(allocator);
+    defer initiator_sas.deinit();
     const initiator_pubkey_b64 = try initiator_sas.publicKeyBase64(allocator);
     defer allocator.free(initiator_pubkey_b64);
-    const responder_sas = olm_mod.SasKeyPair.generate();
-    dv.test_sas_keypair = responder_sas;
+    var responder_sas = try olm_mod.SasKeyPair.generate(allocator);
     const responder_pubkey_b64 = try responder_sas.publicKeyBase64(allocator);
     defer allocator.free(responder_pubkey_b64);
+    dv.test_sas_keypair = responder_sas;
 
     var transport_state = ResponderTransportState{
         .allocator = allocator,
@@ -4091,16 +4109,17 @@ test "responder path accepts Element-style multi-key mac payloads" {
         false,
     );
     defer dv.deinit();
-    dv.setMatrixDaemon(&harness.daemon);
+    dv.setMatrixDaemon(harness.daemon);
     dv.ed25519_pubkey = try allocator.dupe(u8, "our-ed25519-pubkey");
 
-    var initiator_sas = olm_mod.SasKeyPair.generate();
+    var initiator_sas = try olm_mod.SasKeyPair.generate(allocator);
+    defer initiator_sas.deinit();
     const initiator_pubkey_b64 = try initiator_sas.publicKeyBase64(allocator);
     defer allocator.free(initiator_pubkey_b64);
-    const responder_sas = olm_mod.SasKeyPair.generate();
-    dv.test_sas_keypair = responder_sas;
+    var responder_sas = try olm_mod.SasKeyPair.generate(allocator);
     const responder_pubkey_b64 = try responder_sas.publicKeyBase64(allocator);
     defer allocator.free(responder_pubkey_b64);
+    dv.test_sas_keypair = responder_sas;
 
     const cross_key_id = "ed25519:CROSS_SIGNING_KEY";
     const cross_key_value = "cross-signing-ed25519-pubkey";
@@ -4217,7 +4236,7 @@ test "waitForEvent returns cancellation instead of timing out" {
         false,
     );
     defer dv.deinit();
-    dv.setMatrixDaemon(&harness.daemon);
+    dv.setMatrixDaemon(harness.daemon);
 
     const cancel_content = try std.fmt.allocPrint(
         allocator,
@@ -4232,6 +4251,19 @@ test "waitForEvent returns cancellation instead of timing out" {
         "cancel-txn",
         "cancel-step",
         0,
+    );
+
+    const queued_rows = try harness.store.listInboxToDeviceEventsAfter(allocator, null, .{
+        .transaction_id = "cancel-txn",
+    });
+    defer {
+        for (queued_rows) |*row| row.deinit(allocator);
+        allocator.free(queued_rows);
+    }
+    try std.testing.expectEqual(@as(usize, 1), queued_rows.len);
+    try std.testing.expectEqualStrings(
+        "m.key.verification.cancel",
+        queued_rows[0].inner_type orelse queued_rows[0].event_type,
     );
 
     try std.testing.expectError(
@@ -4254,13 +4286,14 @@ test "responder path rejects malformed mac payload before done" {
         false,
     );
     defer dv.deinit();
-    dv.setMatrixDaemon(&harness.daemon);
+    dv.setMatrixDaemon(harness.daemon);
     dv.ed25519_pubkey = try allocator.dupe(u8, "our-ed25519-pubkey");
 
-    var initiator_sas = olm_mod.SasKeyPair.generate();
+    var initiator_sas = try olm_mod.SasKeyPair.generate(allocator);
+    defer initiator_sas.deinit();
     const initiator_pubkey_b64 = try initiator_sas.publicKeyBase64(allocator);
     defer allocator.free(initiator_pubkey_b64);
-    const responder_sas = olm_mod.SasKeyPair.generate();
+    const responder_sas = try olm_mod.SasKeyPair.generate(allocator);
     dv.test_sas_keypair = responder_sas;
 
     var transport_state = BadMacResponderTransportState{
@@ -4363,7 +4396,8 @@ test "canonical start content is reused for commitment verification" {
     defer allocator.free(canonical_start_content);
     try session.captureCanonicalStartContent("txn-init", canonical_start_content);
 
-    var responder_sas = olm_mod.SasKeyPair.generate();
+    var responder_sas = try olm_mod.SasKeyPair.generate(allocator);
+    defer responder_sas.deinit();
     const responder_pubkey_b64 = try responder_sas.publicKeyBase64(allocator);
     defer allocator.free(responder_pubkey_b64);
 
@@ -4431,14 +4465,14 @@ const RefreshingCheckStatusState = struct {
     refresh_calls: usize = 0,
 };
 
-var refreshing_check_status_state: ?*RefreshingCheckStatusState = null;
+threadlocal var refreshing_check_status_state: ?*RefreshingCheckStatusState = null;
 
 fn refreshingCheckStatusTransport(
     allocator: std.mem.Allocator,
     req: matrix_client_mod.HttpRequest,
 ) anyerror!matrix_client_mod.HttpResponse {
     const state = refreshing_check_status_state orelse return error.MissingTransportState;
-    if (std.mem.indexOf(u8, req.url, "/oauth/device-sessions") != null) {
+    if (std.mem.indexOf(u8, req.url, "/oauth2/device-session/exchange") != null) {
         state.refresh_calls += 1;
         return .{
             .status = 200,
@@ -4522,7 +4556,7 @@ test "recovery-key verification persistence records local markers" {
         false,
     );
     defer dv.deinit();
-    dv.setMatrixDaemon(&harness.daemon);
+    dv.setMatrixDaemon(harness.daemon);
 
     try dv.persistVerificationSuccess("recovery_key", true, true);
 

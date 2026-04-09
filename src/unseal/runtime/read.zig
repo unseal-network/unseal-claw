@@ -16,6 +16,24 @@ pub const MatrixRuntimeHealth = ops_models_mod.MatrixRuntimeHealth;
 pub const MatrixRuntimeReadiness = ops_models_mod.MatrixRuntimeReadiness;
 pub const MatrixRuntimeOperatorStatus = ops_models_mod.MatrixRuntimeOperatorStatus;
 pub const RuntimeStatus = ops_models_mod.RuntimeStatus;
+pub const AccountDataSummary = ops_models_mod.AccountDataSummary;
+
+fn accountDataScopeForRoomId(room_id: []const u8) struct {
+    scope: []const u8,
+    room_id: ?[]const u8,
+} {
+    if (room_id.len == 0) {
+        return .{
+            .scope = "account",
+            .room_id = null,
+        };
+    }
+
+    return .{
+        .scope = "room",
+        .room_id = room_id,
+    };
+}
 
 fn classifySyncFreshness(now_ms: i64, last_success_at: ?i64) MatrixRuntimeFreshnessState {
     return if (last_success_at) |last_success_ms| blk: {
@@ -37,7 +55,29 @@ pub inline fn listJoinedRooms(
     store: anytype,
     allocator: std.mem.Allocator,
 ) ![]ops_models_mod.RoomSummary {
-    const rooms = try store.getRoomsByLifecycleState(allocator, "join");
+    return try listRoomsByLifecycleState(store, allocator, "join");
+}
+
+pub inline fn listInvitedRooms(
+    store: anytype,
+    allocator: std.mem.Allocator,
+) ![]ops_models_mod.RoomSummary {
+    return try listRoomsByLifecycleState(store, allocator, "invite");
+}
+
+pub inline fn listLeftRooms(
+    store: anytype,
+    allocator: std.mem.Allocator,
+) ![]ops_models_mod.RoomSummary {
+    return try listRoomsByLifecycleState(store, allocator, "leave");
+}
+
+pub inline fn listRoomsByLifecycleState(
+    store: anytype,
+    allocator: std.mem.Allocator,
+    lifecycle_state: []const u8,
+) ![]ops_models_mod.RoomSummary {
+    const rooms = try store.getRoomsByLifecycleState(allocator, lifecycle_state);
     defer {
         for (rooms) |*room| room.deinit(allocator);
         allocator.free(rooms);
@@ -86,6 +126,36 @@ pub inline fn listRooms(
             .encryption_algorithm = room.encryption_algorithm,
         });
         try normalized.append(allocator, normalized_room);
+    }
+
+    return try normalized.toOwnedSlice(allocator);
+}
+
+pub inline fn listAccountData(
+    store: anytype,
+    allocator: std.mem.Allocator,
+) ![]ops_models_mod.AccountDataSummary {
+    const rows = try store.getAccountDataRows(allocator);
+    defer {
+        for (rows) |*row| row.deinit(allocator);
+        allocator.free(rows);
+    }
+
+    var normalized: std.ArrayListUnmanaged(ops_models_mod.AccountDataSummary) = .empty;
+    errdefer {
+        for (normalized.items) |*row| row.deinit(allocator);
+        normalized.deinit(allocator);
+    }
+
+    for (rows) |row| {
+        const scope = accountDataScopeForRoomId(row.room_id);
+        const normalized_row = try ops_models_mod.buildAccountDataSummary(allocator, .{
+            .scope = scope.scope,
+            .room_id = scope.room_id,
+            .event_type = row.event_type,
+            .content_json = row.content_json,
+        });
+        try normalized.append(allocator, normalized_row);
     }
 
     return try normalized.toOwnedSlice(allocator);
@@ -201,7 +271,7 @@ pub inline fn readRoomState(
         allocator.free(rooms);
     }
 
-    var lifecycle_state: []const u8 = "join";
+    var lifecycle_state: []const u8 = "unknown";
     for (rooms) |room| {
         if (std.mem.eql(u8, room.room_id, room_id)) {
             lifecycle_state = room.lifecycle_state;
@@ -287,12 +357,73 @@ fn extractEventContentObject(root: std.json.ObjectMap) std.json.ObjectMap {
     return root;
 }
 
+fn parseRelationSummaryInput(root: std.json.ObjectMap) ?ops_models_mod.RelationSummaryInput {
+    const content = extractEventContentObject(root);
+
+    if (content.get("m.relates_to")) |relates_value| {
+        if (relates_value == .object) {
+            const relates = relates_value.object;
+            if (relates.get("rel_type")) |rel_type_value| {
+                if (rel_type_value == .string and std.mem.eql(u8, rel_type_value.string, "m.replace")) {
+                    if (relates.get("event_id")) |event_id_value| {
+                        if (event_id_value == .string) {
+                            return .{
+                                .kind = "edit",
+                                .related_event_id = event_id_value.string,
+                            };
+                        }
+                    }
+                }
+            }
+            if (relates.get("m.in_reply_to")) |reply_value| {
+                if (reply_value == .object) {
+                    const reply = reply_value.object;
+                    if (reply.get("event_id")) |event_id_value| {
+                        if (event_id_value == .string) {
+                            return .{
+                                .kind = "reply",
+                                .related_event_id = event_id_value.string,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (content.get("m.in_reply_to")) |reply_value| {
+        if (reply_value == .object) {
+            const reply = reply_value.object;
+            if (reply.get("event_id")) |event_id_value| {
+                if (event_id_value == .string) {
+                    return .{
+                        .kind = "reply",
+                        .related_event_id = event_id_value.string,
+                    };
+                }
+            }
+        }
+    }
+
+    return null;
+}
+
 fn buildHistoryEventFromStoredEvent(
     allocator: std.mem.Allocator,
     room_id: []const u8,
     event: store_mod.StoredEvent,
+    receipt_rows: []const store_mod.RoomReceiptRow,
 ) !ops_models_mod.HistoryEvent {
     const normalized_content_json = event.decrypted_json orelse event.content_json;
+    const receipt_summary = if (receipt_rows.len > 0) blk: {
+        break :blk ops_models_mod.ReceiptSummaryInput{
+            .receipt_count = @intCast(receipt_rows.len),
+            .latest_user_id = receipt_rows[0].user_id,
+            .latest_receipt_type = receipt_rows[0].receipt_type,
+            .latest_receipt_ts = receipt_rows[0].receipt_ts,
+        };
+    } else null;
+
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, normalized_content_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
@@ -309,6 +440,7 @@ fn buildHistoryEventFromStoredEvent(
                 .is_decrypted = event.decrypted_json != null,
                 .raw_content_json = event.content_json,
                 .normalized_content_json = normalized_content_json,
+                .receipt_summary = receipt_summary,
             });
         },
     };
@@ -326,6 +458,11 @@ fn buildHistoryEventFromStoredEvent(
         }
     } else |_| {}
 
+    var relation_summary: ?ops_models_mod.RelationSummaryInput = null;
+    if (expectObjectValue(parsed.value)) |root| {
+        relation_summary = parseRelationSummaryInput(root);
+    } else |_| {}
+
     return try ops_models_mod.buildHistoryEvent(allocator, .{
         .room_id = room_id,
         .event_order = event.event_order,
@@ -339,14 +476,55 @@ fn buildHistoryEventFromStoredEvent(
         .is_decrypted = event.decrypted_json != null,
         .raw_content_json = event.content_json,
         .normalized_content_json = normalized_content_json,
+        .receipt_summary = receipt_summary,
+        .relation_summary = relation_summary,
     });
 }
 
+const ReceiptRange = struct {
+    start: usize,
+    len: usize,
+};
+
+fn buildRoomReceiptIndex(
+    allocator: std.mem.Allocator,
+    receipt_rows: []const store_mod.RoomReceiptRow,
+) !std.StringHashMapUnmanaged(ReceiptRange) {
+    var receipt_index: std.StringHashMapUnmanaged(ReceiptRange) = .empty;
+    errdefer receipt_index.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < receipt_rows.len) {
+        const event_id = receipt_rows[i].event_id;
+        const start = i;
+        i += 1;
+        while (i < receipt_rows.len and std.mem.eql(u8, receipt_rows[i].event_id, event_id)) {
+            i += 1;
+        }
+        try receipt_index.put(allocator, event_id, .{
+            .start = start,
+            .len = i - start,
+        });
+    }
+
+    return receipt_index;
+}
+
 fn normalizeRoomHistoryFromEvents(
+    store: anytype,
     allocator: std.mem.Allocator,
     room_id: []const u8,
     events: []const store_mod.StoredEvent,
 ) ![]ops_models_mod.HistoryEvent {
+    const receipt_rows = try store.getRoomReceiptRowsForRoom(allocator, room_id);
+    defer {
+        for (receipt_rows) |*row| row.deinit(allocator);
+        allocator.free(receipt_rows);
+    }
+
+    var receipt_index = try buildRoomReceiptIndex(allocator, receipt_rows);
+    defer receipt_index.deinit(allocator);
+
     var normalized: std.ArrayListUnmanaged(ops_models_mod.HistoryEvent) = .empty;
     errdefer {
         for (normalized.items) |*event| event.deinit(allocator);
@@ -354,7 +532,12 @@ fn normalizeRoomHistoryFromEvents(
     }
 
     for (events) |event| {
-        const normalized_event = try buildHistoryEventFromStoredEvent(allocator, room_id, event);
+        const receipt_rows_for_event = if (receipt_index.get(event.event_id)) |range|
+            receipt_rows[range.start .. range.start + range.len]
+        else
+            receipt_rows[0..0];
+
+        const normalized_event = try buildHistoryEventFromStoredEvent(allocator, room_id, event, receipt_rows_for_event);
         try normalized.append(allocator, normalized_event);
     }
 
@@ -373,7 +556,7 @@ pub inline fn readNormalizedRoomHistory(
         allocator.free(events);
     }
 
-    const normalized = try normalizeRoomHistoryFromEvents(allocator, room_id, events);
+    const normalized = try normalizeRoomHistoryFromEvents(store, allocator, room_id, events);
     for (events) |*event| event.deinit(allocator);
     allocator.free(events);
     return normalized;
@@ -415,6 +598,9 @@ pub inline fn readRuntimeOperatorStatus(
     const room_key_activity_markers = try store.loadRoomKeyActivityMarkers();
     const pending_undecryptable_room_events = try store.countPendingUndecryptableRoomEvents();
     const pending_to_device_key_events = try store.countToDeviceKeyMaterialEvents();
+    const receipt_count = try store.countRoomReceipts();
+    const latest_receipt = try store.loadLatestRoomReceipt(allocator);
+    defer if (latest_receipt) |receipt| receipt.deinit(allocator);
     const confidence = try ops_models_mod.buildMatrixRuntimeConfidenceStatus(allocator, .{
         .sync_token_snapshot = confidence_markers.sync_token_snapshot,
         .last_successful_sync_at_ms = confidence_markers.last_successful_sync_at_ms,
@@ -439,6 +625,15 @@ pub inline fn readRuntimeOperatorStatus(
         .error_message = device_key_refresh_failure_markers.error_message,
     });
     errdefer device_key_refresh_failure.deinit(allocator);
+    const receipt_status = try ops_models_mod.buildMatrixRuntimeReceiptStatus(allocator, .{
+        .receipt_count = receipt_count,
+        .latest_room_id = if (latest_receipt) |receipt| receipt.room_id else null,
+        .latest_event_id = if (latest_receipt) |receipt| receipt.event_id else null,
+        .latest_user_id = if (latest_receipt) |receipt| receipt.user_id else null,
+        .latest_receipt_type = if (latest_receipt) |receipt| receipt.receipt_type else null,
+        .latest_receipt_ts = if (latest_receipt) |receipt| receipt.receipt_ts else null,
+    });
+    errdefer receipt_status.deinit(allocator);
 
     return .{
         .verification_status = verification_status,
@@ -452,6 +647,7 @@ pub inline fn readRuntimeOperatorStatus(
             .last_request_at_ms = room_key_activity_markers.last_request_at_ms,
             .last_withheld_at_ms = room_key_activity_markers.last_withheld_at_ms,
         },
+        .receipt_status = receipt_status,
     };
 }
 
@@ -545,6 +741,9 @@ const FakeRuntimeStore = struct {
     events: []store_mod.StoredEvent,
     to_device_rows: []store_mod.ToDeviceInboxRow = &[_]store_mod.ToDeviceInboxRow{},
     room_state_rows: []store_mod.RoomStateRow = &[_]store_mod.RoomStateRow{},
+    account_data_rows: []store_mod.AccountDataRow = &[_]store_mod.AccountDataRow{},
+    receipt_rows: []store_mod.RoomReceiptRow = &[_]store_mod.RoomReceiptRow{},
+    receipt_room_query_count: usize = 0,
     profile_scope: ?store_mod.ProfileScope,
     device_keys: []store_mod.UserDeviceKeyRow,
     verification_markers: store_mod.VerificationMarkers,
@@ -589,6 +788,10 @@ const FakeRuntimeStore = struct {
         self.allocator.free(self.to_device_rows);
         for (self.room_state_rows) |*row| row.deinit(self.allocator);
         self.allocator.free(self.room_state_rows);
+        for (self.account_data_rows) |*row| row.deinit(self.allocator);
+        self.allocator.free(self.account_data_rows);
+        for (self.receipt_rows) |*row| row.deinit(self.allocator);
+        self.allocator.free(self.receipt_rows);
         if (self.profile_scope) |*scope| scope.deinit(self.allocator);
         for (self.device_keys) |*device| device.deinit(self.allocator);
         self.allocator.free(self.device_keys);
@@ -685,6 +888,40 @@ const FakeRuntimeStore = struct {
             .event_type = event_type,
             .state_key = state_key,
             .content_json = content_json,
+        };
+    }
+
+    fn cloneAccountData(self: *FakeRuntimeStore, row: store_mod.AccountDataRow) !store_mod.AccountDataRow {
+        const room_id = try self.allocator.dupe(u8, row.room_id);
+        errdefer self.allocator.free(room_id);
+        const event_type = try self.allocator.dupe(u8, row.event_type);
+        errdefer self.allocator.free(event_type);
+        const content_json = try self.allocator.dupe(u8, row.content_json);
+        errdefer self.allocator.free(content_json);
+
+        return .{
+            .room_id = room_id,
+            .event_type = event_type,
+            .content_json = content_json,
+        };
+    }
+
+    fn cloneReceiptRow(self: *FakeRuntimeStore, row: store_mod.RoomReceiptRow) !store_mod.RoomReceiptRow {
+        const room_id = try self.allocator.dupe(u8, row.room_id);
+        errdefer self.allocator.free(room_id);
+        const event_id = try self.allocator.dupe(u8, row.event_id);
+        errdefer self.allocator.free(event_id);
+        const user_id = try self.allocator.dupe(u8, row.user_id);
+        errdefer self.allocator.free(user_id);
+        const receipt_type = try self.allocator.dupe(u8, row.receipt_type);
+        errdefer self.allocator.free(receipt_type);
+        return .{
+            .room_id = room_id,
+            .event_id = event_id,
+            .user_id = user_id,
+            .receipt_type = receipt_type,
+            .receipt_ts = row.receipt_ts,
+            .received_at_ms = row.received_at_ms,
         };
     }
 
@@ -802,6 +1039,79 @@ const FakeRuntimeStore = struct {
         for (self.room_state_rows) |row| {
             if (!std.mem.eql(u8, room_id, row.room_id)) continue;
             try rows.append(allocator, try self.cloneRoomState(row));
+        }
+
+        return try rows.toOwnedSlice(allocator);
+    }
+
+    fn getRoomReceiptRowsForEvent(
+        self: *FakeRuntimeStore,
+        allocator: std.mem.Allocator,
+        room_id: []const u8,
+        event_id: []const u8,
+    ) ![]store_mod.RoomReceiptRow {
+        var rows: std.ArrayListUnmanaged(store_mod.RoomReceiptRow) = .empty;
+        errdefer {
+            for (rows.items) |*row| row.deinit(allocator);
+            rows.deinit(allocator);
+        }
+
+        for (self.receipt_rows) |row| {
+            if (!std.mem.eql(u8, room_id, row.room_id)) continue;
+            if (!std.mem.eql(u8, event_id, row.event_id)) continue;
+            try rows.append(allocator, try self.cloneReceiptRow(row));
+        }
+
+        return try rows.toOwnedSlice(allocator);
+    }
+
+    fn getRoomReceiptRowsForRoom(
+        self: *FakeRuntimeStore,
+        allocator: std.mem.Allocator,
+        room_id: []const u8,
+    ) ![]store_mod.RoomReceiptRow {
+        self.receipt_room_query_count += 1;
+        var rows: std.ArrayListUnmanaged(store_mod.RoomReceiptRow) = .empty;
+        errdefer {
+            for (rows.items) |*row| row.deinit(allocator);
+            rows.deinit(allocator);
+        }
+
+        for (self.receipt_rows) |row| {
+            if (!std.mem.eql(u8, room_id, row.room_id)) continue;
+            try rows.append(allocator, try self.cloneReceiptRow(row));
+        }
+
+        return try rows.toOwnedSlice(allocator);
+    }
+
+    fn loadLatestRoomReceipt(self: *FakeRuntimeStore, allocator: std.mem.Allocator) !?store_mod.RoomReceiptRow {
+        _ = allocator;
+        if (self.receipt_rows.len == 0) return null;
+        var latest: store_mod.RoomReceiptRow = self.receipt_rows[0];
+        for (self.receipt_rows[1..]) |row| {
+            if (row.receipt_ts > latest.receipt_ts or
+                (row.receipt_ts == latest.receipt_ts and row.received_at_ms > latest.received_at_ms))
+            {
+                latest = row;
+            }
+        }
+        return try self.cloneReceiptRow(latest);
+    }
+
+    fn countRoomReceipts(self: *FakeRuntimeStore) !u32 {
+        return @as(u32, @intCast(self.receipt_rows.len));
+    }
+
+    fn getAccountDataRows(self: *FakeRuntimeStore, allocator: std.mem.Allocator) ![]store_mod.AccountDataRow {
+        var rows: std.ArrayListUnmanaged(store_mod.AccountDataRow) = .empty;
+        errdefer {
+            for (rows.items) |*row| row.deinit(allocator);
+            rows.deinit(allocator);
+        }
+
+        for (self.account_data_rows) |row| {
+            try rows.append(allocator, try self.cloneAccountData(row));
         }
 
         return try rows.toOwnedSlice(allocator);
@@ -1020,6 +1330,90 @@ test "Matrix read runtime helpers prefer decrypted room message bodies" {
     try std.testing.expectEqualStrings("m.text", history[0].message_type.?);
 }
 
+test "Matrix read runtime helpers attach reply and receipt summaries to history" {
+    const allocator = std.testing.allocator;
+    var fake_store = FakeRuntimeStore{
+        .allocator = allocator,
+        .rooms = &[_]store_mod.RoomRow{},
+        .members = &[_]store_mod.RoomMemberRow{},
+        .events = try allocator.alloc(store_mod.StoredEvent, 2),
+        .profile_scope = null,
+        .device_keys = &[_]store_mod.UserDeviceKeyRow{},
+        .verification_markers = .{
+            .last_verified_method = null,
+            .last_verified_at_ms = null,
+            .ssss_default_key_present = false,
+            .recovery_key_path_available = false,
+        },
+        .sync_token = null,
+        .last_successful_sync_at_ms = null,
+        .health = .{
+            .last_success_at = null,
+            .last_failure_at = null,
+            .failure_error_name = null,
+            .failure_error_message = null,
+            .consecutive_failures = 0,
+        },
+        .receipt_rows = try allocator.alloc(store_mod.RoomReceiptRow, 1),
+    };
+    defer fake_store.deinit();
+
+    fake_store.events[0] = .{
+        .event_id = try allocator.dupe(u8, "$ev1"),
+        .sender = try allocator.dupe(u8, "@alice:hs"),
+        .event_type = try allocator.dupe(u8, "m.room.message"),
+        .content_json = try allocator.dupe(u8, "{\"body\":\"hello\",\"msgtype\":\"m.text\",\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":\"$root\"}}}"),
+        .decrypted_json = null,
+        .origin_server_ts = 100,
+    };
+    fake_store.events[1] = .{
+        .event_id = try allocator.dupe(u8, "$ev2"),
+        .sender = try allocator.dupe(u8, "@carol:hs"),
+        .event_type = try allocator.dupe(u8, "m.room.message"),
+        .content_json = try allocator.dupe(u8, "{\"body\":\"second\",\"msgtype\":\"m.text\"}"),
+        .decrypted_json = null,
+        .origin_server_ts = 200,
+    };
+    fake_store.receipt_rows[0] = .{
+        .room_id = try allocator.dupe(u8, "!alpha:hs"),
+        .event_id = try allocator.dupe(u8, "$ev1"),
+        .user_id = try allocator.dupe(u8, "@bob:hs"),
+        .receipt_type = try allocator.dupe(u8, "m.read"),
+        .receipt_ts = 1234,
+        .received_at_ms = 1235,
+    };
+
+    const history = try readNormalizedRoomHistory(&fake_store, allocator, "!alpha:hs", 10);
+    defer {
+        for (history) |*event| event.deinit(allocator);
+        allocator.free(history);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), history.len);
+    try std.testing.expectEqual(@as(usize, 1), fake_store.receipt_room_query_count);
+
+    var saw_ev1 = false;
+    var saw_ev2 = false;
+    for (history) |event| {
+        if (std.mem.eql(u8, event.event_id, "$ev1")) {
+            saw_ev1 = true;
+            try std.testing.expectEqualStrings("reply", event.relation_summary.kind.?);
+            try std.testing.expectEqualStrings("$root", event.relation_summary.related_event_id.?);
+            try std.testing.expectEqual(@as(u32, 1), event.receipt_summary.receipt_count);
+            try std.testing.expectEqualStrings("@bob:hs", event.receipt_summary.latest_user_id.?);
+            try std.testing.expectEqualStrings("m.read", event.receipt_summary.latest_receipt_type.?);
+            try std.testing.expectEqual(@as(i64, 1234), event.receipt_summary.latest_receipt_ts.?);
+        } else if (std.mem.eql(u8, event.event_id, "$ev2")) {
+            saw_ev2 = true;
+            try std.testing.expectEqual(@as(u32, 0), event.receipt_summary.receipt_count);
+            try std.testing.expect(event.relation_summary.kind == null);
+            try std.testing.expect(event.relation_summary.related_event_id == null);
+        }
+    }
+    try std.testing.expect(saw_ev1);
+    try std.testing.expect(saw_ev2);
+}
+
 test "Matrix read runtime helpers normalize room and member summaries" {
     const allocator = std.testing.allocator;
     var fake_store = FakeRuntimeStore{
@@ -1094,6 +1488,22 @@ test "Matrix read runtime helpers normalize room and member summaries" {
     try std.testing.expectEqual(@as(usize, 1), joined_rooms.len);
     try std.testing.expectEqualStrings("!alpha:hs", joined_rooms[0].room_id);
 
+    const invited_rooms = try listInvitedRooms(&fake_store, allocator);
+    defer {
+        for (invited_rooms) |*room| room.deinit(allocator);
+        allocator.free(invited_rooms);
+    }
+    try std.testing.expectEqual(@as(usize, 1), invited_rooms.len);
+    try std.testing.expectEqualStrings("!beta:hs", invited_rooms[0].room_id);
+
+    const left_rooms = try listLeftRooms(&fake_store, allocator);
+    defer {
+        for (left_rooms) |*room| room.deinit(allocator);
+        allocator.free(left_rooms);
+    }
+    try std.testing.expectEqual(@as(usize, 1), left_rooms.len);
+    try std.testing.expectEqualStrings("!gamma:hs", left_rooms[0].room_id);
+
     const members = try listRoomMembers(&fake_store, allocator, "!alpha:hs");
     defer {
         for (members) |*member| member.deinit(allocator);
@@ -1103,6 +1513,59 @@ test "Matrix read runtime helpers normalize room and member summaries" {
     try std.testing.expectEqualStrings("@alice:hs", members[0].user_id);
     try std.testing.expectEqualStrings("join", members[0].membership);
     try std.testing.expectEqualStrings("Alice", members[0].display_name.?);
+}
+
+test "Matrix read runtime helpers normalize account data rows" {
+    const allocator = std.testing.allocator;
+    var fake_store = FakeRuntimeStore{
+        .allocator = allocator,
+        .rooms = &[_]store_mod.RoomRow{},
+        .members = &[_]store_mod.RoomMemberRow{},
+        .events = &[_]store_mod.StoredEvent{},
+        .profile_scope = null,
+        .device_keys = &[_]store_mod.UserDeviceKeyRow{},
+        .verification_markers = .{
+            .last_verified_method = null,
+            .last_verified_at_ms = null,
+            .ssss_default_key_present = false,
+            .recovery_key_path_available = false,
+        },
+        .sync_token = null,
+        .last_successful_sync_at_ms = null,
+        .health = .{
+            .last_success_at = null,
+            .last_failure_at = null,
+            .failure_error_name = null,
+            .failure_error_message = null,
+            .consecutive_failures = 0,
+        },
+    };
+    defer fake_store.deinit();
+
+    fake_store.account_data_rows = try allocator.alloc(store_mod.AccountDataRow, 2);
+    fake_store.account_data_rows[0] = .{
+        .room_id = try allocator.dupe(u8, ""),
+        .event_type = try allocator.dupe(u8, "m.direct"),
+        .content_json = try allocator.dupe(u8, "{\"@alice:hs\":[\"!ops:hs\"]}"),
+    };
+    fake_store.account_data_rows[1] = .{
+        .room_id = try allocator.dupe(u8, "!ops:hs"),
+        .event_type = try allocator.dupe(u8, "m.tag"),
+        .content_json = try allocator.dupe(u8, "{\"tags\":{\"work\":{\"order\":0.5}}}"),
+    };
+
+    const rows = try listAccountData(&fake_store, allocator);
+    defer {
+        for (rows) |*row| row.deinit(allocator);
+        allocator.free(rows);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("account", rows[0].scope);
+    try std.testing.expect(rows[0].room_id == null);
+    try std.testing.expectEqualStrings("room", rows[1].scope);
+    try std.testing.expectEqualStrings("!ops:hs", rows[1].room_id.?);
+    try std.testing.expectEqualStrings("m.tag", rows[1].event_type);
 }
 
 test "Matrix read runtime helpers normalize filtered to-device inbox rows" {
@@ -1283,6 +1746,51 @@ test "Matrix read runtime helpers normalize room state rows" {
     try std.testing.expectEqualStrings("{\"name\":\"Ops\"}", rows[1].content_json);
 }
 
+test "Matrix read runtime helpers mark missing room lifecycle as unknown" {
+    const allocator = std.testing.allocator;
+    var fake_store = FakeRuntimeStore{
+        .allocator = allocator,
+        .rooms = &[_]store_mod.RoomRow{},
+        .members = &[_]store_mod.RoomMemberRow{},
+        .events = &[_]store_mod.StoredEvent{},
+        .profile_scope = null,
+        .device_keys = &[_]store_mod.UserDeviceKeyRow{},
+        .verification_markers = .{
+            .last_verified_method = null,
+            .last_verified_at_ms = null,
+            .ssss_default_key_present = false,
+            .recovery_key_path_available = false,
+        },
+        .sync_token = null,
+        .last_successful_sync_at_ms = null,
+        .health = .{
+            .last_success_at = null,
+            .last_failure_at = null,
+            .failure_error_name = null,
+            .failure_error_message = null,
+            .consecutive_failures = 0,
+        },
+    };
+    defer fake_store.deinit();
+
+    fake_store.room_state_rows = try allocator.alloc(store_mod.RoomStateRow, 1);
+    fake_store.room_state_rows[0] = .{
+        .room_id = try allocator.dupe(u8, "!missing:hs"),
+        .event_type = try allocator.dupe(u8, "m.room.member"),
+        .state_key = try allocator.dupe(u8, "@alice:hs"),
+        .content_json = try allocator.dupe(u8, "{\"membership\":\"leave\"}"),
+    };
+
+    const rows = try readRoomState(&fake_store, allocator, "!missing:hs");
+    defer {
+        for (rows) |*row| row.deinit(allocator);
+        allocator.free(rows);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("unknown", rows[0].lifecycle_state);
+}
+
 test "Matrix read runtime helpers return consolidated runtime status" {
     const allocator = std.testing.allocator;
     var fake_store = FakeRuntimeStore{
@@ -1333,6 +1841,7 @@ test "Matrix read runtime helpers return consolidated runtime status" {
             .failure_error_message = null,
             .consecutive_failures = 0,
         },
+        .receipt_rows = try allocator.alloc(store_mod.RoomReceiptRow, 1),
     };
     defer fake_store.deinit();
 
@@ -1366,6 +1875,14 @@ test "Matrix read runtime helpers return consolidated runtime status" {
         .received_at = 2,
         .transaction_id = try allocator.dupe(u8, "txn-1"),
     };
+    fake_store.receipt_rows[0] = .{
+        .room_id = try allocator.dupe(u8, "!alpha:example.com"),
+        .event_id = try allocator.dupe(u8, "$receipt"),
+        .user_id = try allocator.dupe(u8, "@bob:example.com"),
+        .receipt_type = try allocator.dupe(u8, "m.read"),
+        .receipt_ts = 2_500,
+        .received_at_ms = 2_600,
+    };
 
     const status = try readRuntimeStatus(&fake_store, allocator, 1_500);
     defer status.deinit(allocator);
@@ -1394,6 +1911,12 @@ test "Matrix read runtime helpers return consolidated runtime status" {
     try std.testing.expectEqual(@as(i64, 4_000), status.operator_status.room_key_activity.last_import_at_ms.?);
     try std.testing.expectEqual(@as(i64, 5_000), status.operator_status.room_key_activity.last_request_at_ms.?);
     try std.testing.expectEqual(@as(i64, 6_000), status.operator_status.room_key_activity.last_withheld_at_ms.?);
+    try std.testing.expectEqual(@as(u32, 1), status.operator_status.receipt_status.receipt_count);
+    try std.testing.expectEqualStrings("!alpha:example.com", status.operator_status.receipt_status.latest_room_id.?);
+    try std.testing.expectEqualStrings("$receipt", status.operator_status.receipt_status.latest_event_id.?);
+    try std.testing.expectEqualStrings("@bob:example.com", status.operator_status.receipt_status.latest_user_id.?);
+    try std.testing.expectEqualStrings("m.read", status.operator_status.receipt_status.latest_receipt_type.?);
+    try std.testing.expectEqual(@as(i64, 2_500), status.operator_status.receipt_status.latest_receipt_ts.?);
 }
 
 test "Matrix read runtime helpers normalize known device summaries" {

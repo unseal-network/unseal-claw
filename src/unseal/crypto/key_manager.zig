@@ -2130,7 +2130,7 @@ test "KeyManager.refreshDeviceKeysForUser marks cross signed device as verified 
     var transport_state = ScriptedTransportState{
         .allocator = std.testing.allocator,
         .keys_query_body =
-        \\{"device_keys":{"@alice:hs":{"ALICEDEV":{"user_id":"@alice:hs","device_id":"ALICEDEV","keys":{"curve25519:ALICEDEV":"curve-alice","ed25519:ALICEDEV":"sign-alice"},"signatures":{"@alice:hs":{"ed25519:ALICEDEV":"selfsig","ed25519:SELF_SIGNING":"crosssig"}}}}}}
+        \\{"self_signing_keys":{"@alice:hs":{"user_id":"@alice:hs","usage":["self_signing"],"keys":{"ed25519:SELF_SIGNING":"self-signing-pub"}}},"device_keys":{"@alice:hs":{"ALICEDEV":{"user_id":"@alice:hs","device_id":"ALICEDEV","keys":{"curve25519:ALICEDEV":"curve-alice","ed25519:ALICEDEV":"sign-alice"},"signatures":{"@alice:hs":{"ed25519:ALICEDEV":"selfsig","ed25519:SELF_SIGNING":"crosssig"}}}}}}
         ,
     };
     defer transport_state.deinit();
