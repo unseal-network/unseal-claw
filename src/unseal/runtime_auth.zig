@@ -122,7 +122,10 @@ pub fn initForCredentials(
 ) !?RuntimeAuth {
     const device_session_token = creds.device_session_token orelse return null;
 
-    var mas = try setup.discoverMas(allocator, transport, creds.homeserver);
+    var mas = setup.discoverMas(allocator, transport, creds.homeserver) catch |err| {
+        std.log.warn("runtime auth disabled: failed to discover MAS endpoints for {s}: {}", .{ creds.homeserver, err });
+        return null;
+    };
     defer mas.deinit(allocator);
 
     return try RuntimeAuth.initOwned(allocator, .{

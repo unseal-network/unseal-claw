@@ -145,6 +145,18 @@ pub const JoinedRoom = struct {
     }
 };
 
+pub const InvitedRoom = struct {
+    room_id: []u8,
+    state: []StateEvent,
+    pub fn deinit(self: InvitedRoom, allocator: std.mem.Allocator) void {
+        allocator.free(self.room_id);
+        for (self.state) |*ev| ev.deinit(allocator);
+        allocator.free(self.state);
+    }
+};
+
+pub const LeftRoom = JoinedRoom;
+
 pub const RoomMember = struct {
     user_id: []u8,
     membership: []u8,
@@ -172,6 +184,8 @@ pub const SyncResult = struct {
     next_batch: []u8,
     to_device_events: []ToDeviceEvent,
     joined_rooms: []JoinedRoom,
+    invited_rooms: []InvitedRoom,
+    left_rooms: []LeftRoom,
     device_lists_changed: [][]u8,
     otk_counts: ?OtkCounts,
 
@@ -185,6 +199,10 @@ pub const SyncResult = struct {
         allocator.free(self.to_device_events);
         for (self.joined_rooms) |*jr| jr.deinit(allocator);
         allocator.free(self.joined_rooms);
+        for (self.invited_rooms) |*room| room.deinit(allocator);
+        allocator.free(self.invited_rooms);
+        for (self.left_rooms) |*room| room.deinit(allocator);
+        allocator.free(self.left_rooms);
         for (self.device_lists_changed) |uid| allocator.free(uid);
         allocator.free(self.device_lists_changed);
     }
@@ -399,7 +417,7 @@ pub const MatrixClient = struct {
 
         const body = try std.fmt.allocPrint(
             self.allocator,
-            "{{\"is_direct\":true,\"preset\":\"trusted_private_chat\",\"invite\":[{f}]}}",
+            "{{\"is_direct\":true,\"preset\":\"trusted_private_chat\",\"invite\":[{f}],\"initial_state\":[{{\"type\":\"m.room.encryption\",\"state_key\":\"\",\"content\":{{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}}}]}}",
             .{std.json.fmt(target_user_id, .{})},
         );
         defer self.allocator.free(body);
@@ -665,9 +683,112 @@ fn freeJoinedRooms(allocator: std.mem.Allocator, rooms: []JoinedRoom) void {
     allocator.free(rooms);
 }
 
+fn freeInvitedRooms(allocator: std.mem.Allocator, rooms: []InvitedRoom) void {
+    for (rooms) |*room| room.deinit(allocator);
+    allocator.free(rooms);
+}
+
 fn freeOwnedStrings(allocator: std.mem.Allocator, items: [][]u8) void {
     for (items) |item| allocator.free(item);
     allocator.free(items);
+}
+
+fn parseRoomTimelineEvents(
+    allocator: std.mem.Allocator,
+    room_obj: std.json.ObjectMap,
+) ![]TimelineEvent {
+    var timeline: std.ArrayListUnmanaged(TimelineEvent) = .empty;
+    errdefer {
+        for (timeline.items) |*event| event.deinit(allocator);
+        timeline.deinit(allocator);
+    }
+
+    if (room_obj.get("timeline")) |timeline_val| {
+        const timeline_obj = try expectObjectValue(timeline_val);
+        if (timeline_obj.get("events")) |timeline_events_val| {
+            const timeline_events = try expectArrayValue(timeline_events_val);
+            for (timeline_events.items) |event| {
+                const event_obj = try expectObjectValue(event);
+                const event_id = try allocator.dupe(
+                    u8,
+                    try expectStringValue(event_obj.get("event_id") orelse return error.MissingEventId),
+                );
+                errdefer allocator.free(event_id);
+                const sender = try allocator.dupe(
+                    u8,
+                    try expectStringValue(event_obj.get("sender") orelse return error.MissingSender),
+                );
+                errdefer allocator.free(sender);
+                const event_type = try allocator.dupe(
+                    u8,
+                    try expectStringValue(event_obj.get("type") orelse return error.MissingType),
+                );
+                errdefer allocator.free(event_type);
+                const content_json = if (event_obj.get("content")) |content|
+                    try std.json.Stringify.valueAlloc(allocator, content, .{})
+                else
+                    try allocator.dupe(u8, "{}");
+                errdefer allocator.free(content_json);
+                const origin_server_ts: i64 = if (event_obj.get("origin_server_ts")) |timestamp|
+                    try expectIntegerValue(timestamp)
+                else
+                    0;
+                try timeline.append(allocator, .{
+                    .event_id = event_id,
+                    .sender = sender,
+                    .event_type = event_type,
+                    .content_json = content_json,
+                    .origin_server_ts = origin_server_ts,
+                });
+            }
+        }
+    }
+
+    return try timeline.toOwnedSlice(allocator);
+}
+
+fn parseRoomStateEvents(
+    allocator: std.mem.Allocator,
+    room_obj: std.json.ObjectMap,
+    state_field: []const u8,
+) ![]StateEvent {
+    var state: std.ArrayListUnmanaged(StateEvent) = .empty;
+    errdefer {
+        for (state.items) |*event| event.deinit(allocator);
+        state.deinit(allocator);
+    }
+
+    if (room_obj.get(state_field)) |state_val| {
+        const state_obj = try expectObjectValue(state_val);
+        if (state_obj.get("events")) |state_events_val| {
+            const state_events = try expectArrayValue(state_events_val);
+            for (state_events.items) |event| {
+                const event_obj = try expectObjectValue(event);
+                const event_type = try allocator.dupe(
+                    u8,
+                    try expectStringValue(event_obj.get("type") orelse return error.MissingType),
+                );
+                errdefer allocator.free(event_type);
+                const state_key = try allocator.dupe(
+                    u8,
+                    if (event_obj.get("state_key")) |value| try expectStringValue(value) else "",
+                );
+                errdefer allocator.free(state_key);
+                const content_json = if (event_obj.get("content")) |content|
+                    try std.json.Stringify.valueAlloc(allocator, content, .{})
+                else
+                    try allocator.dupe(u8, "{}");
+                errdefer allocator.free(content_json);
+                try state.append(allocator, .{
+                    .event_type = event_type,
+                    .state_key = state_key,
+                    .content_json = content_json,
+                });
+            }
+        }
+    }
+
+    return try state.toOwnedSlice(allocator);
 }
 
 fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult {
@@ -718,11 +839,20 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
         }
     }
 
-    // Parse rooms.join
     var joined_rooms: std.ArrayListUnmanaged(JoinedRoom) = .empty;
     errdefer {
         for (joined_rooms.items) |*jr| jr.deinit(allocator);
         joined_rooms.deinit(allocator);
+    }
+    var invited_rooms: std.ArrayListUnmanaged(InvitedRoom) = .empty;
+    errdefer {
+        for (invited_rooms.items) |*room| room.deinit(allocator);
+        invited_rooms.deinit(allocator);
+    }
+    var left_rooms: std.ArrayListUnmanaged(LeftRoom) = .empty;
+    errdefer {
+        for (left_rooms.items) |*room| room.deinit(allocator);
+        left_rooms.deinit(allocator);
     }
     if (root.get("rooms")) |rooms_val| {
         const rooms_obj = try expectObjectValue(rooms_val);
@@ -733,110 +863,51 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
                 const room_id = try allocator.dupe(u8, entry.key_ptr.*);
                 errdefer allocator.free(room_id);
                 const room_obj = try expectObjectValue(entry.value_ptr.*);
+                const owned_timeline = try parseRoomTimelineEvents(allocator, room_obj);
+                errdefer freeTimelineEvents(allocator, owned_timeline);
+                const owned_state = try parseRoomStateEvents(allocator, room_obj, "state");
+                errdefer freeStateEvents(allocator, owned_state);
 
-                // Parse timeline events
-                var timeline: std.ArrayListUnmanaged(TimelineEvent) = .empty;
-                errdefer {
-                    for (timeline.items) |*tev| tev.deinit(allocator);
-                    timeline.deinit(allocator);
-                }
-                if (room_obj.get("timeline")) |tl| {
-                    const timeline_obj = try expectObjectValue(tl);
-                    if (timeline_obj.get("events")) |tl_events| {
-                        const timeline_events = try expectArrayValue(tl_events);
-                        for (timeline_events.items) |tev| {
-                            const tev_obj = try expectObjectValue(tev);
-                            const event_id = try allocator.dupe(
-                                u8,
-                                try expectStringValue(tev_obj.get("event_id") orelse return error.MissingEventId),
-                            );
-                            errdefer allocator.free(event_id);
-                            const sndr = try allocator.dupe(
-                                u8,
-                                try expectStringValue(tev_obj.get("sender") orelse return error.MissingSender),
-                            );
-                            errdefer allocator.free(sndr);
-                            const et = try allocator.dupe(
-                                u8,
-                                try expectStringValue(tev_obj.get("type") orelse return error.MissingType),
-                            );
-                            errdefer allocator.free(et);
-                            const state_key: ?[]u8 = if (tev_obj.get("state_key")) |sk|
-                                try allocator.dupe(u8, try expectStringValue(sk))
-                            else
-                                null;
-                            errdefer if (state_key) |value| allocator.free(value);
-                            const cj = if (tev_obj.get("content")) |c|
-                                try std.json.Stringify.valueAlloc(allocator, c, .{})
-                            else
-                                try allocator.dupe(u8, "{}");
-                            errdefer allocator.free(cj);
-                            const ts: i64 = if (tev_obj.get("origin_server_ts")) |ts_val|
-                                try expectIntegerValue(ts_val)
-                            else
-                                0;
-                            try timeline.append(allocator, TimelineEvent{
-                                .event_id = event_id,
-                                .sender = sndr,
-                                .event_type = et,
-                                .state_key = state_key,
-                                .content_json = cj,
-                                .origin_server_ts = ts,
-                            });
-                        }
-                    }
-                }
+                try joined_rooms.append(allocator, JoinedRoom{
+                    .room_id = room_id,
+                    .timeline = owned_timeline,
+                    .state = owned_state,
+                });
+            }
+        }
+        if (rooms_obj.get("invite")) |invite_val| {
+            const invited_obj = try expectObjectValue(invite_val);
+            var it = invited_obj.iterator();
+            while (it.next()) |entry| {
+                const room_id = try allocator.dupe(u8, entry.key_ptr.*);
+                errdefer allocator.free(room_id);
+                const room_obj = try expectObjectValue(entry.value_ptr.*);
+                const owned_state = try parseRoomStateEvents(allocator, room_obj, "invite_state");
+                errdefer freeStateEvents(allocator, owned_state);
 
-                // Parse state events
-                var state: std.ArrayListUnmanaged(StateEvent) = .empty;
-                errdefer {
-                    for (state.items) |*sev| sev.deinit(allocator);
-                    state.deinit(allocator);
-                }
-                if (room_obj.get("state")) |st| {
-                    const state_obj = try expectObjectValue(st);
-                    if (state_obj.get("events")) |st_events| {
-                        const state_events = try expectArrayValue(st_events);
-                        for (state_events.items) |sev| {
-                            const sev_obj = try expectObjectValue(sev);
-                            const set = try allocator.dupe(
-                                u8,
-                                try expectStringValue(sev_obj.get("type") orelse return error.MissingType),
-                            );
-                            errdefer allocator.free(set);
-                            const sk_val = sev_obj.get("state_key");
-                            const ssk = try allocator.dupe(
-                                u8,
-                                if (sk_val) |v| try expectStringValue(v) else "",
-                            );
-                            errdefer allocator.free(ssk);
-                            const scj = if (sev_obj.get("content")) |c|
-                                try std.json.Stringify.valueAlloc(allocator, c, .{})
-                            else
-                                try allocator.dupe(u8, "{}");
-                            errdefer allocator.free(scj);
-                            try state.append(allocator, StateEvent{
-                                .event_type = set,
-                                .state_key = ssk,
-                                .content_json = scj,
-                            });
-                        }
-                    }
-                }
+                try invited_rooms.append(allocator, .{
+                    .room_id = room_id,
+                    .state = owned_state,
+                });
+            }
+        }
+        if (rooms_obj.get("leave")) |leave_val| {
+            const left_obj = try expectObjectValue(leave_val);
+            var it = left_obj.iterator();
+            while (it.next()) |entry| {
+                const room_id = try allocator.dupe(u8, entry.key_ptr.*);
+                errdefer allocator.free(room_id);
+                const room_obj = try expectObjectValue(entry.value_ptr.*);
+                const owned_timeline = try parseRoomTimelineEvents(allocator, room_obj);
+                errdefer freeTimelineEvents(allocator, owned_timeline);
+                const owned_state = try parseRoomStateEvents(allocator, room_obj, "state");
+                errdefer freeStateEvents(allocator, owned_state);
 
-                {
-                    const owned_timeline = try timeline.toOwnedSlice(allocator);
-                    errdefer freeTimelineEvents(allocator, owned_timeline);
-
-                    const owned_state = try state.toOwnedSlice(allocator);
-                    errdefer freeStateEvents(allocator, owned_state);
-
-                    try joined_rooms.append(allocator, JoinedRoom{
-                        .room_id = room_id,
-                        .timeline = owned_timeline,
-                        .state = owned_state,
-                    });
-                }
+                try left_rooms.append(allocator, .{
+                    .room_id = room_id,
+                    .timeline = owned_timeline,
+                    .state = owned_state,
+                });
             }
         }
     }
@@ -875,6 +946,12 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
     const owned_joined_rooms = try joined_rooms.toOwnedSlice(allocator);
     errdefer freeJoinedRooms(allocator, owned_joined_rooms);
 
+    const owned_invited_rooms = try invited_rooms.toOwnedSlice(allocator);
+    errdefer freeInvitedRooms(allocator, owned_invited_rooms);
+
+    const owned_left_rooms = try left_rooms.toOwnedSlice(allocator);
+    errdefer freeJoinedRooms(allocator, owned_left_rooms);
+
     const owned_device_lists_changed = try dlc.toOwnedSlice(allocator);
     errdefer freeOwnedStrings(allocator, owned_device_lists_changed);
 
@@ -882,6 +959,8 @@ fn parseSyncResponse(allocator: std.mem.Allocator, body: []const u8) !SyncResult
         .next_batch = next_batch,
         .to_device_events = owned_events,
         .joined_rooms = owned_joined_rooms,
+        .invited_rooms = owned_invited_rooms,
+        .left_rooms = owned_left_rooms,
         .device_lists_changed = owned_device_lists_changed,
         .otk_counts = otk_counts,
     };
@@ -1095,7 +1174,18 @@ fn mockSyncWithRoomsTransport(allocator: std.mem.Allocator, req: HttpRequest) an
         \\    {"event_id":"$e1","type":"m.room.message","sender":"@a:hs",
         \\     "content":{"msgtype":"m.text","body":"hi"},"origin_server_ts":1000}
         \\  ]},
-        \\  "state":{"events":[]}}}},"device_lists":{"changed":["@b:hs"]},
+        \\  "state":{"events":[
+        \\    {"type":"m.room.member","state_key":"@a:hs","content":{"membership":"join"}}
+        \\  ]}}},"invite":{"!i:hs":{
+        \\  "invite_state":{"events":[
+        \\    {"type":"m.room.member","state_key":"@b:hs","content":{"membership":"invite"}}
+        \\  ]}}},"leave":{"!l:hs":{
+        \\  "timeline":{"events":[
+        \\    {"event_id":"$e2","type":"m.room.member","sender":"@a:hs","state_key":"@a:hs","content":{"membership":"leave"},"origin_server_ts":2000}
+        \\  ]},
+        \\  "state":{"events":[
+        \\    {"type":"m.room.member","state_key":"@a:hs","content":{"membership":"leave"}}
+        \\  ]}}}},"device_lists":{"changed":["@b:hs"]},
         \\  "device_one_time_keys_count":{"signed_curve25519":3}}
     ;
     return HttpResponse{
@@ -1185,6 +1275,8 @@ fn mockCreateDirectMessageRoomTransport(allocator: std.mem.Allocator, req: HttpR
     if (std.mem.indexOf(u8, req.body.?, "\"is_direct\":true") == null) return error.MissingDirectFlag;
     if (std.mem.indexOf(u8, req.body.?, "\"preset\":\"trusted_private_chat\"") == null) return error.MissingPreset;
     if (std.mem.indexOf(u8, req.body.?, "\"invite\":[\"@alice:hs\"]") == null) return error.MissingInvite;
+    if (std.mem.indexOf(u8, req.body.?, "\"type\":\"m.room.encryption\"") == null) return error.MissingEncryptionState;
+    if (std.mem.indexOf(u8, req.body.?, "\"algorithm\":\"m.megolm.v1.aes-sha2\"") == null) return error.MissingEncryptionAlgorithm;
     return HttpResponse{
         .status = 200,
         .body = try allocator.dupe(u8, "{\"room_id\":\"!dm:hs\"}"),
@@ -1624,7 +1716,7 @@ test "MatrixClient returns original auth error when runtime auth refresh fails" 
     try std.testing.expectEqual(@as(usize, 0), state.refresh_calls);
 }
 
-test "MatrixClient.sync parses joined_rooms and device_lists_changed" {
+test "MatrixClient.sync parses joined, invited, and left rooms" {
     const alloc = std.testing.allocator;
     var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockSyncWithRoomsTransport);
     defer client.deinit();
@@ -1633,7 +1725,15 @@ test "MatrixClient.sync parses joined_rooms and device_lists_changed" {
     try std.testing.expectEqual(@as(usize, 1), result.joined_rooms.len);
     try std.testing.expectEqualStrings("!r:hs", result.joined_rooms[0].room_id);
     try std.testing.expectEqual(@as(usize, 1), result.joined_rooms[0].timeline.len);
-    try std.testing.expect(result.joined_rooms[0].timeline[0].state_key == null);
+    try std.testing.expectEqual(@as(usize, 1), result.joined_rooms[0].state.len);
+    try std.testing.expectEqualStrings("m.room.member", result.joined_rooms[0].state[0].event_type);
+    try std.testing.expect(std.mem.indexOf(u8, result.joined_rooms[0].state[0].content_json, "\"membership\":\"join\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), result.invited_rooms.len);
+    try std.testing.expectEqualStrings("!i:hs", result.invited_rooms[0].room_id);
+    try std.testing.expectEqual(@as(usize, 1), result.invited_rooms[0].state.len);
+    try std.testing.expectEqual(@as(usize, 1), result.left_rooms.len);
+    try std.testing.expectEqualStrings("!l:hs", result.left_rooms[0].room_id);
+    try std.testing.expectEqual(@as(usize, 1), result.left_rooms[0].timeline.len);
     try std.testing.expectEqual(@as(usize, 1), result.device_lists_changed.len);
     try std.testing.expectEqualStrings("@b:hs", result.device_lists_changed[0]);
     try std.testing.expect(result.otk_counts != null);

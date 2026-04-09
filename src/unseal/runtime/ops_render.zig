@@ -29,6 +29,7 @@ fn writeJsonOptionalI64(writer: anytype, value: ?i64) !void {
 
 fn renderRoomSummaryText(writer: anytype, room: ops_models_mod.RoomSummary) !void {
     try writer.print("{s}", .{room.room_id});
+    try writer.print("\t{s}", .{room.lifecycle_state});
     if (room.name) |value| try writer.print("\t{s}", .{value});
     if (room.encryption_algorithm) |value| try writer.print("\t{s}", .{value});
     try writer.writeByte('\n');
@@ -64,6 +65,15 @@ fn renderVerificationStatusText(writer: anytype, status: ops_models_mod.Verifica
         try writer.print("last_verified_at_ms\t{d}\n", .{value});
     } else {
         try writer.writeAll("last_verified_at_ms\t<never>\n");
+    }
+}
+
+fn renderRecoveryStatusText(writer: anytype, status: ops_models_mod.MatrixRuntimeRecoveryStatus) !void {
+    try writer.print("recovery_needed\t{}\n", .{status.recovery_needed});
+    if (status.recovery_reason) |value| {
+        try writer.print("recovery_reason\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("recovery_reason\t<none>\n");
     }
 }
 
@@ -182,6 +192,53 @@ fn renderRuntimeHealthText(writer: anytype, health: ops_models_mod.MatrixRuntime
     try writer.print("consecutive_sync_failures: {d}\n", .{health.consecutive_sync_failures});
 }
 
+fn renderMatrixRuntimeConfidenceText(
+    writer: anytype,
+    confidence: ops_models_mod.MatrixRuntimeConfidenceStatus,
+) !void {
+    if (confidence.sync_token_snapshot) |value| {
+        try writer.print("runtime_confidence.sync_token_snapshot\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("runtime_confidence.sync_token_snapshot\t<none>\n");
+    }
+    if (confidence.last_successful_sync_at_ms) |value| {
+        try writer.print("runtime_confidence.last_successful_sync_at_ms\t{d}\n", .{value});
+    } else {
+        try writer.writeAll("runtime_confidence.last_successful_sync_at_ms\t<never>\n");
+    }
+    if (confidence.last_sync_failure_at_ms) |value| {
+        try writer.print("runtime_confidence.last_sync_failure_at_ms\t{d}\n", .{value});
+    } else {
+        try writer.writeAll("runtime_confidence.last_sync_failure_at_ms\t<never>\n");
+    }
+    if (confidence.last_sync_failure_error_name) |value| {
+        try writer.print("runtime_confidence.last_sync_failure_error_name\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("runtime_confidence.last_sync_failure_error_name\t<none>\n");
+    }
+    if (confidence.last_sync_failure_error_message) |value| {
+        try writer.print("runtime_confidence.last_sync_failure_error_message\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("runtime_confidence.last_sync_failure_error_message\t<none>\n");
+    }
+    try writer.print("runtime_confidence.consecutive_sync_failures\t{d}\n", .{confidence.consecutive_sync_failures});
+    if (confidence.last_recovery_at_ms) |value| {
+        try writer.print("runtime_confidence.last_recovery_at_ms\t{d}\n", .{value});
+    } else {
+        try writer.writeAll("runtime_confidence.last_recovery_at_ms\t<never>\n");
+    }
+    if (confidence.daemon_start_at_ms) |value| {
+        try writer.print("runtime_confidence.daemon_start_at_ms\t{d}\n", .{value});
+    } else {
+        try writer.writeAll("runtime_confidence.daemon_start_at_ms\t<never>\n");
+    }
+    if (confidence.continuity_generation) |value| {
+        try writer.print("runtime_confidence.continuity_generation\t{d}\n", .{value});
+    } else {
+        try writer.writeAll("runtime_confidence.continuity_generation\t<none>\n");
+    }
+}
+
 fn renderRuntimeReadinessText(writer: anytype, readiness: ops_models_mod.MatrixRuntimeReadiness) !void {
     try writer.print("readiness: ", .{});
     try renderMatrixRuntimeReadinessStateText(writer, readiness.state);
@@ -270,6 +327,13 @@ fn renderRuntimeOperatorStatusText(writer: anytype, status: ops_models_mod.Matri
     } else {
         try writer.writeAll("verification_status.last_verified_at_ms\t<never>\n");
     }
+    try writer.print("recovery_status.recovery_needed\t{}\n", .{status.recovery_status.recovery_needed});
+    if (status.recovery_status.recovery_reason) |value| {
+        try writer.print("recovery_status.recovery_reason\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("recovery_status.recovery_reason\t<none>\n");
+    }
+    try renderMatrixRuntimeConfidenceText(writer, status.confidence);
     try writer.print("pending_undecryptable_room_events\t{d}\n", .{status.pending_undecryptable_room_events});
     try writer.print("pending_to_device_key_events\t{d}\n", .{status.pending_to_device_key_events});
     try renderMatrixRuntimeDeviceKeyRefreshFailureText(writer, status.device_key_refresh_failure);
@@ -286,6 +350,8 @@ fn renderRoomSummaryJson(writer: anytype, room: ops_models_mod.RoomSummary) !voi
     try writer.writeByte('{');
     try writer.writeAll("\"room_id\":");
     try writeJsonString(writer, room.room_id);
+    try writer.writeAll(",\"lifecycle_state\":");
+    try writeJsonString(writer, room.lifecycle_state);
     try writer.writeAll(",\"name\":");
     try writeJsonOptionalString(writer, room.name);
     try writer.writeAll(",\"encryption_algorithm\":");
@@ -333,6 +399,15 @@ fn renderVerificationStatusJson(writer: anytype, status: ops_models_mod.Verifica
     try writeJsonOptionalString(writer, status.last_verification_method);
     try writer.writeAll(",\"last_verified_at_ms\":");
     try writeJsonOptionalI64(writer, status.last_verified_at_ms);
+    try writer.writeByte('}');
+}
+
+fn renderRecoveryStatusJson(writer: anytype, status: ops_models_mod.MatrixRuntimeRecoveryStatus) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"recovery_needed\":");
+    try writer.print("{}", .{status.recovery_needed});
+    try writer.writeAll(",\"recovery_reason\":");
+    try writeJsonOptionalString(writer, status.recovery_reason);
     try writer.writeByte('}');
 }
 
@@ -479,6 +554,10 @@ fn renderRuntimeOperatorStatusJson(writer: anytype, status: ops_models_mod.Matri
     try writer.writeByte('{');
     try writer.writeAll("\"verification_status\":");
     try renderVerificationStatusJson(writer, status.verification_status);
+    try writer.writeAll(",\"recovery_status\":");
+    try renderRecoveryStatusJson(writer, status.recovery_status);
+    try writer.writeAll(",\"confidence\":");
+    try renderMatrixRuntimeConfidenceJson(writer, status.confidence);
     try writer.writeAll(",\"pending_undecryptable_room_events\":");
     try writer.print("{d}", .{status.pending_undecryptable_room_events});
     try writer.writeAll(",\"pending_to_device_key_events\":");
@@ -490,6 +569,32 @@ fn renderRuntimeOperatorStatusJson(writer: anytype, status: ops_models_mod.Matri
     try writer.writeByte('}');
 }
 
+fn renderMatrixRuntimeConfidenceJson(
+    writer: anytype,
+    confidence: ops_models_mod.MatrixRuntimeConfidenceStatus,
+) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"sync_token_snapshot\":");
+    try writeJsonOptionalString(writer, confidence.sync_token_snapshot);
+    try writer.writeAll(",\"last_successful_sync_at_ms\":");
+    try writeJsonOptionalI64(writer, confidence.last_successful_sync_at_ms);
+    try writer.writeAll(",\"last_sync_failure_at_ms\":");
+    try writeJsonOptionalI64(writer, confidence.last_sync_failure_at_ms);
+    try writer.writeAll(",\"last_sync_failure_error_name\":");
+    try writeJsonOptionalString(writer, confidence.last_sync_failure_error_name);
+    try writer.writeAll(",\"last_sync_failure_error_message\":");
+    try writeJsonOptionalString(writer, confidence.last_sync_failure_error_message);
+    try writer.writeAll(",\"consecutive_sync_failures\":");
+    try writer.print("{d}", .{confidence.consecutive_sync_failures});
+    try writer.writeAll(",\"last_recovery_at_ms\":");
+    try writeJsonOptionalI64(writer, confidence.last_recovery_at_ms);
+    try writer.writeAll(",\"daemon_start_at_ms\":");
+    try writeJsonOptionalI64(writer, confidence.daemon_start_at_ms);
+    try writer.writeAll(",\"continuity_generation\":");
+    try writeJsonOptionalI64(writer, confidence.continuity_generation);
+    try writer.writeByte('}');
+}
+
 fn renderRuntimeStatusJson(writer: anytype, status: ops_models_mod.RuntimeStatus) !void {
     try writer.writeByte('{');
     try writer.writeAll("\"sync_status\":");
@@ -498,6 +603,44 @@ fn renderRuntimeStatusJson(writer: anytype, status: ops_models_mod.RuntimeStatus
     try renderRuntimeReadinessJson(writer, status.readiness);
     try writer.writeAll(",\"operator_status\":");
     try renderRuntimeOperatorStatusJson(writer, status.operator_status);
+    try writer.writeByte('}');
+}
+
+fn renderMatrixRecoveryKeyTransferSummaryText(
+    writer: anytype,
+    summary: ops_models_mod.MatrixRecoveryKeyTransferSummary,
+) !void {
+    try writer.print("format_version\t{d}\n", .{summary.format_version});
+    try writer.print("has_olm_account\t{}\n", .{summary.has_olm_account});
+    try writer.print("olm_session_count\t{d}\n", .{summary.olm_session_count});
+    try writer.print("pending_olm_session_count\t{d}\n", .{summary.pending_olm_session_count});
+    try writer.print("megolm_inbound_count\t{d}\n", .{summary.megolm_inbound_count});
+    try writer.print("megolm_outbound_count\t{d}\n", .{summary.megolm_outbound_count});
+    try writer.print("device_key_count\t{d}\n", .{summary.device_key_count});
+    try writer.print("trust_payloads_present\t{}\n", .{summary.trust_payloads_present});
+}
+
+fn renderMatrixRecoveryKeyTransferSummaryJson(
+    writer: anytype,
+    summary: ops_models_mod.MatrixRecoveryKeyTransferSummary,
+) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"format_version\":");
+    try writer.print("{d}", .{summary.format_version});
+    try writer.writeAll(",\"has_olm_account\":");
+    try writer.print("{}", .{summary.has_olm_account});
+    try writer.writeAll(",\"olm_session_count\":");
+    try writer.print("{d}", .{summary.olm_session_count});
+    try writer.writeAll(",\"pending_olm_session_count\":");
+    try writer.print("{d}", .{summary.pending_olm_session_count});
+    try writer.writeAll(",\"megolm_inbound_count\":");
+    try writer.print("{d}", .{summary.megolm_inbound_count});
+    try writer.writeAll(",\"megolm_outbound_count\":");
+    try writer.print("{d}", .{summary.megolm_outbound_count});
+    try writer.writeAll(",\"device_key_count\":");
+    try writer.print("{d}", .{summary.device_key_count});
+    try writer.writeAll(",\"trust_payloads_present\":");
+    try writer.print("{}", .{summary.trust_payloads_present});
     try writer.writeByte('}');
 }
 
@@ -641,6 +784,20 @@ pub fn renderRuntimeStatus(writer: anytype, status: ops_models_mod.RuntimeStatus
     }
 }
 
+pub fn renderMatrixRecoveryKeyTransferSummary(
+    writer: anytype,
+    summary: ops_models_mod.MatrixRecoveryKeyTransferSummary,
+    mode: OutputMode,
+) !void {
+    switch (mode) {
+        .text => try renderMatrixRecoveryKeyTransferSummaryText(writer, summary),
+        .json => {
+            try renderMatrixRecoveryKeyTransferSummaryJson(writer, summary);
+            try writer.writeByte('\n');
+        },
+    }
+}
+
 test "renderHistoryEvents text hides undecrypted encrypted payloads" {
     // Regression: text history output must not dump ciphertext JSON for undecrypted events.
     const event = try ops_models_mod.buildHistoryEvent(std.testing.allocator, .{
@@ -755,6 +912,19 @@ test "renderRuntimeStatus text and json render operator markers" {
     });
     errdefer failure_status.deinit(std.testing.allocator);
 
+    const confidence_status = try ops_models_mod.buildMatrixRuntimeConfidenceStatus(std.testing.allocator, .{
+        .sync_token_snapshot = "s-sync-status",
+        .last_successful_sync_at_ms = 1_000,
+        .last_sync_failure_at_ms = null,
+        .last_sync_failure_error_name = null,
+        .last_sync_failure_error_message = null,
+        .consecutive_sync_failures = 0,
+        .last_recovery_at_ms = 900,
+        .daemon_start_at_ms = 800,
+        .continuity_generation = 3,
+    });
+    errdefer confidence_status.deinit(std.testing.allocator);
+
     const sync_token = try std.testing.allocator.dupe(u8, "s-sync-status");
     errdefer std.testing.allocator.free(sync_token);
 
@@ -778,6 +948,11 @@ test "renderRuntimeStatus text and json render operator markers" {
         },
         .{
             .verification_status = verification_status,
+            .recovery_status = .{
+                .recovery_needed = false,
+                .recovery_reason = null,
+            },
+            .confidence = confidence_status,
             .pending_undecryptable_room_events = 2,
             .pending_to_device_key_events = 1,
             .device_key_refresh_failure = failure_status,
@@ -793,7 +968,22 @@ test "renderRuntimeStatus text and json render operator markers" {
     var text_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer text_buf.deinit(std.testing.allocator);
     try renderRuntimeStatus(text_buf.writer(std.testing.allocator), status, .text);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "readiness: ready\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "rollout_gate: pass\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "sync_health: healthy\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "sync_freshness: fresh\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "last_sync_success_at: 1000\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "consecutive_sync_failures: 0\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "verification_status.current_device_is_cross_signed\ttrue\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "runtime_confidence.sync_token_snapshot\ts-sync-status\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "runtime_confidence.last_successful_sync_at_ms\t1000\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "runtime_confidence.last_sync_failure_at_ms\t<never>\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "runtime_confidence.last_sync_failure_error_name\t<none>\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "runtime_confidence.last_sync_failure_error_message\t<none>\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "runtime_confidence.consecutive_sync_failures\t0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "runtime_confidence.last_recovery_at_ms\t900\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "runtime_confidence.daemon_start_at_ms\t800\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "runtime_confidence.continuity_generation\t3\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "pending_undecryptable_room_events\t2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "device_key_refresh_failure.user_id\t@alice:hs\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "room_key_activity.last_withheld_at_ms\t333\n") != null);
@@ -802,8 +992,48 @@ test "renderRuntimeStatus text and json render operator markers" {
     defer json_buf.deinit(std.testing.allocator);
     try renderRuntimeStatus(json_buf.writer(std.testing.allocator), status, .json);
     try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"operator_status\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"confidence\":{\"sync_token_snapshot\":\"s-sync-status\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"last_recovery_at_ms\":900") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"daemon_start_at_ms\":800") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"continuity_generation\":3") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"pending_undecryptable_room_events\":2") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"user_id\":\"@alice:hs\"") != null);
+}
+
+test "renderMatrixRecoveryKeyTransferSummary text and json render bounded recovery counts" {
+    const summary = ops_models_mod.MatrixRecoveryKeyTransferSummary{
+        .format_version = 1,
+        .has_olm_account = true,
+        .olm_session_count = 2,
+        .pending_olm_session_count = 1,
+        .megolm_inbound_count = 3,
+        .megolm_outbound_count = 4,
+        .device_key_count = 5,
+        .trust_payloads_present = true,
+    };
+
+    var text_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_buf.deinit(std.testing.allocator);
+    try renderMatrixRecoveryKeyTransferSummary(text_buf.writer(std.testing.allocator), summary, .text);
+    try std.testing.expectEqualStrings(
+        "format_version\t1\n" ++
+        "has_olm_account\ttrue\n" ++
+        "olm_session_count\t2\n" ++
+        "pending_olm_session_count\t1\n" ++
+        "megolm_inbound_count\t3\n" ++
+        "megolm_outbound_count\t4\n" ++
+        "device_key_count\t5\n" ++
+        "trust_payloads_present\ttrue\n",
+        text_buf.items,
+    );
+
+    var json_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer json_buf.deinit(std.testing.allocator);
+    try renderMatrixRecoveryKeyTransferSummary(json_buf.writer(std.testing.allocator), summary, .json);
+    try std.testing.expectEqualStrings(
+        "{\"format_version\":1,\"has_olm_account\":true,\"olm_session_count\":2,\"pending_olm_session_count\":1,\"megolm_inbound_count\":3,\"megolm_outbound_count\":4,\"device_key_count\":5,\"trust_payloads_present\":true}\n",
+        json_buf.items,
+    );
 }
 
 test "renderToDeviceSummaries text and json render normalized inbox rows" {

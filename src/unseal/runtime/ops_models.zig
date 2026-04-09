@@ -43,6 +43,69 @@ pub const MatrixRuntimeHealth = struct {
     }
 };
 
+pub const MatrixRuntimeConfidenceStatus = struct {
+    sync_token_snapshot: ?[]u8,
+    last_successful_sync_at_ms: ?i64,
+    last_sync_failure_at_ms: ?i64,
+    last_sync_failure_error_name: ?[]u8,
+    last_sync_failure_error_message: ?[]u8,
+    consecutive_sync_failures: u32,
+    last_recovery_at_ms: ?i64,
+    daemon_start_at_ms: ?i64,
+    continuity_generation: ?i64,
+
+    pub fn deinit(self: MatrixRuntimeConfidenceStatus, allocator: std.mem.Allocator) void {
+        if (self.sync_token_snapshot) |value| allocator.free(value);
+        if (self.last_sync_failure_error_name) |value| allocator.free(value);
+        if (self.last_sync_failure_error_message) |value| allocator.free(value);
+    }
+};
+
+pub const MatrixRuntimeConfidenceStatusInput = struct {
+    sync_token_snapshot: ?[]const u8,
+    last_successful_sync_at_ms: ?i64,
+    last_sync_failure_at_ms: ?i64,
+    last_sync_failure_error_name: ?[]const u8,
+    last_sync_failure_error_message: ?[]const u8,
+    consecutive_sync_failures: u32,
+    last_recovery_at_ms: ?i64,
+    daemon_start_at_ms: ?i64,
+    continuity_generation: ?i64,
+};
+
+pub fn buildMatrixRuntimeConfidenceStatus(
+    allocator: std.mem.Allocator,
+    input: MatrixRuntimeConfidenceStatusInput,
+) !MatrixRuntimeConfidenceStatus {
+    const sync_token_snapshot = if (input.sync_token_snapshot) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (sync_token_snapshot) |value| allocator.free(value);
+    const last_sync_failure_error_name = if (input.last_sync_failure_error_name) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (last_sync_failure_error_name) |value| allocator.free(value);
+    const last_sync_failure_error_message = if (input.last_sync_failure_error_message) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (last_sync_failure_error_message) |value| allocator.free(value);
+
+    return .{
+        .sync_token_snapshot = sync_token_snapshot,
+        .last_successful_sync_at_ms = input.last_successful_sync_at_ms,
+        .last_sync_failure_at_ms = input.last_sync_failure_at_ms,
+        .last_sync_failure_error_name = last_sync_failure_error_name,
+        .last_sync_failure_error_message = last_sync_failure_error_message,
+        .consecutive_sync_failures = input.consecutive_sync_failures,
+        .last_recovery_at_ms = input.last_recovery_at_ms,
+        .daemon_start_at_ms = input.daemon_start_at_ms,
+        .continuity_generation = input.continuity_generation,
+    };
+}
+
 pub const MatrixRuntimeReadiness = struct {
     state: MatrixRuntimeReadinessState,
     freshness_state: MatrixRuntimeFreshnessState,
@@ -55,11 +118,13 @@ pub const MatrixRuntimeReadiness = struct {
 
 pub const RoomSummary = struct {
     room_id: []u8,
+    lifecycle_state: []u8,
     name: ?[]u8,
     encryption_algorithm: ?[]u8,
 
     pub fn deinit(self: RoomSummary, allocator: std.mem.Allocator) void {
         allocator.free(self.room_id);
+        allocator.free(self.lifecycle_state);
         if (self.name) |value| allocator.free(value);
         if (self.encryption_algorithm) |value| allocator.free(value);
     }
@@ -67,6 +132,7 @@ pub const RoomSummary = struct {
 
 pub const RoomSummaryInput = struct {
     room_id: []const u8,
+    lifecycle_state: []const u8,
     name: ?[]const u8,
     encryption_algorithm: ?[]const u8,
 };
@@ -77,6 +143,8 @@ pub fn buildRoomSummary(
 ) !RoomSummary {
     const room_id = try allocator.dupe(u8, input.room_id);
     errdefer allocator.free(room_id);
+    const lifecycle_state = try allocator.dupe(u8, input.lifecycle_state);
+    errdefer allocator.free(lifecycle_state);
     const name = if (input.name) |value| blk: {
         const copy = try allocator.dupe(u8, value);
         break :blk copy;
@@ -89,6 +157,7 @@ pub fn buildRoomSummary(
     errdefer if (encryption_algorithm) |value| allocator.free(value);
     return .{
         .room_id = room_id,
+        .lifecycle_state = lifecycle_state,
         .name = name,
         .encryption_algorithm = encryption_algorithm,
     };
@@ -320,6 +389,36 @@ pub fn buildVerificationStatus(
     };
 }
 
+pub const MatrixRuntimeRecoveryStatus = struct {
+    recovery_needed: bool,
+    recovery_reason: ?[]u8,
+
+    pub fn deinit(self: MatrixRuntimeRecoveryStatus, allocator: std.mem.Allocator) void {
+        if (self.recovery_reason) |value| allocator.free(value);
+    }
+};
+
+pub const MatrixRuntimeRecoveryStatusInput = struct {
+    recovery_needed: bool,
+    recovery_reason: ?[]const u8,
+};
+
+pub fn buildMatrixRuntimeRecoveryStatus(
+    allocator: std.mem.Allocator,
+    input: MatrixRuntimeRecoveryStatusInput,
+) !MatrixRuntimeRecoveryStatus {
+    const recovery_reason = if (input.recovery_reason) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (recovery_reason) |value| allocator.free(value);
+
+    return .{
+        .recovery_needed = input.recovery_needed,
+        .recovery_reason = recovery_reason,
+    };
+}
+
 pub const MatrixRuntimeDeviceKeyRefreshFailureStatus = struct {
     last_failed_at_ms: ?i64,
     user_id: ?[]u8,
@@ -381,6 +480,8 @@ pub const MatrixRuntimeRoomKeyActivityStatus = struct {
 
 pub const MatrixRuntimeOperatorStatus = struct {
     verification_status: VerificationStatus,
+    recovery_status: MatrixRuntimeRecoveryStatus,
+    confidence: MatrixRuntimeConfidenceStatus,
     pending_undecryptable_room_events: u32,
     pending_to_device_key_events: u32,
     device_key_refresh_failure: MatrixRuntimeDeviceKeyRefreshFailureStatus,
@@ -388,6 +489,8 @@ pub const MatrixRuntimeOperatorStatus = struct {
 
     pub fn deinit(self: MatrixRuntimeOperatorStatus, allocator: std.mem.Allocator) void {
         self.verification_status.deinit(allocator);
+        self.recovery_status.deinit(allocator);
+        self.confidence.deinit(allocator);
         self.device_key_refresh_failure.deinit(allocator);
         self.room_key_activity.deinit(allocator);
     }
@@ -511,11 +614,17 @@ pub const DirectMessageResolution = enum {
     created,
 };
 
+pub const DirectMessageRoute = struct {
+    resolution: DirectMessageResolution,
+    last_confirmed_at_ms: ?i64,
+};
+
 pub const SendResult = struct {
     destination: []u8,
     event_type: []u8,
     route_kind: SendRouteKind,
-    direct_message_resolution: ?DirectMessageResolution,
+    direct_message_resolution: ?DirectMessageResolution = null,
+    direct_message_route: ?DirectMessageRoute,
     target_user_id: ?[]u8,
     event_id: ?[]u8,
     transaction_id: ?[]u8,
@@ -527,4 +636,15 @@ pub const SendResult = struct {
         if (self.event_id) |value| allocator.free(value);
         if (self.transaction_id) |value| allocator.free(value);
     }
+};
+
+pub const MatrixRecoveryKeyTransferSummary = struct {
+    format_version: u32,
+    has_olm_account: bool,
+    olm_session_count: u32,
+    pending_olm_session_count: u32,
+    megolm_inbound_count: u32,
+    megolm_outbound_count: u32,
+    device_key_count: u32,
+    trust_payloads_present: bool,
 };

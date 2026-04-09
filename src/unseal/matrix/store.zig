@@ -14,6 +14,7 @@ const BUSY_TIMEOUT_MS: c_int = 5000;
 const log = std.log.scoped(.matrix_store);
 const MAX_SYNC_FAILURE_ERROR_NAME_BYTES = 64;
 const MAX_SYNC_FAILURE_ERROR_MESSAGE_BYTES = 256;
+const MAX_RECOVERY_REASON_BYTES = 128;
 const SYNC_TOKEN_KEY = "next_batch";
 const LAST_SYNC_SUCCESS_AT_KEY = "last_sync_success_at";
 const LAST_SYNC_FAILURE_AT_KEY = "last_sync_failure_at";
@@ -21,6 +22,11 @@ const LAST_SYNC_FAILURE_ERROR_NAME_KEY = "last_sync_failure_error_name";
 const LAST_SYNC_FAILURE_ERROR_MESSAGE_KEY = "last_sync_failure_error_message";
 const SYNC_FAILURE_COUNT_KEY = "sync_failure_count";
 const SYNC_TOKEN_PERSISTED_AT_KEY = "next_batch_persisted_at_ms";
+const RUNTIME_LAST_RECOVERY_AT_MS_KEY = "runtime_last_recovery_at_ms";
+const RUNTIME_RECOVERY_NEEDED_KEY = "runtime_recovery_needed";
+const RUNTIME_RECOVERY_REASON_KEY = "runtime_recovery_reason";
+const RUNTIME_STARTUP_AT_MS_KEY = "runtime_startup_at_ms";
+const RUNTIME_CONTINUITY_GENERATION_KEY = "runtime_continuity_generation";
 const PROFILE_HOMESERVER_KEY = "profile_homeserver";
 const PROFILE_USER_ID_KEY = "profile_user_id";
 const PROFILE_DEVICE_ID_KEY = "profile_device_id";
@@ -28,6 +34,8 @@ const VERIFICATION_LAST_METHOD_KEY = "verification_last_method";
 const VERIFICATION_LAST_VERIFIED_AT_MS_KEY = "verification_last_verified_at_ms";
 const VERIFICATION_SSSS_DEFAULT_KEY_PRESENT_KEY = "verification_ssss_default_key_present";
 const VERIFICATION_RECOVERY_KEY_PATH_AVAILABLE_KEY = "verification_recovery_key_path_available";
+const RECOVERY_BUNDLE_FORMAT = "nullclaw.matrix.recovery-keys";
+const RECOVERY_BUNDLE_VERSION: u32 = 1;
 const DEVICE_KEY_REFRESH_FAILURE_AT_MS_KEY = "device_key_refresh_failure_at_ms";
 const DEVICE_KEY_REFRESH_FAILURE_USER_ID_KEY = "device_key_refresh_failure_user_id";
 const DEVICE_KEY_REFRESH_FAILURE_ERROR_NAME_KEY = "device_key_refresh_failure_error_name";
@@ -35,9 +43,30 @@ const DEVICE_KEY_REFRESH_FAILURE_ERROR_MESSAGE_KEY = "device_key_refresh_failure
 const ROOM_KEY_LAST_IMPORT_AT_MS_KEY = "room_key_last_import_at_ms";
 const ROOM_KEY_LAST_REQUEST_AT_MS_KEY = "room_key_last_request_at_ms";
 const ROOM_KEY_LAST_WITHHELD_AT_MS_KEY = "room_key_last_withheld_at_ms";
+const ROOM_KEY_REPAIR_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const ROOM_KEY_REPAIR_REQUEST_RETRY_MS: i64 = 15 * 60 * 1000;
 const TO_DEVICE_REPLAY_KEY_CONTEXT = "nullclaw.matrix.to_device_replay_key.v1";
 const TO_DEVICE_SYNTHETIC_TXN_PREFIX = "__txn__:";
 const TO_DEVICE_SYNTHETIC_NOSYNC_PREFIX = "__nosync__:";
+const DIRECT_MESSAGE_ROUTE_EXISTING = "existing";
+const DIRECT_MESSAGE_ROUTE_CREATED = "created";
+const ROOM_LIFECYCLE_JOIN = "join";
+const ROOM_LIFECYCLE_INVITE = "invite";
+const ROOM_LIFECYCLE_LEAVE = "leave";
+
+fn normalizeDirectMessageRouteResolution(resolution: []const u8) []const u8 {
+    return if (std.mem.eql(u8, resolution, DIRECT_MESSAGE_ROUTE_CREATED))
+        DIRECT_MESSAGE_ROUTE_CREATED
+    else
+        DIRECT_MESSAGE_ROUTE_EXISTING;
+}
+
+fn normalizeRoomLifecycleState(lifecycle_state: []const u8) []const u8 {
+    if (std.mem.eql(u8, lifecycle_state, ROOM_LIFECYCLE_JOIN)) return ROOM_LIFECYCLE_JOIN;
+    if (std.mem.eql(u8, lifecycle_state, ROOM_LIFECYCLE_INVITE)) return ROOM_LIFECYCLE_INVITE;
+    if (std.mem.eql(u8, lifecycle_state, ROOM_LIFECYCLE_LEAVE)) return ROOM_LIFECYCLE_LEAVE;
+    return ROOM_LIFECYCLE_JOIN;
+}
 
 // Row result types — all fields are owned by the caller; call deinit(allocator).
 pub const OlmAccountRow = struct {
@@ -97,6 +126,16 @@ pub const DeviceKeyRow = struct {
         allocator.free(self.keys_json);
     }
 };
+pub const RecoveryKeyBundleSummary = struct {
+    format_version: u32,
+    has_olm_account: bool,
+    olm_session_count: u32,
+    pending_olm_session_count: u32,
+    megolm_inbound_count: u32,
+    megolm_outbound_count: u32,
+    device_key_count: u32,
+    trust_payloads_present: bool,
+};
 pub const UserDeviceKeyRow = struct {
     device_id: []u8,
     identity_key: []u8,
@@ -121,6 +160,14 @@ pub const VerificationMarkers = struct {
         if (self.last_verified_method) |value| allocator.free(value);
     }
 };
+pub const RecoveryModeMarkers = struct {
+    recovery_needed: bool,
+    recovery_reason: ?[]u8,
+
+    pub fn deinit(self: RecoveryModeMarkers, allocator: std.mem.Allocator) void {
+        if (self.recovery_reason) |value| allocator.free(value);
+    }
+};
 pub const DeviceKeyRefreshFailureMarkers = struct {
     last_failed_at_ms: ?i64,
     user_id: ?[]u8,
@@ -138,6 +185,107 @@ pub const RoomKeyActivityMarkers = struct {
     last_request_at_ms: ?i64,
     last_withheld_at_ms: ?i64,
 };
+const RecoveryKeyOlmAccountJson = struct {
+    pickle: []const u8,
+    identity_key: []const u8,
+    signing_key: []const u8,
+};
+const RecoveryKeyOlmSessionJson = struct {
+    session_id: []const u8,
+    sender_key: []const u8,
+    pickle: []const u8,
+};
+const RecoveryKeyMegolmInboundJson = struct {
+    session_id: []const u8,
+    room_id: []const u8,
+    sender_key: []const u8,
+    signing_key: []const u8,
+    pickle: []const u8,
+    first_known_index: u32 = 0,
+    is_a2d: bool,
+};
+const RecoveryKeyMegolmOutboundJson = struct {
+    room_id: []const u8,
+    session_id: []const u8,
+    pickle: []const u8,
+    message_index: u32,
+    created_at: i64,
+    is_a2d: bool,
+    rotation_messages: u32,
+    rotation_ms: i64,
+};
+const RecoveryKeyDeviceJson = struct {
+    user_id: []const u8,
+    device_id: []const u8,
+    identity_key: []const u8,
+    signing_key: []const u8,
+    keys_json: []const u8,
+    verified: bool,
+};
+const RecoveryKeyVerificationJson = struct {
+    last_verified_method: ?[]const u8,
+    last_verified_at_ms: ?i64,
+    ssss_default_key_present: bool,
+    recovery_key_path_available: bool,
+};
+const RecoveryKeyOlmJson = struct {
+    account: RecoveryKeyOlmAccountJson,
+    sessions: []RecoveryKeyOlmSessionJson,
+    pending_sessions: []RecoveryKeyOlmSessionJson,
+};
+const RecoveryKeyMegolmJson = struct {
+    inbound_sessions: []RecoveryKeyMegolmInboundJson,
+    outbound_sessions: []RecoveryKeyMegolmOutboundJson,
+};
+const RecoveryKeyTrustJson = struct {
+    device_keys: []RecoveryKeyDeviceJson,
+    verification: RecoveryKeyVerificationJson,
+};
+const RecoveryKeyBundleJson = struct {
+    format: []const u8,
+    version: u32,
+    olm: RecoveryKeyOlmJson,
+    megolm: RecoveryKeyMegolmJson,
+    trust: RecoveryKeyTrustJson,
+};
+pub const RoomEventRepairRow = struct {
+    event_id: []u8,
+    room_id: []u8,
+    sender: []u8,
+    sender_key: []u8,
+    session_id: []u8,
+
+    pub fn deinit(self: RoomEventRepairRow, allocator: std.mem.Allocator) void {
+        allocator.free(self.event_id);
+        allocator.free(self.room_id);
+        allocator.free(self.sender);
+        allocator.free(self.sender_key);
+        allocator.free(self.session_id);
+    }
+};
+pub const RoomEventRepairRetryRow = struct {
+    event_id: []u8,
+    room_id: []u8,
+    sender: []u8,
+    content_json: []u8,
+
+    pub fn deinit(self: RoomEventRepairRetryRow, allocator: std.mem.Allocator) void {
+        allocator.free(self.event_id);
+        allocator.free(self.room_id);
+        allocator.free(self.sender);
+        allocator.free(self.content_json);
+    }
+};
+pub const DirectMessageRouteRow = struct {
+    room_id: []u8,
+    resolution: []u8,
+    last_confirmed_at_ms: i64,
+
+    pub fn deinit(self: DirectMessageRouteRow, allocator: std.mem.Allocator) void {
+        allocator.free(self.room_id);
+        allocator.free(self.resolution);
+    }
+};
 pub const VerificationSuccess = struct {
     last_verified_method: []const u8,
     last_verified_at_ms: i64,
@@ -146,10 +294,12 @@ pub const VerificationSuccess = struct {
 };
 pub const RoomRow = struct {
     room_id: []u8,
+    lifecycle_state: []u8,
     name: ?[]u8,
     encryption_algorithm: ?[]u8,
     pub fn deinit(self: RoomRow, allocator: std.mem.Allocator) void {
         allocator.free(self.room_id);
+        allocator.free(self.lifecycle_state);
         if (self.name) |n| allocator.free(n);
         if (self.encryption_algorithm) |e| allocator.free(e);
     }
@@ -241,6 +391,24 @@ pub const SyncStatusRow = struct {
     }
 };
 
+pub const RuntimeConfidenceSnapshot = struct {
+    sync_token_snapshot: ?[]u8,
+    last_successful_sync_at_ms: ?i64,
+    last_sync_failure_at_ms: ?i64,
+    last_sync_failure_error_name: ?[]u8,
+    last_sync_failure_error_message: ?[]u8,
+    consecutive_sync_failures: u32,
+    last_recovery_at_ms: ?i64,
+    daemon_start_at_ms: ?i64,
+    continuity_generation: ?i64,
+
+    pub fn deinit(self: RuntimeConfidenceSnapshot, allocator: std.mem.Allocator) void {
+        if (self.sync_token_snapshot) |value| allocator.free(value);
+        if (self.last_sync_failure_error_name) |value| allocator.free(value);
+        if (self.last_sync_failure_error_message) |value| allocator.free(value);
+    }
+};
+
 fn bindText(stmt: ?*c.sqlite3_stmt, idx: c_int, val: []const u8) !void {
     const rc = c.sqlite3_bind_text(stmt, idx, val.ptr, @intCast(val.len), SQLITE_STATIC);
     if (rc != c.SQLITE_OK) return error.BindFailed;
@@ -267,6 +435,26 @@ fn bindInt64OrNull(stmt: ?*c.sqlite3_stmt, idx: c_int, val: ?i64) !void {
     } else {
         const rc = c.sqlite3_bind_null(stmt, idx);
         if (rc != c.SQLITE_OK) return error.BindFailed;
+    }
+}
+
+fn writeJsonString(writer: anytype, value: []const u8) !void {
+    try writer.print("{f}", .{std.json.fmt(value, .{})});
+}
+
+fn writeJsonOptionalString(writer: anytype, value: ?[]const u8) !void {
+    if (value) |string| {
+        try writeJsonString(writer, string);
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
+fn writeJsonOptionalI64(writer: anytype, value: ?i64) !void {
+    if (value) |number| {
+        try writer.print("{d}", .{number});
+    } else {
+        try writer.writeAll("null");
     }
 }
 
@@ -339,8 +527,11 @@ fn buildToDeviceReplayKey(
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     hasher.final(&digest);
     const hex = std.fmt.bytesToHex(digest, .lower);
-    const prefix = if (transaction_id) |value| value.len != 0
-        TO_DEVICE_SYNTHETIC_TXN_PREFIX
+    const prefix = if (transaction_id) |value|
+        if (value.len != 0)
+            TO_DEVICE_SYNTHETIC_TXN_PREFIX
+        else
+            TO_DEVICE_SYNTHETIC_NOSYNC_PREFIX
     else
         TO_DEVICE_SYNTHETIC_NOSYNC_PREFIX;
     const key = try std.fmt.bufPrint(buffer, "{s}{s}", .{ prefix, hex[0..] });
@@ -507,6 +698,7 @@ pub const MatrixStore = struct {
             \\);
             \\CREATE TABLE IF NOT EXISTS rooms (
             \\  room_id              TEXT PRIMARY KEY,
+            \\  lifecycle_state      TEXT    NOT NULL DEFAULT 'join',
             \\  name                 TEXT,
             \\  encryption_algorithm TEXT,
             \\  joined_at            INTEGER
@@ -517,6 +709,14 @@ pub const MatrixStore = struct {
             \\  membership   TEXT NOT NULL,
             \\  display_name TEXT,
             \\  PRIMARY KEY (room_id, user_id)
+            \\);
+            \\CREATE TABLE IF NOT EXISTS direct_message_routes (
+            \\  sender_user_id       TEXT NOT NULL,
+            \\  target_user_id       TEXT NOT NULL,
+            \\  room_id              TEXT NOT NULL,
+            \\  resolution           TEXT NOT NULL,
+            \\  last_confirmed_at_ms INTEGER NOT NULL,
+            \\  PRIMARY KEY (sender_user_id, target_user_id)
             \\);
             \\CREATE TABLE IF NOT EXISTS room_state (
             \\  room_id      TEXT NOT NULL,
@@ -537,6 +737,19 @@ pub const MatrixStore = struct {
             \\  origin_server_ts INTEGER NOT NULL
             \\);
             \\CREATE INDEX IF NOT EXISTS idx_room_events_room_ts ON room_events (room_id, origin_server_ts);
+            \\CREATE TABLE IF NOT EXISTS room_key_repairs (
+            \\  event_id                   TEXT PRIMARY KEY,
+            \\  room_id                    TEXT    NOT NULL,
+            \\  sender                     TEXT    NOT NULL,
+            \\  sender_key                 TEXT    NOT NULL,
+            \\  session_id                 TEXT    NOT NULL,
+            \\  repair_state               TEXT    NOT NULL,
+            \\  staged_at_ms               INTEGER NOT NULL,
+            \\  requested_at_ms            INTEGER,
+            \\  key_material_received_at_ms INTEGER
+            \\);
+            \\CREATE INDEX IF NOT EXISTS idx_room_key_repairs_state_staged ON room_key_repairs (repair_state, staged_at_ms);
+            \\CREATE INDEX IF NOT EXISTS idx_room_key_repairs_session ON room_key_repairs (sender_key, session_id, repair_state);
             \\-- to_device_events is a sync-batch-scoped dispatch journal for replay suppression.
             \\CREATE TABLE IF NOT EXISTS to_device_events (
             \\  id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -573,6 +786,9 @@ pub const MatrixStore = struct {
         if (!try self.tableHasColumn("to_device_events", "transaction_id")) {
             try execSql(self.db, "ALTER TABLE to_device_events ADD COLUMN transaction_id TEXT");
         }
+        if (!try self.tableHasColumn("rooms", "lifecycle_state")) {
+            try execSql(self.db, "ALTER TABLE rooms ADD COLUMN lifecycle_state TEXT NOT NULL DEFAULT 'join'");
+        }
         const has_unique_index = try self.tableHasIndex("idx_to_device_events_sync_batch_index");
         if (try self.toDeviceEventsNeedsMigration()) {
             try self.migrateToDeviceEvents();
@@ -596,19 +812,19 @@ pub const MatrixStore = struct {
         return error.StepFailed;
     }
 
-fn queryHasRow(self: *MatrixStore, sql: []const u8) !bool {
+fn queryHasRow(self: *MatrixStore, sql: [*:0]const u8) !bool {
     var stmt: ?*c.sqlite3_stmt = null;
     const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
     if (rc != c.SQLITE_OK) return error.PrepareFailed;
     defer _ = c.sqlite3_finalize(stmt);
 
-        const step_rc = c.sqlite3_step(stmt);
-        if (step_rc == c.SQLITE_ROW) return true;
+    const step_rc = c.sqlite3_step(stmt);
+    if (step_rc == c.SQLITE_ROW) return true;
     if (step_rc == c.SQLITE_DONE) return false;
     return error.StepFailed;
 }
 
-fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
+fn queryCount(self: *MatrixStore, sql: [*:0]const u8) !u32 {
     var stmt: ?*c.sqlite3_stmt = null;
     const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
     if (rc != c.SQLITE_OK) return error.PrepareFailed;
@@ -887,6 +1103,30 @@ fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
         };
     }
 
+    pub fn loadRuntimeConfidenceMarkers(self: *MatrixStore, allocator: std.mem.Allocator) !RuntimeConfidenceSnapshot {
+        var sync_status = try self.getSyncStatus(allocator);
+        errdefer sync_status.deinit(allocator);
+
+        var sync_health = try self.loadSyncHealth(allocator);
+        errdefer sync_health.deinit(allocator);
+
+        const snapshot = RuntimeConfidenceSnapshot{
+            .sync_token_snapshot = sync_status.sync_token,
+            .last_successful_sync_at_ms = sync_health.last_success_at,
+            .last_sync_failure_at_ms = sync_health.last_failure_at,
+            .last_sync_failure_error_name = sync_health.failure_error_name,
+            .last_sync_failure_error_message = sync_health.failure_error_message,
+            .consecutive_sync_failures = sync_health.consecutive_failures,
+            .last_recovery_at_ms = try self.getSyncStateInt(RUNTIME_LAST_RECOVERY_AT_MS_KEY),
+            .daemon_start_at_ms = try self.getSyncStateInt(RUNTIME_STARTUP_AT_MS_KEY),
+            .continuity_generation = try self.getSyncStateInt(RUNTIME_CONTINUITY_GENERATION_KEY),
+        };
+        sync_status.sync_token = null;
+        sync_health.failure_error_name = null;
+        sync_health.failure_error_message = null;
+        return snapshot;
+    }
+
     pub fn loadProfileScope(self: *MatrixStore, allocator: std.mem.Allocator) !?ProfileScope {
         const homeserver = try self.getSyncStateText(allocator, PROFILE_HOMESERVER_KEY);
         errdefer if (homeserver) |value| allocator.free(value);
@@ -932,12 +1172,56 @@ fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
         committed = true;
     }
 
-    pub fn recordSyncSuccess(self: *MatrixStore) !void {
+    pub fn recordRuntimeStartup(self: *MatrixStore) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        const current_generation = (try self.getSyncStateInt(RUNTIME_CONTINUITY_GENERATION_KEY)) orelse 0;
+        const next_generation = current_generation + 1;
+
+        try self.setSyncStateInt(RUNTIME_CONTINUITY_GENERATION_KEY, next_generation);
+        try self.setSyncStateInt(RUNTIME_STARTUP_AT_MS_KEY, std.time.milliTimestamp());
+
+        try execSql(self.db, "COMMIT");
+        committed = true;
+    }
+
+    fn ensureRuntimeConfidenceContextAt(self: *MatrixStore, marker_at_ms: i64) !void {
+        // One-shot sync paths seed startup/continuity the first time sync confidence is recorded.
+        if ((try self.getSyncStateInt(RUNTIME_STARTUP_AT_MS_KEY)) == null) {
+            try self.setSyncStateInt(RUNTIME_STARTUP_AT_MS_KEY, marker_at_ms);
+        }
+        if ((try self.getSyncStateInt(RUNTIME_CONTINUITY_GENERATION_KEY)) == null) {
+            try self.setSyncStateInt(RUNTIME_CONTINUITY_GENERATION_KEY, 1);
+        }
+    }
+
+    pub fn recordSuccessfulSyncAt(
+        self: *MatrixStore,
+        token: []const u8,
+        sync_at_ms: i64,
+    ) !void {
         try execSql(self.db, "BEGIN IMMEDIATE");
         var needs_rollback = true;
         defer if (needs_rollback) execSql(self.db, "ROLLBACK") catch {};
 
-        try self.setSyncStateInt(LAST_SYNC_SUCCESS_AT_KEY, std.time.milliTimestamp());
+        try self.ensureRuntimeConfidenceContextAt(sync_at_ms);
+
+        var timestamp_buf: [32]u8 = undefined;
+        const persisted_at = try std.fmt.bufPrint(&timestamp_buf, "{d}", .{sync_at_ms});
+        const current_failures = (try self.getSyncStateInt(SYNC_FAILURE_COUNT_KEY)) orelse 0;
+        const had_failure = current_failures > 0 or (try self.getSyncStateInt(LAST_SYNC_FAILURE_AT_KEY)) != null;
+        try setSyncStateValue(self, SYNC_TOKEN_KEY, token);
+        try setSyncStateValue(self, SYNC_TOKEN_PERSISTED_AT_KEY, persisted_at);
+        try self.setSyncStateInt(LAST_SYNC_SUCCESS_AT_KEY, sync_at_ms);
+        if (had_failure) {
+            try self.setSyncStateInt(RUNTIME_LAST_RECOVERY_AT_MS_KEY, sync_at_ms);
+        }
         try self.deleteSyncStateKey(LAST_SYNC_FAILURE_AT_KEY);
         try self.deleteSyncStateKey(LAST_SYNC_FAILURE_ERROR_NAME_KEY);
         try self.deleteSyncStateKey(LAST_SYNC_FAILURE_ERROR_MESSAGE_KEY);
@@ -945,6 +1229,40 @@ fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
 
         try execSql(self.db, "COMMIT");
         needs_rollback = false;
+    }
+
+    fn recordSyncSuccessMarkersAt(self: *MatrixStore, sync_at_ms: i64) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var needs_rollback = true;
+        defer if (needs_rollback) execSql(self.db, "ROLLBACK") catch {};
+
+        try self.ensureRuntimeConfidenceContextAt(sync_at_ms);
+
+        const current_failures = (try self.getSyncStateInt(SYNC_FAILURE_COUNT_KEY)) orelse 0;
+        const had_failure = current_failures > 0 or (try self.getSyncStateInt(LAST_SYNC_FAILURE_AT_KEY)) != null;
+        if (had_failure) {
+            try self.setSyncStateInt(RUNTIME_LAST_RECOVERY_AT_MS_KEY, sync_at_ms);
+        }
+
+        try self.setSyncStateInt(LAST_SYNC_SUCCESS_AT_KEY, sync_at_ms);
+        try self.deleteSyncStateKey(LAST_SYNC_FAILURE_AT_KEY);
+        try self.deleteSyncStateKey(LAST_SYNC_FAILURE_ERROR_NAME_KEY);
+        try self.deleteSyncStateKey(LAST_SYNC_FAILURE_ERROR_MESSAGE_KEY);
+        try self.setSyncStateInt(SYNC_FAILURE_COUNT_KEY, 0);
+
+        try execSql(self.db, "COMMIT");
+        needs_rollback = false;
+    }
+
+    pub fn recordSyncSuccess(self: *MatrixStore) !void {
+        const now_ms = std.time.milliTimestamp();
+        const current_token = try self.getSyncToken(self.allocator);
+        if (current_token) |token| {
+            defer self.allocator.free(token);
+            try self.recordSuccessfulSyncAt(token, now_ms);
+            return;
+        }
+        try self.recordSyncSuccessMarkersAt(now_ms);
     }
 
     pub fn recordSyncFailure(
@@ -956,12 +1274,14 @@ fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
         var needs_rollback = true;
         defer if (needs_rollback) execSql(self.db, "ROLLBACK") catch {};
 
+        const now_ms = std.time.milliTimestamp();
+        try self.ensureRuntimeConfidenceContextAt(now_ms);
         const current_failures = (try self.getSyncStateInt(SYNC_FAILURE_COUNT_KEY)) orelse 0;
         const next_failures = current_failures + 1;
         const stored_error_name = error_name[0..@min(error_name.len, MAX_SYNC_FAILURE_ERROR_NAME_BYTES)];
         const stored_error_message = error_message[0..@min(error_message.len, MAX_SYNC_FAILURE_ERROR_MESSAGE_BYTES)];
 
-        try self.setSyncStateInt(LAST_SYNC_FAILURE_AT_KEY, std.time.milliTimestamp());
+        try self.setSyncStateInt(LAST_SYNC_FAILURE_AT_KEY, now_ms);
         try self.setSyncStateText(LAST_SYNC_FAILURE_ERROR_NAME_KEY, stored_error_name);
         try self.setSyncStateText(LAST_SYNC_FAILURE_ERROR_MESSAGE_KEY, stored_error_message);
         try self.setSyncStateInt(SYNC_FAILURE_COUNT_KEY, @as(i64, @intCast(next_failures)));
@@ -976,20 +1296,38 @@ fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
         name: ?[]const u8,
         encryption_algorithm: ?[]const u8,
     ) !void {
+        try self.upsertRoomLifecycle(room_id, ROOM_LIFECYCLE_JOIN, name, encryption_algorithm);
+    }
+
+    pub fn upsertRoomLifecycle(
+        self: *MatrixStore,
+        room_id: []const u8,
+        lifecycle_state: []const u8,
+        name: ?[]const u8,
+        encryption_algorithm: ?[]const u8,
+    ) !void {
+        const normalized_lifecycle_state = normalizeRoomLifecycleState(lifecycle_state);
+        const joined_at: ?i64 = if (std.mem.eql(u8, normalized_lifecycle_state, ROOM_LIFECYCLE_JOIN))
+            std.time.milliTimestamp()
+        else
+            null;
         const sql =
-            "INSERT INTO rooms (room_id, name, encryption_algorithm, joined_at) " ++
-            "VALUES (?1, ?2, ?3, ?4) " ++
+            "INSERT INTO rooms (room_id, lifecycle_state, name, encryption_algorithm, joined_at) " ++
+            "VALUES (?1, ?2, ?3, ?4, ?5) " ++
             "ON CONFLICT(room_id) DO UPDATE SET " ++
+            "lifecycle_state = excluded.lifecycle_state, " ++
             "name = COALESCE(excluded.name, rooms.name), " ++
-            "encryption_algorithm = COALESCE(excluded.encryption_algorithm, rooms.encryption_algorithm)";
+            "encryption_algorithm = COALESCE(excluded.encryption_algorithm, rooms.encryption_algorithm), " ++
+            "joined_at = CASE WHEN excluded.lifecycle_state = 'join' THEN excluded.joined_at ELSE rooms.joined_at END";
         var stmt: ?*c.sqlite3_stmt = null;
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
         try bindText(stmt, 1, room_id);
-        try bindTextOrNull(stmt, 2, name);
-        try bindTextOrNull(stmt, 3, encryption_algorithm);
-        try bindInt64(stmt, 4, std.time.milliTimestamp());
+        try bindText(stmt, 2, normalized_lifecycle_state);
+        try bindTextOrNull(stmt, 3, name);
+        try bindTextOrNull(stmt, 4, encryption_algorithm);
+        try bindInt64OrNull(stmt, 5, joined_at);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -1021,6 +1359,256 @@ fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
         try bindInt64(stmt, 7, ts);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn recordRoomEventRepairCandidate(
+        self: *MatrixStore,
+        event_id: []const u8,
+        room_id: []const u8,
+        sender: []const u8,
+        sender_key: []const u8,
+        session_id: []const u8,
+    ) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        const now_ms = std.time.milliTimestamp();
+        const cutoff_ms = if (now_ms > ROOM_KEY_REPAIR_RETENTION_MS) now_ms - ROOM_KEY_REPAIR_RETENTION_MS else 0;
+        try self.pruneStaleRoomEventRepairs(cutoff_ms);
+
+        const sql =
+            "INSERT OR IGNORE INTO room_key_repairs " ++
+            "(event_id, room_id, sender, sender_key, session_id, repair_state, staged_at_ms) " ++
+            "VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, event_id);
+        try bindText(stmt, 2, room_id);
+        try bindText(stmt, 3, sender);
+        try bindText(stmt, 4, sender_key);
+        try bindText(stmt, 5, session_id);
+        try bindInt64(stmt, 6, now_ms);
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_DONE) return error.StepFailed;
+
+        try execSql(self.db, "COMMIT");
+        committed = true;
+    }
+
+    fn pruneStaleRoomEventRepairs(self: *MatrixStore, cutoff_ms: i64) !void {
+        const sql = "DELETE FROM room_key_repairs WHERE staged_at_ms < ?1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindInt64(stmt, 1, cutoff_ms);
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn reserveNextRoomEventRepairRequest(
+        self: *MatrixStore,
+        allocator: std.mem.Allocator,
+    ) !?RoomEventRepairRow {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        const now_ms = std.time.milliTimestamp();
+        const retry_cutoff_ms = if (now_ms > ROOM_KEY_REPAIR_REQUEST_RETRY_MS) now_ms - ROOM_KEY_REPAIR_REQUEST_RETRY_MS else 0;
+
+        const select_sql =
+            "SELECT event_id, room_id, sender, sender_key, session_id " ++
+            "FROM room_key_repairs " ++
+            "WHERE repair_state = 'pending' OR (repair_state = 'requested' AND (requested_at_ms IS NULL OR requested_at_ms <= ?1)) " ++
+            "ORDER BY CASE repair_state WHEN 'pending' THEN 0 ELSE 1 END, staged_at_ms ASC, event_id ASC " ++
+            "LIMIT 1";
+        var select_stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, select_sql, -1, &select_stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(select_stmt);
+        try bindInt64(select_stmt, 1, retry_cutoff_ms);
+
+        rc = c.sqlite3_step(select_stmt);
+        if (rc == c.SQLITE_DONE) {
+            try execSql(self.db, "COMMIT");
+            committed = true;
+            return null;
+        }
+        if (rc != c.SQLITE_ROW) return error.StepFailed;
+
+        const event_id_ptr = c.sqlite3_column_text(select_stmt, 0);
+        const event_id_len: usize = @intCast(c.sqlite3_column_bytes(select_stmt, 0));
+        const event_id = try allocator.dupe(u8, event_id_ptr[0..event_id_len]);
+        errdefer allocator.free(event_id);
+        const room_id_ptr = c.sqlite3_column_text(select_stmt, 1);
+        const room_id_len: usize = @intCast(c.sqlite3_column_bytes(select_stmt, 1));
+        const room_id = try allocator.dupe(u8, room_id_ptr[0..room_id_len]);
+        errdefer allocator.free(room_id);
+        const sender_ptr = c.sqlite3_column_text(select_stmt, 2);
+        const sender_len: usize = @intCast(c.sqlite3_column_bytes(select_stmt, 2));
+        const sender = try allocator.dupe(u8, sender_ptr[0..sender_len]);
+        errdefer allocator.free(sender);
+        const sender_key_ptr = c.sqlite3_column_text(select_stmt, 3);
+        const sender_key_len: usize = @intCast(c.sqlite3_column_bytes(select_stmt, 3));
+        const sender_key = try allocator.dupe(u8, sender_key_ptr[0..sender_key_len]);
+        errdefer allocator.free(sender_key);
+        const session_id_ptr = c.sqlite3_column_text(select_stmt, 4);
+        const session_id_len: usize = @intCast(c.sqlite3_column_bytes(select_stmt, 4));
+        const session_id = try allocator.dupe(u8, session_id_ptr[0..session_id_len]);
+        errdefer allocator.free(session_id);
+
+        const update_sql =
+            "UPDATE room_key_repairs SET repair_state = 'requested', requested_at_ms = ?2 " ++
+            "WHERE event_id = ?1";
+        var update_stmt: ?*c.sqlite3_stmt = null;
+        rc = c.sqlite3_prepare_v2(self.db, update_sql, -1, &update_stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(update_stmt);
+        try bindText(update_stmt, 1, event_id);
+        try bindInt64(update_stmt, 2, now_ms);
+        rc = c.sqlite3_step(update_stmt);
+        if (rc != c.SQLITE_DONE) return error.StepFailed;
+
+        try execSql(self.db, "COMMIT");
+        committed = true;
+
+        return .{
+            .event_id = event_id,
+            .room_id = room_id,
+            .sender = sender,
+            .sender_key = sender_key,
+            .session_id = session_id,
+        };
+    }
+
+    pub fn requeueRoomEventRepairRequest(self: *MatrixStore, event_id: []const u8) !void {
+        const sql = "UPDATE room_key_repairs SET repair_state = 'pending', requested_at_ms = NULL, key_material_received_at_ms = NULL WHERE event_id = ?1 AND repair_state = 'requested'";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, event_id);
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn markRoomKeyMaterialAvailable(self: *MatrixStore, sender_key: []const u8, session_id: []const u8) !void {
+        const sql =
+            "UPDATE room_key_repairs SET repair_state = 'ready', key_material_received_at_ms = ?3 " ++
+            "WHERE sender_key = ?1 AND session_id = ?2 AND repair_state != 'ready'";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, sender_key);
+        try bindText(stmt, 2, session_id);
+        try bindInt64(stmt, 3, std.time.milliTimestamp());
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn listRoomEventRepairRetries(
+        self: *MatrixStore,
+        allocator: std.mem.Allocator,
+        sender_key: []const u8,
+        session_id: []const u8,
+    ) ![]RoomEventRepairRetryRow {
+        const sql =
+            "SELECT r.event_id, r.room_id, r.sender, r.content_json " ++
+            "FROM room_events r " ++
+            "INNER JOIN room_key_repairs q ON q.event_id = r.event_id " ++
+            "WHERE q.sender_key = ?1 AND q.session_id = ?2 AND q.repair_state = 'ready' " ++
+            "ORDER BY q.staged_at_ms ASC, r.origin_server_ts ASC, r.rowid ASC";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, sender_key);
+        try bindText(stmt, 2, session_id);
+
+        var rows: std.ArrayListUnmanaged(RoomEventRepairRetryRow) = .empty;
+        errdefer {
+            for (rows.items) |*row| row.deinit(allocator);
+            rows.deinit(allocator);
+        }
+
+        while (true) {
+            const step_rc = c.sqlite3_step(stmt);
+            if (step_rc == c.SQLITE_DONE) break;
+            if (step_rc != c.SQLITE_ROW) return error.StepFailed;
+
+            const event_id_ptr = c.sqlite3_column_text(stmt, 0);
+            const event_id_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+            const event_id = try allocator.dupe(u8, event_id_ptr[0..event_id_len]);
+            errdefer allocator.free(event_id);
+
+            const room_id_ptr = c.sqlite3_column_text(stmt, 1);
+            const room_id_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+            const room_id = try allocator.dupe(u8, room_id_ptr[0..room_id_len]);
+            errdefer allocator.free(room_id);
+
+            const sender_ptr = c.sqlite3_column_text(stmt, 2);
+            const sender_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
+            const sender = try allocator.dupe(u8, sender_ptr[0..sender_len]);
+            errdefer allocator.free(sender);
+
+            const content_ptr = c.sqlite3_column_text(stmt, 3);
+            const content_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 3));
+            const content_json = try allocator.dupe(u8, content_ptr[0..content_len]);
+            errdefer allocator.free(content_json);
+
+            try rows.append(allocator, .{
+                .event_id = event_id,
+                .room_id = room_id,
+                .sender = sender,
+                .content_json = content_json,
+            });
+        }
+        return try rows.toOwnedSlice(allocator);
+    }
+
+    pub fn markRoomEventRepaired(self: *MatrixStore, event_id: []const u8, decrypted_json: []const u8) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        const update_room_sql = "UPDATE room_events SET decrypted_json = ?2 WHERE event_id = ?1";
+        var room_stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, update_room_sql, -1, &room_stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(room_stmt);
+        try bindText(room_stmt, 1, event_id);
+        try bindText(room_stmt, 2, decrypted_json);
+        rc = c.sqlite3_step(room_stmt);
+        if (rc != c.SQLITE_DONE) return error.StepFailed;
+
+        const delete_repair_sql = "DELETE FROM room_key_repairs WHERE event_id = ?1";
+        var repair_stmt: ?*c.sqlite3_stmt = null;
+        rc = c.sqlite3_prepare_v2(self.db, delete_repair_sql, -1, &repair_stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(repair_stmt);
+        try bindText(repair_stmt, 1, event_id);
+        rc = c.sqlite3_step(repair_stmt);
+        if (rc != c.SQLITE_DONE) return error.StepFailed;
+
+        try execSql(self.db, "COMMIT");
+        committed = true;
     }
 
     pub fn insertToDeviceEvent(
@@ -1866,6 +2454,71 @@ fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
         };
     }
 
+    pub fn loadRecoveryModeMarkers(self: *MatrixStore, allocator: std.mem.Allocator) !RecoveryModeMarkers {
+        const recovery_reason = try self.getSyncStateText(allocator, RUNTIME_RECOVERY_REASON_KEY);
+        errdefer if (recovery_reason) |value| allocator.free(value);
+
+        return .{
+            .recovery_needed = ((try self.getSyncStateInt(RUNTIME_RECOVERY_NEEDED_KEY)) orelse 0) != 0,
+            .recovery_reason = recovery_reason,
+        };
+    }
+
+    pub fn reconcileRecoveryModeState(self: *MatrixStore) !void {
+        if (try self.loadOlmAccount(self.allocator)) |row| {
+            row.deinit(self.allocator);
+            return;
+        }
+
+        const markers = try self.loadRecoveryModeMarkers(self.allocator);
+        defer markers.deinit(self.allocator);
+        if (!markers.recovery_needed or markers.recovery_reason == null) {
+            try self.recordRecoveryNeeded("missing olm account");
+        }
+    }
+
+    fn persistRecoveryNeededState(self: *MatrixStore, reason: []const u8) !void {
+        const stored_reason = reason[0..@min(reason.len, MAX_RECOVERY_REASON_BYTES)];
+        try self.setSyncStateInt(RUNTIME_RECOVERY_NEEDED_KEY, 1);
+        try self.setSyncStateText(RUNTIME_RECOVERY_REASON_KEY, stored_reason);
+    }
+
+    fn clearRecoveryNeededState(self: *MatrixStore) !void {
+        try self.deleteSyncStateKey(RUNTIME_RECOVERY_NEEDED_KEY);
+        try self.deleteSyncStateKey(RUNTIME_RECOVERY_REASON_KEY);
+    }
+
+    pub fn recordRecoveryNeeded(self: *MatrixStore, reason: []const u8) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        try self.persistRecoveryNeededState(reason);
+
+        try execSql(self.db, "COMMIT");
+        committed = true;
+    }
+
+    pub fn recordRecoveryRestore(self: *MatrixStore) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        try self.clearRecoveryNeededState();
+        try self.setSyncStateInt(RUNTIME_LAST_RECOVERY_AT_MS_KEY, std.time.milliTimestamp());
+
+        try execSql(self.db, "COMMIT");
+        committed = true;
+    }
+
     pub fn loadDeviceKeyRefreshFailure(self: *MatrixStore, allocator: std.mem.Allocator) !DeviceKeyRefreshFailureMarkers {
         const user_id = try self.getSyncStateText(allocator, DEVICE_KEY_REFRESH_FAILURE_USER_ID_KEY);
         errdefer if (user_id) |value| allocator.free(value);
@@ -1984,6 +2637,398 @@ fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
         committed = true;
     }
 
+    fn clearRecoveryKeyBundleState(self: *MatrixStore) !void {
+        try execSql(self.db, "DELETE FROM olm_account");
+        try execSql(self.db, "DELETE FROM olm_sessions");
+        try execSql(self.db, "DELETE FROM pending_olm_sessions");
+        try execSql(self.db, "DELETE FROM megolm_inbound_sessions");
+        try execSql(self.db, "DELETE FROM megolm_outbound_sessions");
+        try execSql(self.db, "DELETE FROM device_keys");
+        try self.deleteSyncStateKey(VERIFICATION_LAST_METHOD_KEY);
+        try self.deleteSyncStateKey(VERIFICATION_LAST_VERIFIED_AT_MS_KEY);
+        try self.deleteSyncStateKey(VERIFICATION_SSSS_DEFAULT_KEY_PRESENT_KEY);
+        try self.deleteSyncStateKey(VERIFICATION_RECOVERY_KEY_PATH_AVAILABLE_KEY);
+        try self.clearRecoveryNeededState();
+    }
+
+    pub fn writeRecoveryKeyBundleJson(
+        self: *MatrixStore,
+        writer: anytype,
+        allocator: std.mem.Allocator,
+    ) !RecoveryKeyBundleSummary {
+        const account = try self.loadOlmAccount(allocator) orelse return error.MissingRecoveryAccount;
+        defer account.deinit(allocator);
+        const verification = try self.loadVerificationMarkers(allocator);
+        defer verification.deinit(allocator);
+
+        var summary: RecoveryKeyBundleSummary = .{
+            .format_version = RECOVERY_BUNDLE_VERSION,
+            .has_olm_account = true,
+            .olm_session_count = 0,
+            .pending_olm_session_count = 0,
+            .megolm_inbound_count = 0,
+            .megolm_outbound_count = 0,
+            .device_key_count = 0,
+            .trust_payloads_present = true,
+        };
+
+        try writer.writeByte('{');
+        try writer.writeAll("\"format\":");
+        try writeJsonString(writer, RECOVERY_BUNDLE_FORMAT);
+        try writer.writeAll(",\"version\":");
+        try writer.print("{d}", .{RECOVERY_BUNDLE_VERSION});
+        try writer.writeAll(",\"olm\":{");
+        try writer.writeAll("\"account\":{");
+        try writer.writeAll("\"pickle\":");
+        try writeJsonString(writer, account.pickle);
+        try writer.writeAll(",\"identity_key\":");
+        try writeJsonString(writer, account.identity_key);
+        try writer.writeAll(",\"signing_key\":");
+        try writeJsonString(writer, account.signing_key);
+        try writer.writeByte('}');
+        try writer.writeAll(",\"sessions\":[");
+
+        var first_row = true;
+        {
+            const sql =
+                "SELECT session_id, sender_key, pickle FROM olm_sessions " ++
+                "ORDER BY sender_key ASC, session_id ASC";
+            var stmt: ?*c.sqlite3_stmt = null;
+            const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+            if (rc != c.SQLITE_OK) return error.PrepareFailed;
+            defer _ = c.sqlite3_finalize(stmt);
+
+            while (true) {
+                const step_rc = c.sqlite3_step(stmt);
+                if (step_rc == c.SQLITE_DONE) break;
+                if (step_rc != c.SQLITE_ROW) return error.StepFailed;
+
+                if (!first_row) try writer.writeByte(',');
+                first_row = false;
+
+                const session_ptr = c.sqlite3_column_text(stmt, 0);
+                const session_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+                const sender_ptr = c.sqlite3_column_text(stmt, 1);
+                const sender_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+                const pickle_ptr = c.sqlite3_column_text(stmt, 2);
+                const pickle_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
+
+                try writer.writeByte('{');
+                try writer.writeAll("\"session_id\":");
+                try writeJsonString(writer, session_ptr[0..session_len]);
+                try writer.writeAll(",\"sender_key\":");
+                try writeJsonString(writer, sender_ptr[0..sender_len]);
+                try writer.writeAll(",\"pickle\":");
+                try writeJsonString(writer, pickle_ptr[0..pickle_len]);
+                try writer.writeByte('}');
+                summary.olm_session_count += 1;
+            }
+        }
+        try writer.writeByte(']');
+        try writer.writeAll(",\"pending_sessions\":[");
+
+        first_row = true;
+        {
+            const sql =
+                "SELECT session_id, sender_key, pickle FROM pending_olm_sessions " ++
+                "ORDER BY sender_key ASC, session_id ASC";
+            var stmt: ?*c.sqlite3_stmt = null;
+            const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+            if (rc != c.SQLITE_OK) return error.PrepareFailed;
+            defer _ = c.sqlite3_finalize(stmt);
+
+            while (true) {
+                const step_rc = c.sqlite3_step(stmt);
+                if (step_rc == c.SQLITE_DONE) break;
+                if (step_rc != c.SQLITE_ROW) return error.StepFailed;
+
+                if (!first_row) try writer.writeByte(',');
+                first_row = false;
+
+                const session_ptr = c.sqlite3_column_text(stmt, 0);
+                const session_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+                const sender_ptr = c.sqlite3_column_text(stmt, 1);
+                const sender_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+                const pickle_ptr = c.sqlite3_column_text(stmt, 2);
+                const pickle_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
+
+                try writer.writeByte('{');
+                try writer.writeAll("\"session_id\":");
+                try writeJsonString(writer, session_ptr[0..session_len]);
+                try writer.writeAll(",\"sender_key\":");
+                try writeJsonString(writer, sender_ptr[0..sender_len]);
+                try writer.writeAll(",\"pickle\":");
+                try writeJsonString(writer, pickle_ptr[0..pickle_len]);
+                try writer.writeByte('}');
+                summary.pending_olm_session_count += 1;
+            }
+        }
+        try writer.writeByte(']');
+        try writer.writeByte('}');
+        try writer.writeAll(",\"megolm\":{");
+        try writer.writeAll("\"inbound_sessions\":[");
+
+        first_row = true;
+        {
+            const sql =
+                "SELECT session_id, room_id, sender_key, signing_key, pickle, first_known_index, is_a2d FROM megolm_inbound_sessions " ++
+                "ORDER BY session_id ASC";
+            var stmt: ?*c.sqlite3_stmt = null;
+            const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+            if (rc != c.SQLITE_OK) return error.PrepareFailed;
+            defer _ = c.sqlite3_finalize(stmt);
+
+            while (true) {
+                const step_rc = c.sqlite3_step(stmt);
+                if (step_rc == c.SQLITE_DONE) break;
+                if (step_rc != c.SQLITE_ROW) return error.StepFailed;
+
+                if (!first_row) try writer.writeByte(',');
+                first_row = false;
+
+                const session_ptr = c.sqlite3_column_text(stmt, 0);
+                const session_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+                const room_ptr = c.sqlite3_column_text(stmt, 1);
+                const room_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+                const sender_ptr = c.sqlite3_column_text(stmt, 2);
+                const sender_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
+                const signing_ptr = c.sqlite3_column_text(stmt, 3);
+                const signing_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 3));
+                const pickle_ptr = c.sqlite3_column_text(stmt, 4);
+                const pickle_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 4));
+                const first_known_index = c.sqlite3_column_int64(stmt, 5);
+                const is_a2d = c.sqlite3_column_int64(stmt, 6) != 0;
+
+                try writer.writeByte('{');
+                try writer.writeAll("\"session_id\":");
+                try writeJsonString(writer, session_ptr[0..session_len]);
+                try writer.writeAll(",\"room_id\":");
+                try writeJsonString(writer, room_ptr[0..room_len]);
+                try writer.writeAll(",\"sender_key\":");
+                try writeJsonString(writer, sender_ptr[0..sender_len]);
+                try writer.writeAll(",\"signing_key\":");
+                try writeJsonString(writer, signing_ptr[0..signing_len]);
+                try writer.writeAll(",\"pickle\":");
+                try writeJsonString(writer, pickle_ptr[0..pickle_len]);
+                try writer.writeAll(",\"first_known_index\":");
+                try writer.print("{d}", .{first_known_index});
+                try writer.writeAll(",\"is_a2d\":");
+                try writer.print("{}", .{is_a2d});
+                try writer.writeByte('}');
+                summary.megolm_inbound_count += 1;
+            }
+        }
+        try writer.writeByte(']');
+        try writer.writeAll(",\"outbound_sessions\":[");
+
+        first_row = true;
+        {
+            const sql =
+                "SELECT room_id, session_id, pickle, message_index, created_at, is_a2d, rotation_messages, rotation_ms FROM megolm_outbound_sessions " ++
+                "ORDER BY room_id ASC";
+            var stmt: ?*c.sqlite3_stmt = null;
+            const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+            if (rc != c.SQLITE_OK) return error.PrepareFailed;
+            defer _ = c.sqlite3_finalize(stmt);
+
+            while (true) {
+                const step_rc = c.sqlite3_step(stmt);
+                if (step_rc == c.SQLITE_DONE) break;
+                if (step_rc != c.SQLITE_ROW) return error.StepFailed;
+
+                if (!first_row) try writer.writeByte(',');
+                first_row = false;
+
+                const room_ptr = c.sqlite3_column_text(stmt, 0);
+                const room_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+                const session_ptr = c.sqlite3_column_text(stmt, 1);
+                const session_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+                const pickle_ptr = c.sqlite3_column_text(stmt, 2);
+                const pickle_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
+                const message_index = c.sqlite3_column_int64(stmt, 3);
+                const created_at = c.sqlite3_column_int64(stmt, 4);
+                const is_a2d = c.sqlite3_column_int64(stmt, 5) != 0;
+                const rotation_messages = c.sqlite3_column_int64(stmt, 6);
+                const rotation_ms = c.sqlite3_column_int64(stmt, 7);
+
+                try writer.writeByte('{');
+                try writer.writeAll("\"room_id\":");
+                try writeJsonString(writer, room_ptr[0..room_len]);
+                try writer.writeAll(",\"session_id\":");
+                try writeJsonString(writer, session_ptr[0..session_len]);
+                try writer.writeAll(",\"pickle\":");
+                try writeJsonString(writer, pickle_ptr[0..pickle_len]);
+                try writer.writeAll(",\"message_index\":");
+                try writer.print("{d}", .{message_index});
+                try writer.writeAll(",\"created_at\":");
+                try writer.print("{d}", .{created_at});
+                try writer.writeAll(",\"is_a2d\":");
+                try writer.print("{}", .{is_a2d});
+                try writer.writeAll(",\"rotation_messages\":");
+                try writer.print("{d}", .{rotation_messages});
+                try writer.writeAll(",\"rotation_ms\":");
+                try writer.print("{d}", .{rotation_ms});
+                try writer.writeByte('}');
+                summary.megolm_outbound_count += 1;
+            }
+        }
+        try writer.writeByte(']');
+        try writer.writeByte('}');
+        try writer.writeAll(",\"trust\":{");
+        try writer.writeAll("\"device_keys\":[");
+
+        first_row = true;
+        {
+            const sql =
+                "SELECT user_id, device_id, identity_key, signing_key, keys_json, verified FROM device_keys " ++
+                "ORDER BY user_id ASC, device_id ASC";
+            var stmt: ?*c.sqlite3_stmt = null;
+            const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+            if (rc != c.SQLITE_OK) return error.PrepareFailed;
+            defer _ = c.sqlite3_finalize(stmt);
+
+            while (true) {
+                const step_rc = c.sqlite3_step(stmt);
+                if (step_rc == c.SQLITE_DONE) break;
+                if (step_rc != c.SQLITE_ROW) return error.StepFailed;
+
+                if (!first_row) try writer.writeByte(',');
+                first_row = false;
+
+                const user_ptr = c.sqlite3_column_text(stmt, 0);
+                const user_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+                const device_ptr = c.sqlite3_column_text(stmt, 1);
+                const device_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+                const identity_ptr = c.sqlite3_column_text(stmt, 2);
+                const identity_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
+                const signing_ptr = c.sqlite3_column_text(stmt, 3);
+                const signing_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 3));
+                const keys_ptr = c.sqlite3_column_text(stmt, 4);
+                const keys_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 4));
+                const verified = c.sqlite3_column_int64(stmt, 5) != 0;
+
+                try writer.writeByte('{');
+                try writer.writeAll("\"user_id\":");
+                try writeJsonString(writer, user_ptr[0..user_len]);
+                try writer.writeAll(",\"device_id\":");
+                try writeJsonString(writer, device_ptr[0..device_len]);
+                try writer.writeAll(",\"identity_key\":");
+                try writeJsonString(writer, identity_ptr[0..identity_len]);
+                try writer.writeAll(",\"signing_key\":");
+                try writeJsonString(writer, signing_ptr[0..signing_len]);
+                try writer.writeAll(",\"keys_json\":");
+                try writeJsonString(writer, keys_ptr[0..keys_len]);
+                try writer.writeAll(",\"verified\":");
+                try writer.print("{}", .{verified});
+                try writer.writeByte('}');
+                summary.device_key_count += 1;
+            }
+        }
+        try writer.writeByte(']');
+        try writer.writeAll(",\"verification\":{");
+        try writer.writeAll("\"last_verified_method\":");
+        try writeJsonOptionalString(writer, verification.last_verified_method);
+        try writer.writeAll(",\"last_verified_at_ms\":");
+        try writeJsonOptionalI64(writer, verification.last_verified_at_ms);
+        try writer.writeAll(",\"ssss_default_key_present\":");
+        try writer.print("{}", .{verification.ssss_default_key_present});
+        try writer.writeAll(",\"recovery_key_path_available\":");
+        try writer.print("{}", .{verification.recovery_key_path_available});
+        try writer.writeByte('}');
+        try writer.writeByte('}');
+        try writer.writeByte('}');
+        try writer.writeByte('\n');
+
+        return summary;
+    }
+
+    pub fn importRecoveryKeyBundleJson(
+        self: *MatrixStore,
+        allocator: std.mem.Allocator,
+        json: []const u8,
+    ) !RecoveryKeyBundleSummary {
+        const parsed = std.json.parseFromSlice(RecoveryKeyBundleJson, allocator, json, .{ .allocate = .alloc_always }) catch return error.InvalidRecoveryBundle;
+        defer parsed.deinit();
+
+        const bundle = parsed.value;
+        if (!std.mem.eql(u8, bundle.format, RECOVERY_BUNDLE_FORMAT)) return error.InvalidRecoveryBundle;
+        if (bundle.version != RECOVERY_BUNDLE_VERSION) return error.UnsupportedRecoveryBundleVersion;
+
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        try self.clearRecoveryKeyBundleState();
+        try self.saveOlmAccount(bundle.olm.account.pickle, bundle.olm.account.identity_key, bundle.olm.account.signing_key);
+        for (bundle.olm.sessions) |session| {
+            try self.saveOlmSession(session.session_id, session.sender_key, session.pickle);
+        }
+        for (bundle.olm.pending_sessions) |session| {
+            try self.stagePendingOlmSession(session.session_id, session.sender_key, session.pickle);
+        }
+        for (bundle.megolm.inbound_sessions) |session| {
+            try self.saveMegolmInbound(
+                session.session_id,
+                session.room_id,
+                session.sender_key,
+                session.signing_key,
+                session.pickle,
+                session.first_known_index,
+                session.is_a2d,
+            );
+        }
+        for (bundle.megolm.outbound_sessions) |session| {
+            try self.saveMegolmOutbound(
+                session.room_id,
+                session.session_id,
+                session.pickle,
+                session.message_index,
+                session.created_at,
+                session.is_a2d,
+                session.rotation_messages,
+                session.rotation_ms,
+            );
+        }
+        for (bundle.trust.device_keys) |device| {
+            try self.saveDeviceKey(
+                device.user_id,
+                device.device_id,
+                device.identity_key,
+                device.signing_key,
+                device.keys_json,
+                device.verified,
+            );
+        }
+
+        if (bundle.trust.verification.last_verified_method) |method| {
+            try self.setSyncStateText(VERIFICATION_LAST_METHOD_KEY, method);
+        }
+        if (bundle.trust.verification.last_verified_at_ms) |verified_at_ms| {
+            try self.setSyncStateInt(VERIFICATION_LAST_VERIFIED_AT_MS_KEY, verified_at_ms);
+        }
+        try self.setSyncStateInt(VERIFICATION_SSSS_DEFAULT_KEY_PRESENT_KEY, if (bundle.trust.verification.ssss_default_key_present) 1 else 0);
+        try self.setSyncStateInt(VERIFICATION_RECOVERY_KEY_PATH_AVAILABLE_KEY, if (bundle.trust.verification.recovery_key_path_available) 1 else 0);
+        try self.setSyncStateInt(RUNTIME_LAST_RECOVERY_AT_MS_KEY, std.time.milliTimestamp());
+
+        try execSql(self.db, "COMMIT");
+        committed = true;
+
+        return .{
+            .format_version = bundle.version,
+            .has_olm_account = true,
+            .olm_session_count = @intCast(bundle.olm.sessions.len),
+            .pending_olm_session_count = @intCast(bundle.olm.pending_sessions.len),
+            .megolm_inbound_count = @intCast(bundle.megolm.inbound_sessions.len),
+            .megolm_outbound_count = @intCast(bundle.megolm.outbound_sessions.len),
+            .device_key_count = @intCast(bundle.trust.device_keys.len),
+            .trust_payloads_present = true,
+        };
+    }
+
     pub fn upsertRoomMember(
         self: *MatrixStore,
         room_id: []const u8,
@@ -2026,6 +3071,73 @@ fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
         try bindText(stmt, 4, content_json);
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn upsertDirectMessageRoute(
+        self: *MatrixStore,
+        sender_user_id: []const u8,
+        target_user_id: []const u8,
+        room_id: []const u8,
+        resolution: []const u8,
+        last_confirmed_at_ms: i64,
+    ) !void {
+        const sql =
+            "INSERT INTO direct_message_routes " ++
+            "(sender_user_id, target_user_id, room_id, resolution, last_confirmed_at_ms) " ++
+            "VALUES (?1, ?2, ?3, ?4, ?5) " ++
+            "ON CONFLICT(sender_user_id, target_user_id) DO UPDATE SET " ++
+            "room_id = excluded.room_id, " ++
+            "resolution = excluded.resolution, " ++
+            "last_confirmed_at_ms = excluded.last_confirmed_at_ms";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, sender_user_id);
+        try bindText(stmt, 2, target_user_id);
+        try bindText(stmt, 3, room_id);
+        try bindText(stmt, 4, resolution);
+        try bindInt64(stmt, 5, last_confirmed_at_ms);
+        rc = c.sqlite3_step(stmt);
+        if (rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn loadDirectMessageRoute(
+        self: *MatrixStore,
+        allocator: std.mem.Allocator,
+        sender_user_id: []const u8,
+        target_user_id: []const u8,
+    ) !?DirectMessageRouteRow {
+        const sql =
+            "SELECT room_id, resolution, last_confirmed_at_ms FROM direct_message_routes " ++
+            "WHERE sender_user_id = ?1 AND target_user_id = ?2";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, sender_user_id);
+        try bindText(stmt, 2, target_user_id);
+        rc = c.sqlite3_step(stmt);
+        if (rc == c.SQLITE_DONE) return null;
+        if (rc != c.SQLITE_ROW) return error.StepFailed;
+
+        const room_ptr = c.sqlite3_column_text(stmt, 0);
+        const room_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+        const room_id = try allocator.dupe(u8, room_ptr[0..room_len]);
+        errdefer allocator.free(room_id);
+
+        const resolution_ptr = c.sqlite3_column_text(stmt, 1);
+        const resolution_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+        const resolution_raw = resolution_ptr[0..resolution_len];
+        const resolution = try allocator.dupe(u8, normalizeDirectMessageRouteResolution(resolution_raw));
+        errdefer allocator.free(resolution);
+
+        const last_confirmed_at_ms = c.sqlite3_column_int64(stmt, 2);
+        return .{
+            .room_id = room_id,
+            .resolution = resolution,
+            .last_confirmed_at_ms = last_confirmed_at_ms,
+        };
     }
 
     pub fn loadRoomState(
@@ -2206,12 +3318,20 @@ fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
         return try rows.toOwnedSlice(allocator);
     }
 
-    pub fn getRooms(self: *MatrixStore, allocator: std.mem.Allocator) ![]RoomRow {
-        const sql = "SELECT room_id, name, encryption_algorithm FROM rooms ORDER BY room_id";
+    fn queryRooms(
+        self: *MatrixStore,
+        allocator: std.mem.Allocator,
+        lifecycle_state: ?[]const u8,
+    ) ![]RoomRow {
+        const sql =
+            "SELECT room_id, lifecycle_state, name, encryption_algorithm FROM rooms " ++
+            "WHERE (?1 IS NULL OR lifecycle_state = ?1) " ++
+            "ORDER BY CASE lifecycle_state WHEN 'join' THEN 0 WHEN 'invite' THEN 1 WHEN 'leave' THEN 2 ELSE 3 END, room_id";
         var stmt: ?*c.sqlite3_stmt = null;
         var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
+        try bindTextOrNull(stmt, 1, lifecycle_state);
         var rows: std.ArrayListUnmanaged(RoomRow) = .empty;
         errdefer {
             for (rows.items) |*r| r.deinit(allocator);
@@ -2225,21 +3345,42 @@ fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
             const rid_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
             const room_id = try allocator.dupe(u8, rid_ptr[0..rid_len]);
             errdefer allocator.free(room_id);
-            const name: ?[]u8 = if (c.sqlite3_column_type(stmt, 1) == c.SQLITE_NULL) null else blk: {
-                const n_ptr = c.sqlite3_column_text(stmt, 1);
-                const n_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+            const lifecycle_ptr = c.sqlite3_column_text(stmt, 1);
+            const lifecycle_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+            const lifecycle_state_owned = try allocator.dupe(u8, normalizeRoomLifecycleState(lifecycle_ptr[0..lifecycle_len]));
+            errdefer allocator.free(lifecycle_state_owned);
+            const name: ?[]u8 = if (c.sqlite3_column_type(stmt, 2) == c.SQLITE_NULL) null else blk: {
+                const n_ptr = c.sqlite3_column_text(stmt, 2);
+                const n_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
                 break :blk try allocator.dupe(u8, n_ptr[0..n_len]);
             };
             errdefer if (name) |n| allocator.free(n);
-            const enc: ?[]u8 = if (c.sqlite3_column_type(stmt, 2) == c.SQLITE_NULL) null else blk: {
-                const e_ptr = c.sqlite3_column_text(stmt, 2);
-                const e_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 2));
+            const enc: ?[]u8 = if (c.sqlite3_column_type(stmt, 3) == c.SQLITE_NULL) null else blk: {
+                const e_ptr = c.sqlite3_column_text(stmt, 3);
+                const e_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 3));
                 break :blk try allocator.dupe(u8, e_ptr[0..e_len]);
             };
             errdefer if (enc) |e| allocator.free(e);
-            try rows.append(allocator, RoomRow{ .room_id = room_id, .name = name, .encryption_algorithm = enc });
+            try rows.append(allocator, RoomRow{
+                .room_id = room_id,
+                .lifecycle_state = lifecycle_state_owned,
+                .name = name,
+                .encryption_algorithm = enc,
+            });
         }
         return try rows.toOwnedSlice(allocator);
+    }
+
+    pub fn getRooms(self: *MatrixStore, allocator: std.mem.Allocator) ![]RoomRow {
+        return try self.queryRooms(allocator, null);
+    }
+
+    pub fn getRoomsByLifecycleState(
+        self: *MatrixStore,
+        allocator: std.mem.Allocator,
+        lifecycle_state: []const u8,
+    ) ![]RoomRow {
+        return try self.queryRooms(allocator, lifecycle_state);
     }
 
     pub fn findDirectMessageRoom(
@@ -2253,8 +3394,8 @@ fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
             "LEFT JOIN rooms ON rooms.room_id = room_members.room_id " ++
             "GROUP BY room_members.room_id " ++
             "HAVING SUM(CASE WHEN user_id = ?1 AND membership = 'join' THEN 1 ELSE 0 END) = 1 " ++
-            "AND SUM(CASE WHEN user_id = ?2 AND membership IN ('join', 'invite') THEN 1 ELSE 0 END) = 1 " ++
-            "AND SUM(CASE WHEN membership IN ('join', 'invite') THEN 1 ELSE 0 END) = 2 " ++
+            "AND SUM(CASE WHEN user_id = ?2 AND membership = 'join' THEN 1 ELSE 0 END) = 1 " ++
+            "AND SUM(CASE WHEN membership = 'join' THEN 1 ELSE 0 END) = 2 " ++
             "ORDER BY " ++
             "MAX(CASE WHEN user_id = ?2 AND membership = 'join' THEN 1 ELSE 0 END) DESC, " ++
             "COALESCE(MAX(rooms.joined_at), 0) DESC " ++
@@ -2273,6 +3414,34 @@ fn queryCount(self: *MatrixStore, sql: []const u8) !u32 {
         const room_ptr = c.sqlite3_column_text(stmt, 0);
         const room_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
         return try allocator.dupe(u8, room_ptr[0..room_len]);
+    }
+
+    pub fn isDirectMessageRoomValid(
+        self: *MatrixStore,
+        room_id: []const u8,
+        local_user_id: []const u8,
+        target_user_id: []const u8,
+    ) !bool {
+        const sql =
+            "SELECT 1 FROM room_members " ++
+            "WHERE room_id = ?3 " ++
+            "GROUP BY room_id " ++
+            "HAVING SUM(CASE WHEN user_id = ?1 AND membership = 'join' THEN 1 ELSE 0 END) = 1 " ++
+            "AND SUM(CASE WHEN user_id = ?2 AND membership = 'join' THEN 1 ELSE 0 END) = 1 " ++
+            "AND SUM(CASE WHEN membership = 'join' THEN 1 ELSE 0 END) = 2 " ++
+            "LIMIT 1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, local_user_id);
+        try bindText(stmt, 2, target_user_id);
+        try bindText(stmt, 3, room_id);
+
+        rc = c.sqlite3_step(stmt);
+        if (rc == c.SQLITE_ROW) return true;
+        if (rc == c.SQLITE_DONE) return false;
+        return error.StepFailed;
     }
 };
 
@@ -2362,6 +3531,101 @@ test "MatrixStore: sync health failure persists and clears across reopen" {
         try std.testing.expectEqual(@as(u32, 0), snapshot.consecutive_failures);
         try std.testing.expect(snapshot.last_success_at != null);
         try std.testing.expect(snapshot.last_failure_at == null);
+    }
+}
+
+test "MatrixStore: legacy sync success refreshes persisted token snapshot when present" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+
+    {
+        var store = try MatrixStore.open(std.testing.allocator, db_path);
+        defer store.close();
+
+        try store.setSyncTokenAt("s12_34_56", 1_234);
+        try store.recordSyncFailure("TestTransientSyncFailure", "syncOnce: TestTransientSyncFailure");
+        try store.recordSyncSuccess();
+    }
+
+    {
+        var reopened = try MatrixStore.open(std.testing.allocator, db_path);
+        defer reopened.close();
+
+        const status = try reopened.getSyncStatus(std.testing.allocator);
+        defer status.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("s12_34_56", status.sync_token.?);
+        try std.testing.expect(status.last_successful_sync_at_ms.? != 1_234);
+
+        const confidence = try reopened.loadRuntimeConfidenceMarkers(std.testing.allocator);
+        defer confidence.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("s12_34_56", confidence.sync_token_snapshot.?);
+        try std.testing.expect(confidence.last_successful_sync_at_ms.? != 1_234);
+        try std.testing.expectEqual(@as(u32, 0), confidence.consecutive_sync_failures);
+    }
+}
+
+test "MatrixStore: runtime confidence markers capture startup, failure, and recovery transitions" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+
+    {
+        var store = try MatrixStore.open(std.testing.allocator, db_path);
+        defer store.close();
+
+        try store.recordRuntimeStartup();
+        try store.recordSyncFailure("TestTransientSyncFailure", "syncOnce: TestTransientSyncFailure");
+
+        const before = try store.loadRuntimeConfidenceMarkers(std.testing.allocator);
+        defer before.deinit(std.testing.allocator);
+        try std.testing.expect(before.sync_token_snapshot == null);
+        try std.testing.expect(before.last_successful_sync_at_ms == null);
+        try std.testing.expect(before.daemon_start_at_ms != null);
+        try std.testing.expectEqual(@as(i64, 1), before.continuity_generation.?);
+        try std.testing.expect(before.last_sync_failure_at_ms != null);
+        try std.testing.expectEqualStrings("TestTransientSyncFailure", before.last_sync_failure_error_name.?);
+        try std.testing.expectEqualStrings("syncOnce: TestTransientSyncFailure", before.last_sync_failure_error_message.?);
+        try std.testing.expectEqual(@as(u32, 1), before.consecutive_sync_failures);
+        try std.testing.expect(before.last_recovery_at_ms == null);
+
+        try store.recordSuccessfulSyncAt("s-runtime-confidence", 1_234);
+
+        const recovered = try store.loadRuntimeConfidenceMarkers(std.testing.allocator);
+        defer recovered.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("s-runtime-confidence", recovered.sync_token_snapshot.?);
+        try std.testing.expectEqual(@as(i64, 1_234), recovered.last_successful_sync_at_ms.?);
+        try std.testing.expect(recovered.last_sync_failure_at_ms == null);
+        try std.testing.expect(recovered.last_sync_failure_error_name == null);
+        try std.testing.expect(recovered.last_sync_failure_error_message == null);
+        try std.testing.expectEqual(@as(u32, 0), recovered.consecutive_sync_failures);
+        try std.testing.expectEqual(@as(i64, 1_234), recovered.last_recovery_at_ms.?);
+        try std.testing.expectEqual(@as(i64, 1), recovered.continuity_generation.?);
+    }
+
+    {
+        var reopened = try MatrixStore.open(std.testing.allocator, db_path);
+        defer reopened.close();
+
+        try reopened.recordRuntimeStartup();
+
+        const markers = try reopened.loadRuntimeConfidenceMarkers(std.testing.allocator);
+        defer markers.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("s-runtime-confidence", markers.sync_token_snapshot.?);
+        try std.testing.expectEqual(@as(i64, 1_234), markers.last_successful_sync_at_ms.?);
+        try std.testing.expect(markers.last_sync_failure_at_ms == null);
+        try std.testing.expect(markers.last_sync_failure_error_name == null);
+        try std.testing.expect(markers.last_sync_failure_error_message == null);
+        try std.testing.expectEqual(@as(u32, 0), markers.consecutive_sync_failures);
+        try std.testing.expectEqual(@as(i64, 1_234), markers.last_recovery_at_ms.?);
+        try std.testing.expect(markers.daemon_start_at_ms != null);
+        try std.testing.expectEqual(@as(i64, 2), markers.continuity_generation.?);
     }
 }
 
@@ -2559,6 +3823,100 @@ test "MatrixStore: findDirectMessageRoom does not reuse sender invited-only room
     try std.testing.expect(room_id == null);
 }
 
+test "MatrixStore: direct message route record round-trips" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.upsertDirectMessageRoute("@local:hs", "@target:hs", "!dm:hs", DIRECT_MESSAGE_ROUTE_CREATED, 12345);
+    const route = (try store.loadDirectMessageRoute(std.testing.allocator, "@local:hs", "@target:hs")) orelse return error.ExpectedRoute;
+    defer route.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("!dm:hs", route.room_id);
+    try std.testing.expectEqualStrings(DIRECT_MESSAGE_ROUTE_CREATED, route.resolution);
+    try std.testing.expectEqual(@as(i64, 12345), route.last_confirmed_at_ms);
+}
+
+// Regression: persisted DM route metadata must survive reopen without falling back to defaults.
+test "MatrixStore: direct message route record survives restart without default drift" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+
+    {
+        var store = try MatrixStore.open(std.testing.allocator, db_path);
+        defer store.close();
+
+        try store.upsertDirectMessageRoute("@local:hs", "@target:hs", "!dm:hs", DIRECT_MESSAGE_ROUTE_EXISTING, 12345);
+    }
+
+    {
+        var reopened = try MatrixStore.open(std.testing.allocator, db_path);
+        defer reopened.close();
+
+        const route = (try reopened.loadDirectMessageRoute(std.testing.allocator, "@local:hs", "@target:hs")) orelse return error.ExpectedRoute;
+        defer route.deinit(std.testing.allocator);
+
+        try std.testing.expectEqualStrings("!dm:hs", route.room_id);
+        try std.testing.expectEqualStrings(DIRECT_MESSAGE_ROUTE_EXISTING, route.resolution);
+        try std.testing.expectEqual(@as(i64, 12345), route.last_confirmed_at_ms);
+    }
+}
+
+// Regression: legacy stored DM route values must normalize to the canonical public resolution on read.
+test "MatrixStore: direct message route load normalizes legacy repaired resolution" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.upsertDirectMessageRoute("@local:hs", "@target:hs", "!dm:hs", "repaired", 12345);
+
+    const route = (try store.loadDirectMessageRoute(std.testing.allocator, "@local:hs", "@target:hs")) orelse return error.ExpectedRoute;
+    defer route.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("!dm:hs", route.room_id);
+    try std.testing.expectEqualStrings(DIRECT_MESSAGE_ROUTE_EXISTING, route.resolution);
+    try std.testing.expectEqual(@as(i64, 12345), route.last_confirmed_at_ms);
+}
+
+test "MatrixStore: direct message route validation requires joined target membership" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.upsertRoomMember("!dm:hs", "@local:hs", "join", null);
+    try store.upsertRoomMember("!dm:hs", "@target:hs", "invite", null);
+
+    const invited_only = try store.isDirectMessageRoomValid("!dm:hs", "@local:hs", "@target:hs");
+    try std.testing.expect(!invited_only);
+
+    try store.upsertRoomMember("!dm:hs", "@target:hs", "join", null);
+    const valid = try store.isDirectMessageRoomValid("!dm:hs", "@local:hs", "@target:hs");
+    try std.testing.expect(valid);
+
+    try store.upsertRoomMember("!dm:hs", "@extra:hs", "join", null);
+    const invalid = try store.isDirectMessageRoomValid("!dm:hs", "@local:hs", "@target:hs");
+    try std.testing.expect(!invalid);
+}
+
 test "MatrixStore: room state round-trip and upsert" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2675,6 +4033,196 @@ test "MatrixStore: verification success markers round-trip" {
     try std.testing.expect(!overwritten.recovery_key_path_available);
 }
 
+test "MatrixStore: recovery key bundle export includes olm megolm and trust payloads" {
+    // Regression: export must carry the bounded local state needed for recovery.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "export.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.saveOlmAccount("olm-pickle", "curve-account", "sign-account");
+    try store.saveOlmSession("SID1", "curve-alice", "olm-session-pickle");
+    try store.stagePendingOlmSession("PSID1", "curve-pending", "pending-pickle");
+    try store.saveMegolmInbound("INBOUND1", "!room:hs", "curve-inbound", "sign-inbound", "megolm-inbound-pickle", 7, true);
+    try store.saveMegolmOutbound("!room:hs", "OUTBOUND1", "megolm-outbound-pickle", 9, 1_234, false, 100, 604_800_000);
+    try store.saveDeviceKey("@alice:hs", "ALICEDEV", "curve-alice-dev", "sign-alice-dev", "{\"device_id\":\"ALICEDEV\"}", false);
+    try store.saveDeviceKey("@bob:hs", "BOBDEV", "curve-bob-dev", "sign-bob-dev", "{\"device_id\":\"BOBDEV\"}", false);
+    try store.recordVerificationSuccess("@alice:hs", "ALICEDEV", .{
+        .last_verified_method = "recovery_key",
+        .last_verified_at_ms = 55_000,
+        .ssss_default_key_present = true,
+        .recovery_key_path_available = true,
+    });
+
+    var bundle_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer bundle_buf.deinit(std.testing.allocator);
+    const summary = try store.writeRecoveryKeyBundleJson(bundle_buf.writer(std.testing.allocator), std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 1), summary.format_version);
+    try std.testing.expect(summary.has_olm_account);
+    try std.testing.expectEqual(@as(u32, 1), summary.olm_session_count);
+    try std.testing.expectEqual(@as(u32, 1), summary.pending_olm_session_count);
+    try std.testing.expectEqual(@as(u32, 1), summary.megolm_inbound_count);
+    try std.testing.expectEqual(@as(u32, 1), summary.megolm_outbound_count);
+    try std.testing.expectEqual(@as(u32, 2), summary.device_key_count);
+    try std.testing.expect(summary.trust_payloads_present);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bundle_buf.items, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings(RECOVERY_BUNDLE_FORMAT, root.get("format").?.string);
+    try std.testing.expectEqual(@as(i64, RECOVERY_BUNDLE_VERSION), root.get("version").?.integer);
+
+    const olm = root.get("olm").?.object;
+    const account = olm.get("account").?.object;
+    try std.testing.expectEqualStrings("olm-pickle", account.get("pickle").?.string);
+    try std.testing.expectEqualStrings("curve-account", account.get("identity_key").?.string);
+    try std.testing.expectEqualStrings("sign-account", account.get("signing_key").?.string);
+    try std.testing.expectEqual(@as(usize, 1), olm.get("sessions").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 1), olm.get("pending_sessions").?.array.items.len);
+
+    const megolm = root.get("megolm").?.object;
+    try std.testing.expectEqual(@as(usize, 1), megolm.get("inbound_sessions").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 1), megolm.get("outbound_sessions").?.array.items.len);
+    const inbound = megolm.get("inbound_sessions").?.array.items[0].object;
+    try std.testing.expectEqualStrings("INBOUND1", inbound.get("session_id").?.string);
+    try std.testing.expectEqual(@as(i64, 7), inbound.get("first_known_index").?.integer);
+
+    const trust = root.get("trust").?.object;
+    try std.testing.expectEqual(@as(usize, 2), trust.get("device_keys").?.array.items.len);
+    const verification = trust.get("verification").?.object;
+    try std.testing.expectEqualStrings("recovery_key", verification.get("last_verified_method").?.string);
+    try std.testing.expectEqual(@as(i64, 55_000), verification.get("last_verified_at_ms").?.integer);
+    try std.testing.expect(verification.get("ssss_default_key_present").?.bool);
+    try std.testing.expect(verification.get("recovery_key_path_available").?.bool);
+}
+
+test "MatrixStore: recovery key bundle import restores usable local state" {
+    // Regression: imported recovery bundles must reload into the same bounded state
+    // that KeyManager.loadFromStore expects on startup.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const source_db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "source.db" });
+    defer std.testing.allocator.free(source_db_path);
+    const dest_db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "dest.db" });
+    defer std.testing.allocator.free(dest_db_path);
+
+    var bundle_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer bundle_buf.deinit(std.testing.allocator);
+
+    {
+        var source = try MatrixStore.open(std.testing.allocator, source_db_path);
+        defer source.close();
+
+        try source.saveOlmAccount("olm-pickle", "curve-account", "sign-account");
+        try source.saveOlmSession("SID1", "curve-alice", "olm-session-pickle");
+        try source.stagePendingOlmSession("PSID1", "curve-pending", "pending-pickle");
+        try source.saveMegolmInbound("INBOUND1", "!room:hs", "curve-inbound", "sign-inbound", "megolm-inbound-pickle", 7, true);
+        try source.saveMegolmOutbound("!room:hs", "OUTBOUND1", "megolm-outbound-pickle", 9, 1_234, false, 100, 604_800_000);
+        try source.saveDeviceKey("@alice:hs", "ALICEDEV", "curve-alice-dev", "sign-alice-dev", "{\"device_id\":\"ALICEDEV\"}", false);
+        try source.saveDeviceKey("@bob:hs", "BOBDEV", "curve-bob-dev", "sign-bob-dev", "{\"device_id\":\"BOBDEV\"}", false);
+        try source.recordVerificationSuccess("@alice:hs", "ALICEDEV", .{
+            .last_verified_method = "recovery_key",
+            .last_verified_at_ms = 55_000,
+            .ssss_default_key_present = true,
+            .recovery_key_path_available = true,
+        });
+
+        _ = try source.writeRecoveryKeyBundleJson(bundle_buf.writer(std.testing.allocator), std.testing.allocator);
+    }
+
+    var dest = try MatrixStore.open(std.testing.allocator, dest_db_path);
+    defer dest.close();
+    try dest.upsertRoomState("!unrelated:hs", "m.room.name", "", "{\"name\":\"Keep me\"}");
+
+    const imported_summary = try dest.importRecoveryKeyBundleJson(std.testing.allocator, bundle_buf.items);
+    try std.testing.expectEqual(@as(u32, 1), imported_summary.format_version);
+    try std.testing.expectEqual(@as(u32, 1), imported_summary.olm_session_count);
+    try std.testing.expectEqual(@as(u32, 1), imported_summary.pending_olm_session_count);
+    try std.testing.expectEqual(@as(u32, 1), imported_summary.megolm_inbound_count);
+    try std.testing.expectEqual(@as(u32, 1), imported_summary.megolm_outbound_count);
+    try std.testing.expectEqual(@as(u32, 2), imported_summary.device_key_count);
+    try std.testing.expect(imported_summary.trust_payloads_present);
+
+    const account = (try dest.loadOlmAccount(std.testing.allocator)).?;
+    defer account.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("olm-pickle", account.pickle);
+    try std.testing.expectEqualStrings("curve-account", account.identity_key);
+    try std.testing.expectEqualStrings("sign-account", account.signing_key);
+
+    const session = (try dest.loadOlmSession(std.testing.allocator, "SID1")).?;
+    defer session.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("curve-alice", session.sender_key);
+
+    const pending = try dest.listPendingOlmSessions(std.testing.allocator);
+    defer {
+        for (pending) |row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(pending);
+    }
+    try std.testing.expectEqual(@as(usize, 1), pending.len);
+
+    const inbound = (try dest.loadMegolmInbound(std.testing.allocator, "INBOUND1")).?;
+    defer inbound.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("!room:hs", inbound.room_id);
+    try std.testing.expectEqualStrings("curve-inbound", inbound.sender_key);
+    try std.testing.expect(inbound.is_a2d);
+
+    const outbound = (try dest.loadMegolmOutbound(std.testing.allocator, "!room:hs")).?;
+    defer outbound.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("OUTBOUND1", outbound.session_id);
+    try std.testing.expectEqual(@as(u32, 9), outbound.message_index);
+
+    const alice_device = (try dest.loadDeviceKey(std.testing.allocator, "@alice:hs", "ALICEDEV")).?;
+    defer alice_device.deinit(std.testing.allocator);
+    try std.testing.expect(alice_device.verified);
+    try std.testing.expectEqualStrings("curve-alice-dev", alice_device.identity_key);
+
+    const bob_device = (try dest.loadDeviceKey(std.testing.allocator, "@bob:hs", "BOBDEV")).?;
+    defer bob_device.deinit(std.testing.allocator);
+    try std.testing.expect(!bob_device.verified);
+
+    const verification = try dest.loadVerificationMarkers(std.testing.allocator);
+    defer verification.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("recovery_key", verification.last_verified_method.?);
+    try std.testing.expectEqual(@as(i64, 55_000), verification.last_verified_at_ms.?);
+    try std.testing.expect(verification.ssss_default_key_present);
+    try std.testing.expect(verification.recovery_key_path_available);
+
+    const unrelated_state = (try dest.loadRoomState(std.testing.allocator, "!unrelated:hs", "m.room.name", "")).?;
+    defer unrelated_state.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("{\"name\":\"Keep me\"}", unrelated_state.content);
+}
+
+test "MatrixStore: malformed recovery key imports are rejected explicitly" {
+    // Regression: malformed bundles must fail before any key-table mutation.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "malformed.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.saveOlmAccount("baseline-pickle", "baseline-curve", "baseline-sign");
+    try std.testing.expectError(error.InvalidRecoveryBundle, store.importRecoveryKeyBundleJson(std.testing.allocator, "{not-json"));
+    try std.testing.expectError(error.InvalidRecoveryBundle, store.importRecoveryKeyBundleJson(std.testing.allocator,
+        "{\"format\":\"wrong\",\"version\":1,\"olm\":{\"account\":{\"pickle\":\"p\",\"identity_key\":\"i\",\"signing_key\":\"s\"},\"sessions\":[],\"pending_sessions\":[]},\"megolm\":{\"inbound_sessions\":[],\"outbound_sessions\":[]},\"trust\":{\"device_keys\":[],\"verification\":{\"last_verified_method\":null,\"last_verified_at_ms\":null,\"ssss_default_key_present\":false,\"recovery_key_path_available\":false}}}"
+    ));
+    try std.testing.expectError(error.UnsupportedRecoveryBundleVersion, store.importRecoveryKeyBundleJson(std.testing.allocator,
+        "{\"format\":\"nullclaw.matrix.recovery-keys\",\"version\":2,\"olm\":{\"account\":{\"pickle\":\"p\",\"identity_key\":\"i\",\"signing_key\":\"s\"},\"sessions\":[],\"pending_sessions\":[]},\"megolm\":{\"inbound_sessions\":[],\"outbound_sessions\":[]},\"trust\":{\"device_keys\":[],\"verification\":{\"last_verified_method\":null,\"last_verified_at_ms\":null,\"ssss_default_key_present\":false,\"recovery_key_path_available\":false}}}"
+    ));
+
+    const baseline = (try store.loadOlmAccount(std.testing.allocator)).?;
+    defer baseline.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("baseline-pickle", baseline.pickle);
+}
+
 test "MatrixStore: runtime operator markers round-trip and counts reflect local state" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2747,6 +4295,89 @@ test "MatrixStore: runtime operator markers round-trip and counts reflect local 
     // Regression: pending_to_device_key_events must stay a backlog signal, not a historical total.
     try std.testing.expectEqual(@as(u32, 1), try store.countPendingUndecryptableRoomEvents());
     try std.testing.expectEqual(@as(u32, 1), try store.countToDeviceKeyMaterialEvents());
+}
+
+test "MatrixStore: prunes stale room key repair rows when recording candidates" {
+    // Regression: room_key_repairs must be pruned locally so stale repair metadata cannot grow forever.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.recordRoomEventRepairCandidate("$repair-old", "!room:hs", "@alice:hs", "curve-old", "SID-OLD");
+    try execSql(store.db, "UPDATE room_key_repairs SET staged_at_ms = 0 WHERE event_id = '$repair-old'");
+    try store.recordRoomEventRepairCandidate("$repair-new", "!room:hs", "@alice:hs", "curve-new", "SID-NEW");
+
+    try std.testing.expectEqual(@as(u32, 0), try store.queryCount("SELECT COUNT(*) FROM room_key_repairs WHERE event_id = '$repair-old'"));
+    try std.testing.expectEqual(@as(u32, 1), try store.queryCount("SELECT COUNT(*) FROM room_key_repairs"));
+}
+
+test "MatrixStore: stale requested room key repairs become eligible again after retry window" {
+    // Regression: requested rows must not remain terminal forever after a transport-level send.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+    var store = try MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+
+    try store.recordRoomEventRepairCandidate("$repair-retry", "!room:hs", "@alice:hs", "curve-alice", "SID-RETRY");
+
+    const first = try store.reserveNextRoomEventRepairRequest(std.testing.allocator) orelse return error.ExpectedRepairRow;
+    defer first.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("$repair-retry", first.event_id);
+
+    try std.testing.expect(try store.reserveNextRoomEventRepairRequest(std.testing.allocator) == null);
+
+    {
+        const sql = "UPDATE room_key_repairs SET requested_at_ms = NULL WHERE event_id = ?1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(store.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, "$repair-retry");
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+    const null_retry = try store.reserveNextRoomEventRepairRequest(std.testing.allocator) orelse return error.ExpectedRepairRow;
+    defer null_retry.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("$repair-retry", null_retry.event_id);
+
+    const retry_cutoff_ms = std.time.milliTimestamp() - ROOM_KEY_REPAIR_REQUEST_RETRY_MS;
+    {
+        const sql = "UPDATE room_key_repairs SET requested_at_ms = ?2 WHERE event_id = ?1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(store.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, "$repair-retry");
+        try bindInt64(stmt, 2, retry_cutoff_ms + 1);
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+    try std.testing.expect(try store.reserveNextRoomEventRepairRequest(std.testing.allocator) == null);
+
+    {
+        const sql = "UPDATE room_key_repairs SET requested_at_ms = ?2 WHERE event_id = ?1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(store.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, "$repair-retry");
+        try bindInt64(stmt, 2, retry_cutoff_ms);
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    const retried = try store.reserveNextRoomEventRepairRequest(std.testing.allocator) orelse return error.ExpectedRepairRow;
+    defer retried.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("$repair-retry", retried.event_id);
 }
 
 test "MatrixStore: getRecentRoomEvents returns ordered results" {
@@ -3034,7 +4665,9 @@ test "MatrixStore: open skips to-device migration once index is present" {
         null,
     );
     try std.testing.expectEqual(c.SQLITE_OK, open_rc);
-    defer if (db) |handle| _ = c.sqlite3_close(handle);
+    defer if (db) |handle| {
+        _ = c.sqlite3_close(handle);
+    };
     if (db) |handle| {
         try execSql(handle, "BEGIN IMMEDIATE");
         defer _ = c.sqlite3_exec(handle, "ROLLBACK", null, null, null);

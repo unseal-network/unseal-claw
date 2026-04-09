@@ -12,6 +12,8 @@ const a2d_mod = @import("a2d_protocol.zig");
 const log = std.log.scoped(.unseal_send);
 
 var next_txn_nonce: u64 = 0;
+const DEFAULT_DM_JOIN_WAIT_ATTEMPTS: usize = 20;
+const DEFAULT_DM_JOIN_WAIT_MS: u64 = 500;
 
 const TempStoreFixture = struct {
     allocator: std.mem.Allocator,
@@ -134,6 +136,7 @@ fn buildSendResult(
     event_type: []const u8,
     route_kind: ops_models_mod.SendRouteKind,
     direct_message_resolution: ?ops_models_mod.DirectMessageResolution,
+    direct_message_route: ?ops_models_mod.DirectMessageRoute,
     target_user_id: ?[]const u8,
     event_id: []u8,
     transaction_id: []u8,
@@ -156,16 +159,90 @@ fn buildSendResult(
         .event_type = event_type_owned,
         .route_kind = route_kind,
         .direct_message_resolution = direct_message_resolution,
+        .direct_message_route = direct_message_route,
         .target_user_id = target_user_id_owned,
         .event_id = event_id,
         .transaction_id = transaction_id,
     };
 }
 
-const DirectMessageRoute = struct {
+const DirectMessageRouteSelection = struct {
     room_id: []u8,
     resolution: ops_models_mod.DirectMessageResolution,
 };
+
+fn directMessageRouteResolutionString(resolution: ops_models_mod.DirectMessageResolution) []const u8 {
+    return switch (resolution) {
+        .existing => "existing",
+        .created => "created",
+    };
+}
+
+fn roomUsesMegolmEncryption(
+    allocator: std.mem.Allocator,
+    store: *store_mod.MatrixStore,
+    room_id: []const u8,
+) !bool {
+    const state = try store.loadRoomState(allocator, room_id, "m.room.encryption", "");
+    defer if (state) |*row| row.deinit(allocator);
+    return state != null;
+}
+
+fn markRoomEncrypted(store: *store_mod.MatrixStore, room_id: []const u8) !void {
+    try store.upsertRoomState(
+        room_id,
+        "m.room.encryption",
+        "",
+        "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}",
+    );
+}
+
+fn refreshDirectMessageMembers(
+    store: *store_mod.MatrixStore,
+    matrix: *client_mod.MatrixClient,
+    room_id: []const u8,
+) ![]client_mod.RoomMember {
+    const members = try matrix.getRoomMembers(room_id);
+    errdefer {
+        for (members) |*member| member.deinit(store.allocator);
+        store.allocator.free(members);
+    }
+
+    for (members) |member| {
+        try store.upsertRoomMember(room_id, member.user_id, member.membership, member.display_name);
+    }
+
+    return members;
+}
+
+fn waitForJoinedDirectMessageMember(
+    store: *store_mod.MatrixStore,
+    matrix: *client_mod.MatrixClient,
+    room_id: []const u8,
+    target_user_id: []const u8,
+) !void {
+    var attempt: usize = 0;
+    while (attempt < DEFAULT_DM_JOIN_WAIT_ATTEMPTS) : (attempt += 1) {
+        const members = refreshDirectMessageMembers(store, matrix, room_id) catch |err| switch (err) {
+            error.GetMembersFailed => {
+                std.Thread.sleep(DEFAULT_DM_JOIN_WAIT_MS * std.time.ns_per_ms);
+                continue;
+            },
+            else => return err,
+        };
+        defer {
+            for (members) |*member| member.deinit(store.allocator);
+            store.allocator.free(members);
+        }
+
+        for (members) |member| {
+            if (std.mem.eql(u8, member.user_id, target_user_id) and std.mem.eql(u8, member.membership, "join")) {
+                return;
+            }
+        }
+        std.Thread.sleep(DEFAULT_DM_JOIN_WAIT_MS * std.time.ns_per_ms);
+    }
+}
 
 pub fn sendRoomEvent(
     allocator: std.mem.Allocator,
@@ -219,6 +296,7 @@ pub fn sendRoomMessage(
         .room,
         null,
         null,
+        null,
         event_id,
         txn_id,
     );
@@ -230,7 +308,33 @@ pub fn resolveDirectMessageRoom(
     matrix: *client_mod.MatrixClient,
     sender_user_id: []const u8,
     target_user_id: []const u8,
-) !DirectMessageRoute {
+) !DirectMessageRouteSelection {
+    if (try store.loadDirectMessageRoute(allocator, sender_user_id, target_user_id)) |stored_route| {
+        defer stored_route.deinit(allocator);
+
+        if (try store.isDirectMessageRoomValid(stored_route.room_id, sender_user_id, target_user_id)) {
+            const room_id = try allocator.dupe(u8, stored_route.room_id);
+            errdefer allocator.free(room_id);
+            return .{
+                .room_id = room_id,
+                .resolution = .existing,
+            };
+        }
+
+        const room_id = try matrix.createDirectMessageRoom(target_user_id);
+        errdefer allocator.free(room_id);
+
+        try store.upsertRoom(room_id, null, null);
+        try markRoomEncrypted(store, room_id);
+        try store.upsertRoomMember(room_id, sender_user_id, "join", null);
+        try store.upsertRoomMember(room_id, target_user_id, "invite", null);
+
+        return .{
+            .room_id = room_id,
+            .resolution = .created,
+        };
+    }
+
     if (try store.findDirectMessageRoom(allocator, sender_user_id, target_user_id)) |room_id| {
         return .{
             .room_id = room_id,
@@ -242,6 +346,7 @@ pub fn resolveDirectMessageRoom(
     errdefer allocator.free(room_id);
 
     try store.upsertRoom(room_id, null, null);
+    try markRoomEncrypted(store, room_id);
     try store.upsertRoomMember(room_id, sender_user_id, "join", null);
     try store.upsertRoomMember(room_id, target_user_id, "invite", null);
 
@@ -271,6 +376,11 @@ pub fn sendDirectMessage(
     );
     defer allocator.free(route.room_id);
 
+    try markRoomEncrypted(store, route.room_id);
+    waitForJoinedDirectMessageMember(store, matrix, route.room_id, target_user_id) catch |err| {
+        log.warn("failed to refresh direct-message membership before encrypted send: {}", .{err});
+    };
+
     const content_json = try buildRoomMessageContentJson(allocator, message, mentions, reply_to);
     defer allocator.free(content_json);
 
@@ -287,25 +397,39 @@ pub fn sendDirectMessage(
     );
     errdefer allocator.free(event_id);
 
-    // Persist the locally-sent event immediately so callers that poll the
-    // profile-scoped store can anchor subsequent replies against a concrete
-    // event instead of only using timestamps.
-    // NOTE: No unit test for this warning path. Simulating a local DB write
-    // failure after a successful remote Matrix send would require a faulting
-    // MatrixStore seam that the current runtime does not expose. This branch is
-    // covered by manual reasoning and keeps remote-send success from turning
-    // into a user-visible failure when only the local anchor persistence fails.
-    store.insertRoomEvent(
-        event_id,
-        route.room_id,
+    const confirmed_at_ms = std.time.milliTimestamp();
+    var route_confirmed_at_ms: ?i64 = confirmed_at_ms;
+    store.upsertDirectMessageRoute(
         sender_user_id,
-        "m.room.message",
-        content_json,
-        content_json,
-        std.time.milliTimestamp(),
+        target_user_id,
+        route.room_id,
+        directMessageRouteResolutionString(route.resolution),
+        confirmed_at_ms,
     ) catch |err| {
-        log.warn("failed to persist local direct-message anchor after send: {}", .{err});
+        log.warn("failed to persist direct-message route after send: {}", .{err});
+        route_confirmed_at_ms = null;
     };
+
+    if (!(try roomUsesMegolmEncryption(allocator, store, route.room_id))) {
+        // Persist plaintext local anchors only for non-E2EE rooms. Encrypted
+        // rooms must wait for sync to project the real m.room.encrypted event
+        // back into the store so local inspection doesn't falsely show a
+        // plaintext send.
+        // NOTE: No unit test for this warning path. Simulating a local DB write
+        // failure after a successful remote Matrix send would require a
+        // faulting MatrixStore seam that the current runtime does not expose.
+        store.insertRoomEvent(
+            event_id,
+            route.room_id,
+            sender_user_id,
+            "m.room.message",
+            content_json,
+            content_json,
+            std.time.milliTimestamp(),
+        ) catch |err| {
+            log.warn("failed to persist local direct-message anchor after send: {}", .{err});
+        };
+    }
 
     return buildSendResult(
         allocator,
@@ -313,6 +437,10 @@ pub fn sendDirectMessage(
         "m.room.message",
         .direct_message,
         route.resolution,
+        .{
+            .resolution = route.resolution,
+            .last_confirmed_at_ms = route_confirmed_at_ms,
+        },
         target_user_id,
         event_id,
         txn_id,
@@ -682,7 +810,7 @@ test "sendRoomEvent returns normalized send result DTO" {
     try std.testing.expectEqualStrings("!room:hs.example", result.destination);
     try std.testing.expectEqualStrings("m.room.message", result.event_type);
     try std.testing.expectEqual(ops_models_mod.SendRouteKind.room, result.route_kind);
-    try std.testing.expect(result.direct_message_resolution == null);
+    try std.testing.expect(result.direct_message_route == null);
     try std.testing.expect(result.target_user_id == null);
     try std.testing.expect(result.event_id != null);
     try std.testing.expect(result.transaction_id != null);
@@ -711,16 +839,10 @@ test "chat reuses existing dm room for target user id" {
 
     var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
     defer store.close();
+    try store.upsertDirectMessageRoute("@local:hs.example", "@target:hs.example", "!dm-z:hs.example", "existing", 1);
     try store.upsertRoom("!dm-z:hs.example", null, null);
     try store.upsertRoomMember("!dm-z:hs.example", "@target:hs.example", "join", null);
     try store.upsertRoomMember("!dm-z:hs.example", "@local:hs.example", "join", null);
-    try store.upsertRoom("!dm-a:hs.example", null, null);
-    try store.upsertRoomMember("!dm-a:hs.example", "@target:hs.example", "join", null);
-    try store.upsertRoomMember("!dm-a:hs.example", "@local:hs.example", "join", null);
-    try store.upsertRoom("!group:hs.example", null, null);
-    try store.upsertRoomMember("!group:hs.example", "@target:hs.example", "join", null);
-    try store.upsertRoomMember("!group:hs.example", "@local:hs.example", "join", null);
-    try store.upsertRoomMember("!group:hs.example", "@extra:hs.example", "join", null);
 
     var key_manager = try key_manager_mod.KeyManager.init(
         allocator,
@@ -746,14 +868,22 @@ test "chat reuses existing dm room for target user id" {
     defer result.deinit(allocator);
 
     try std.testing.expect(state.last_url != null);
-    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/rooms/%21dm-a%3Ahs.example/send/m.room.message/") != null);
-    try std.testing.expectEqualStrings("!dm-a:hs.example", result.destination);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/rooms/%21dm-z%3Ahs.example/send/m.room.message/") != null);
+    try std.testing.expectEqualStrings("!dm-z:hs.example", result.destination);
     try std.testing.expectEqual(ops_models_mod.SendRouteKind.direct_message, result.route_kind);
-    try std.testing.expectEqual(ops_models_mod.DirectMessageResolution.existing, result.direct_message_resolution.?);
+    try std.testing.expectEqual(ops_models_mod.DirectMessageResolution.existing, result.direct_message_route.?.resolution);
     try std.testing.expectEqualStrings("@target:hs.example", result.target_user_id.?);
+
+    const route = (try store.loadDirectMessageRoute(allocator, "@local:hs.example", "@target:hs.example")) orelse return error.ExpectedRoute;
+    defer route.deinit(allocator);
+    try std.testing.expectEqualStrings("!dm-z:hs.example", route.room_id);
+    try std.testing.expectEqualStrings("existing", route.resolution);
+    try std.testing.expect(route.last_confirmed_at_ms > 0);
+    try std.testing.expect(result.direct_message_route.?.last_confirmed_at_ms.? > 0);
 }
 
-test "chat creates dm room when no existing dm is found" {
+// Regression: a persisted DM route must still guide sendDirectMessage after reopen.
+test "sendDirectMessage reuses persisted dm route after reopen" {
     const allocator = std.testing.allocator;
     var state = CaptureState{ .allocator = allocator };
     defer state.deinit();
@@ -771,6 +901,15 @@ test "chat creates dm room when no existing dm is found" {
         captureTransport,
     );
     defer matrix.deinit();
+
+    {
+        var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+        defer store.close();
+        try store.upsertDirectMessageRoute("@local:hs.example", "@target:hs.example", "!dm-z:hs.example", "existing", 1);
+        try store.upsertRoom("!dm-z:hs.example", null, null);
+        try store.upsertRoomMember("!dm-z:hs.example", "@target:hs.example", "join", null);
+        try store.upsertRoomMember("!dm-z:hs.example", "@local:hs.example", "join", null);
+    }
 
     var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
     defer store.close();
@@ -799,15 +938,158 @@ test "chat creates dm room when no existing dm is found" {
     defer result.deinit(allocator);
 
     try std.testing.expect(state.last_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/rooms/%21dm-z%3Ahs.example/send/m.room.message/") != null);
+    try std.testing.expectEqualStrings("!dm-z:hs.example", result.destination);
+    try std.testing.expectEqual(ops_models_mod.SendRouteKind.direct_message, result.route_kind);
+    try std.testing.expectEqual(ops_models_mod.DirectMessageResolution.existing, result.direct_message_route.?.resolution);
+    try std.testing.expectEqualStrings("@target:hs.example", result.target_user_id.?);
+    try std.testing.expect(result.direct_message_route.?.last_confirmed_at_ms.? > 0);
+
+    const route = (try store.loadDirectMessageRoute(allocator, "@local:hs.example", "@target:hs.example")) orelse return error.ExpectedRoute;
+    defer route.deinit(allocator);
+    try std.testing.expectEqualStrings("!dm-z:hs.example", route.room_id);
+    try std.testing.expectEqualStrings("existing", route.resolution);
+    try std.testing.expect(route.last_confirmed_at_ms > 0);
+}
+
+test "sendDirectMessage does not repair stale route into ambiguous two-person room" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+    try store.upsertDirectMessageRoute("@local:hs.example", "@target:hs.example", "!stale:hs.example", "existing", 1);
+    try store.upsertRoom("!repair:hs.example", null, null);
+    try store.upsertRoomMember("!repair:hs.example", "@target:hs.example", "join", null);
+    try store.upsertRoomMember("!repair:hs.example", "@local:hs.example", "join", null);
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const result = try sendDirectMessage(
+        allocator,
+        &store,
+        &matrix,
+        &key_manager,
+        "@local:hs.example",
+        "@target:hs.example",
+        "hello",
+        &.{},
+        null,
+    );
+    defer result.deinit(allocator);
+
+    try std.testing.expect(state.last_url != null);
     try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/rooms/%21created-dm%3Ahs.example/send/m.room.message/") != null);
     try std.testing.expectEqualStrings("!created-dm:hs.example", result.destination);
     try std.testing.expectEqual(ops_models_mod.SendRouteKind.direct_message, result.route_kind);
-    try std.testing.expectEqual(ops_models_mod.DirectMessageResolution.created, result.direct_message_resolution.?);
+    try std.testing.expectEqual(ops_models_mod.DirectMessageResolution.created, result.direct_message_route.?.resolution);
     try std.testing.expectEqualStrings("@target:hs.example", result.target_user_id.?);
+    try std.testing.expect(result.direct_message_route.?.last_confirmed_at_ms.? > 0);
+
+    const route = (try store.loadDirectMessageRoute(allocator, "@local:hs.example", "@target:hs.example")) orelse return error.ExpectedRoute;
+    defer route.deinit(allocator);
+    try std.testing.expectEqualStrings("!created-dm:hs.example", route.room_id);
+    try std.testing.expectEqualStrings("created", route.resolution);
+    try std.testing.expect(route.last_confirmed_at_ms > 0);
 
     const resolved_room_id = try store.findDirectMessageRoom(allocator, "@local:hs.example", "@target:hs.example");
     defer if (resolved_room_id) |room_id| allocator.free(room_id);
-    try std.testing.expectEqualStrings("!created-dm:hs.example", resolved_room_id.?);
+    try std.testing.expectEqualStrings("!repair:hs.example", resolved_room_id.?);
+    try std.testing.expect(!std.mem.eql(u8, result.destination, resolved_room_id.?));
+}
+
+test "chat creates dm room when stale route must be recreated" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+    try store.upsertDirectMessageRoute(
+        "@local:hs.example",
+        "@target:hs.example",
+        "!stale:hs.example",
+        "existing",
+        1,
+    );
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const result = try sendDirectMessage(
+        allocator,
+        &store,
+        &matrix,
+        &key_manager,
+        "@local:hs.example",
+        "@target:hs.example",
+        "hello",
+        &.{},
+        null,
+    );
+    defer result.deinit(allocator);
+
+    try std.testing.expect(state.last_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/rooms/%21created-dm%3Ahs.example/send/m.room.message/") != null);
+    try std.testing.expectEqualStrings("!created-dm:hs.example", result.destination);
+    try std.testing.expectEqual(ops_models_mod.SendRouteKind.direct_message, result.route_kind);
+    try std.testing.expectEqual(ops_models_mod.DirectMessageResolution.created, result.direct_message_route.?.resolution);
+    try std.testing.expectEqualStrings("@target:hs.example", result.target_user_id.?);
+    try std.testing.expect(result.direct_message_route.?.last_confirmed_at_ms.? > 0);
+
+    const route = (try store.loadDirectMessageRoute(allocator, "@local:hs.example", "@target:hs.example")) orelse return error.ExpectedRoute;
+    defer route.deinit(allocator);
+    try std.testing.expectEqualStrings("!created-dm:hs.example", route.room_id);
+    try std.testing.expectEqualStrings("created", route.resolution);
+    try std.testing.expect(route.last_confirmed_at_ms > 0);
+
+    const resolved_room_id = try store.findDirectMessageRoom(allocator, "@local:hs.example", "@target:hs.example");
+    defer if (resolved_room_id) |room_id| allocator.free(room_id);
+    try std.testing.expect(resolved_room_id == null);
 }
 
 test "sendEncryptedToDevice does not require the sync loop" {

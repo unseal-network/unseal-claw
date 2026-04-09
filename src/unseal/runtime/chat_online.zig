@@ -7,10 +7,10 @@ const chat_models_mod = @import("chat_models.zig");
 const ops_models_mod = @import("ops_models.zig");
 const setup_mod = @import("../setup.zig");
 
-const DEFAULT_REPLY_POLL_ATTEMPTS: usize = 8;
-const DEFAULT_REPLY_POLL_INTERVAL_MS: u64 = 250;
-const DEFAULT_REPLY_SYNC_TIMEOUT_MS: u32 = 1_500;
-const DEFAULT_HISTORY_LIMIT: u32 = 20;
+const DEFAULT_REPLY_POLL_ATTEMPTS: usize = 300;
+const DEFAULT_REPLY_POLL_INTERVAL_MS: u64 = 500;
+const DEFAULT_REPLY_SYNC_TIMEOUT_MS: u32 = 2_500;
+const DEFAULT_HISTORY_LIMIT: u32 = 200;
 
 pub const OnlineChatExecutor = struct {
     allocator: std.mem.Allocator,
@@ -49,6 +49,11 @@ pub const OnlineChatExecutor = struct {
         var creds = try backend.loadCredentials(self.allocator, credentials_path);
         defer creds.deinit(self.allocator);
 
+        const passive_polling = if (@hasDecl(@TypeOf(backend.*), "shouldUsePassivePolling"))
+            try backend.shouldUsePassivePolling(self.allocator, creds, credentials_path)
+        else
+            false;
+
         var session = try backend.startSession(self.allocator, creds, credentials_path);
         defer session.deinit();
 
@@ -75,7 +80,7 @@ pub const OnlineChatExecutor = struct {
             );
             defer freeHistory(self.allocator, baseline_history);
 
-            if (findAssistantReply(baseline_history, target_user_id, sent_event_id, send_started_at_ms)) |reply| {
+            if (findAssistantReply(self.allocator, baseline_history, target_user_id, sent_event_id, send_started_at_ms)) |reply| {
                 const assistant_output = reply.body orelse unreachable;
                 return try buildSingleTurnResult(
                     self.allocator,
@@ -89,9 +94,13 @@ pub const OnlineChatExecutor = struct {
             }
         }
 
+        const max_attempts = if (passive_polling) self.reply_poll_attempts else @min(self.reply_poll_attempts, @as(usize, 20));
+
         var attempt: usize = 0;
-        while (attempt < self.reply_poll_attempts) : (attempt += 1) {
-            try backend.syncOnce(self.allocator, &session, self.reply_sync_timeout_ms);
+        while (attempt < max_attempts) : (attempt += 1) {
+            if (!passive_polling) {
+                try backend.syncOnce(self.allocator, &session, self.reply_sync_timeout_ms);
+            }
 
             const history = try backend.readHistory(
                 self.allocator,
@@ -101,7 +110,7 @@ pub const OnlineChatExecutor = struct {
             );
             defer freeHistory(self.allocator, history);
 
-            if (findAssistantReply(history, target_user_id, sent_event_id, send_started_at_ms)) |reply| {
+            if (findAssistantReply(self.allocator, history, target_user_id, sent_event_id, send_started_at_ms)) |reply| {
                 const assistant_output = reply.body orelse continue;
                 return try buildSingleTurnResult(
                     self.allocator,
@@ -147,6 +156,27 @@ const DefaultBackend = struct {
             creds.user_id,
             credentials_path,
         );
+    }
+
+    fn shouldUsePassivePolling(
+        self: *DefaultBackend,
+        allocator: std.mem.Allocator,
+        creds: setup_mod.Credentials,
+        credentials_path: []const u8,
+    ) !bool {
+        _ = self;
+        var store = try setup_mod.openMatrixStoreForCredentials(
+            allocator,
+            creds.homeserver,
+            creds.user_id,
+            creds.device_id,
+            credentials_path,
+        );
+        defer store.close();
+
+        const readiness = try read_mod.readMatrixRuntimeReadiness(&store, allocator);
+        defer readiness.deinit(allocator);
+        return readiness.state == .ready;
     }
 
     fn resolveAgentUserId(
@@ -212,6 +242,7 @@ fn freeHistory(allocator: std.mem.Allocator, history: []ops_models_mod.HistoryEv
 }
 
 fn findAssistantReply(
+    allocator: std.mem.Allocator,
     history: []const ops_models_mod.HistoryEvent,
     target_user_id: []const u8,
     sent_event_id: []const u8,
@@ -226,36 +257,217 @@ fn findAssistantReply(
     }
 
     if (sent_event_order) |event_order| {
-        var candidate: ?ops_models_mod.HistoryEvent = null;
-        var candidate_order: i64 = 0;
+        return findAssistantReplyAfterOrder(allocator, history, target_user_id, sent_event_id, event_order);
+    }
+
+    return findAssistantReplyAfterTimestamp(allocator, history, target_user_id, sent_event_id, after_ms);
+}
+
+fn findAssistantReplyAfterOrder(
+    allocator: std.mem.Allocator,
+    history: []const ops_models_mod.HistoryEvent,
+    target_user_id: []const u8,
+    sent_event_id: []const u8,
+    event_order: i64,
+) ?ops_models_mod.HistoryEvent {
+    var search_after_order = event_order;
+    while (true) {
+        var first_assistant_event: ?ops_models_mod.HistoryEvent = null;
         for (history) |event| {
             if (!std.mem.eql(u8, event.sender, target_user_id)) continue;
-            if (event.body == null) continue;
             if (std.mem.eql(u8, event.event_id, sent_event_id)) continue;
-            if (event.event_order <= event_order) continue;
+            if (event.event_order <= search_after_order) continue;
 
-            if (candidate == null) {
-                candidate = event;
-                candidate_order = event.event_order;
-                continue;
-            }
-
-            if (event.event_order < candidate_order) {
-                candidate = event;
-                candidate_order = event.event_order;
+            if (first_assistant_event == null or event.event_order < first_assistant_event.?.event_order) {
+                first_assistant_event = event;
             }
         }
-        return candidate;
-    }
 
+        const first_event = first_assistant_event orelse return null;
+        if (first_event.body == null) {
+            search_after_order = first_event.event_order;
+            continue;
+        }
+
+        if (!isInterimAssistantReply(first_event)) {
+            return first_event;
+        }
+
+        return findReplacementForPlaceholder(allocator, history, target_user_id, first_event);
+    }
+}
+
+fn findAssistantReplyAfterTimestamp(
+    allocator: std.mem.Allocator,
+    history: []const ops_models_mod.HistoryEvent,
+    target_user_id: []const u8,
+    sent_event_id: []const u8,
+    after_ms: i64,
+) ?ops_models_mod.HistoryEvent {
+    var search_after_ts = after_ms;
+    var search_after_order: i64 = std.math.maxInt(i64);
+    while (true) {
+        var first_assistant_event: ?ops_models_mod.HistoryEvent = null;
+        for (history) |event| {
+            if (!std.mem.eql(u8, event.sender, target_user_id)) continue;
+            if (std.mem.eql(u8, event.event_id, sent_event_id)) continue;
+            if (event.origin_server_ts < search_after_ts) continue;
+            if (event.origin_server_ts == search_after_ts and event.event_order <= search_after_order) continue;
+
+            if (first_assistant_event == null or event.origin_server_ts < first_assistant_event.?.origin_server_ts or
+                (event.origin_server_ts == first_assistant_event.?.origin_server_ts and event.event_order < first_assistant_event.?.event_order))
+            {
+                first_assistant_event = event;
+            }
+        }
+
+        const first_event = first_assistant_event orelse return null;
+        if (first_event.body == null) {
+            search_after_ts = first_event.origin_server_ts;
+            search_after_order = first_event.event_order;
+            continue;
+        }
+
+        if (!isInterimAssistantReply(first_event)) {
+            return first_event;
+        }
+
+        return findReplacementForPlaceholder(allocator, history, target_user_id, first_event);
+    }
+}
+
+fn findReplacementForPlaceholder(
+    allocator: std.mem.Allocator,
+    history: []const ops_models_mod.HistoryEvent,
+    target_user_id: []const u8,
+    placeholder: ops_models_mod.HistoryEvent,
+) ?ops_models_mod.HistoryEvent {
+    const placeholder_metadata = parseEventRelationMetadata(allocator, placeholder);
+    defer placeholder_metadata.deinit(allocator);
+
+    var replacement: ?ops_models_mod.HistoryEvent = null;
     for (history) |event| {
         if (!std.mem.eql(u8, event.sender, target_user_id)) continue;
-        if (std.mem.eql(u8, event.event_id, sent_event_id)) continue;
-        if (event.origin_server_ts <= after_ms) continue;
+        if (event.event_order <= placeholder.event_order) continue;
         if (event.body == null) continue;
-        return event;
+        if (isInterimAssistantReply(event)) continue;
+
+        const metadata = parseEventRelationMetadata(allocator, event);
+        defer metadata.deinit(allocator);
+        const matches_placeholder_event = if (metadata.replaces_event_id) |event_id|
+            std.mem.eql(u8, event_id, placeholder.event_id)
+        else
+            false;
+        const matches_stream_id = if (placeholder_metadata.stream_id) |stream_id|
+            if (metadata.replace_stream_id) |replacement_stream_id|
+                std.mem.eql(u8, replacement_stream_id, stream_id)
+            else
+                false
+        else
+            false;
+
+        if (!matches_placeholder_event and !matches_stream_id) continue;
+        if (replacement == null or event.event_order < replacement.?.event_order) {
+            replacement = event;
+        }
     }
-    return null;
+
+    return replacement;
+}
+
+fn isInterimAssistantReply(event: ops_models_mod.HistoryEvent) bool {
+    const body = event.body orelse return false;
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    return std.mem.eql(u8, trimmed, "Thinking...");
+}
+
+const EventRelationMetadata = struct {
+    stream_id: ?[]u8 = null,
+    replace_stream_id: ?[]u8 = null,
+    replaces_event_id: ?[]u8 = null,
+
+    fn deinit(self: EventRelationMetadata, allocator: std.mem.Allocator) void {
+        if (self.stream_id) |value| allocator.free(value);
+        if (self.replace_stream_id) |value| allocator.free(value);
+        if (self.replaces_event_id) |value| allocator.free(value);
+    }
+};
+
+fn parseEventRelationMetadata(allocator: std.mem.Allocator, event: ops_models_mod.HistoryEvent) EventRelationMetadata {
+    var metadata: EventRelationMetadata = .{};
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, event.normalized_content_json, .{}) catch return metadata;
+    defer parsed.deinit();
+
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return metadata,
+    };
+    const content = if (root.get("content")) |content_value|
+        switch (content_value) {
+            .object => |object| object,
+            else => root,
+        }
+    else
+        root;
+
+    if (content.get("stream.id")) |value| {
+        const stream_id = tryDupJsonString(allocator, value) catch {
+            metadata.deinit(allocator);
+            return .{};
+        };
+        if (stream_id) |owned_stream_id| metadata.stream_id = owned_stream_id;
+    }
+    if (content.get("stream")) |stream_value| {
+        if (stream_value == .object) {
+            if (stream_value.object.get("id")) |value| {
+                const stream_id = tryDupJsonString(allocator, value) catch {
+                    metadata.deinit(allocator);
+                    return .{};
+                };
+                if (stream_id) |owned_stream_id| {
+                    if (metadata.stream_id) |existing| allocator.free(existing);
+                    metadata.stream_id = owned_stream_id;
+                }
+            }
+        }
+    }
+    if (content.get("replace_stream_id")) |value| {
+        const replace_stream_id = tryDupJsonString(allocator, value) catch {
+            metadata.deinit(allocator);
+            return .{};
+        };
+        if (replace_stream_id) |owned_replace_stream_id| metadata.replace_stream_id = owned_replace_stream_id;
+    }
+    if (content.get("m.relates_to")) |relates_value| {
+        const relates = switch (relates_value) {
+            .object => |object| object,
+            else => return metadata,
+        };
+        if (relates.get("rel_type")) |rel_type_value| {
+            const rel_type = switch (rel_type_value) {
+                .string => |string| string,
+                else => null,
+            };
+            if (rel_type != null and std.mem.eql(u8, rel_type.?, "m.replace")) {
+                if (relates.get("event_id")) |event_id_value| {
+                    const replaces_event_id = tryDupJsonString(allocator, event_id_value) catch {
+                        metadata.deinit(allocator);
+                        return .{};
+                    };
+                    if (replaces_event_id) |owned_replaces_event_id| metadata.replaces_event_id = owned_replaces_event_id;
+                }
+            }
+        }
+    }
+
+    return metadata;
+}
+
+fn tryDupJsonString(allocator: std.mem.Allocator, value: std.json.Value) !?[]u8 {
+    return switch (value) {
+        .string => |string| try allocator.dupe(u8, string),
+        else => null,
+    };
 }
 
 fn dupOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
@@ -436,6 +648,10 @@ test "online chat single turn waits for reply from local room history" {
                 .event_type = try alloc.dupe(u8, "m.room.message"),
                 .route_kind = .direct_message,
                 .direct_message_resolution = .existing,
+                .direct_message_route = .{
+                    .resolution = .existing,
+                    .last_confirmed_at_ms = std.time.milliTimestamp(),
+                },
                 .target_user_id = try alloc.dupe(u8, target_user_id),
                 .event_id = try alloc.dupe(u8, "$sent-event"),
                 .transaction_id = try alloc.dupe(u8, "ops-room-test"),
@@ -622,6 +838,10 @@ test "online chat prefers reply closest to locally persisted sent event" {
                 .event_type = try alloc.dupe(u8, "m.room.message"),
                 .route_kind = .direct_message,
                 .direct_message_resolution = .existing,
+                .direct_message_route = .{
+                    .resolution = .existing,
+                    .last_confirmed_at_ms = std.time.milliTimestamp(),
+                },
                 .target_user_id = try alloc.dupe(u8, target_user_id),
                 .event_id = try alloc.dupe(u8, "$sent-event"),
                 .transaction_id = try alloc.dupe(u8, "ops-room-test"),
@@ -740,15 +960,277 @@ test "online chat accepts same-ms reply after locally persisted sent event" {
     };
 
     const reply = findAssistantReply(
+        allocator,
         &history,
         "@agent:example.com",
         "$sent-event",
         sent_ts,
     ) orelse return error.ExpectedReply;
 
-    _ = allocator;
     try std.testing.expectEqualStrings("$same-ms-reply", reply.event_id);
     try std.testing.expectEqualStrings("same ms reply", reply.body.?);
+}
+
+test "online chat ignores interim thinking placeholder replies" {
+    const allocator = std.testing.allocator;
+    const history = [_]ops_models_mod.HistoryEvent{
+        .{
+            .event_order = 10,
+            .room_id = @constCast("!dm:example.com"),
+            .event_id = @constCast("$sent-event"),
+            .sender = @constCast("@local:example.com"),
+            .event_type = @constCast("m.room.message"),
+            .origin_server_ts = 10_000,
+            .body = @constCast("hello"),
+            .message_type = @constCast("m.text"),
+            .is_encrypted = false,
+            .is_decrypted = true,
+            .raw_content_json = @constCast("{\"body\":\"hello\"}"),
+            .normalized_content_json = @constCast("{\"body\":\"hello\"}"),
+        },
+        .{
+            .event_order = 11,
+            .room_id = @constCast("!dm:example.com"),
+            .event_id = @constCast("$thinking"),
+            .sender = @constCast("@agent:example.com"),
+            .event_type = @constCast("m.room.message"),
+            .origin_server_ts = 10_001,
+            .body = @constCast("Thinking..."),
+            .message_type = @constCast("m.text"),
+            .is_encrypted = false,
+            .is_decrypted = true,
+            .raw_content_json = @constCast("{\"body\":\"Thinking...\"}"),
+            .normalized_content_json = @constCast("{\"body\":\"Thinking...\"}"),
+        },
+        .{
+            .event_order = 12,
+            .room_id = @constCast("!dm:example.com"),
+            .event_id = @constCast("$final"),
+            .sender = @constCast("@agent:example.com"),
+            .event_type = @constCast("m.room.message"),
+            .origin_server_ts = 10_002,
+            .body = @constCast("final answer"),
+            .message_type = @constCast("m.text"),
+            .is_encrypted = false,
+            .is_decrypted = true,
+            .raw_content_json = @constCast("{\"body\":\"final answer\"}"),
+            .normalized_content_json = @constCast("{\"body\":\"final answer\"}"),
+        },
+    };
+
+    const reply = findAssistantReply(
+        allocator,
+        &history,
+        "@agent:example.com",
+        "$sent-event",
+        10_000,
+    ) orelse return error.ExpectedReply;
+
+    try std.testing.expectEqualStrings("$final", reply.event_id);
+    try std.testing.expectEqualStrings("final answer", reply.body.?);
+}
+
+test "online chat skips null-body assistant events before returning a later reply" {
+    const allocator = std.testing.allocator;
+    const history = [_]ops_models_mod.HistoryEvent{
+        .{
+            .event_order = 10,
+            .room_id = @constCast("!dm:example.com"),
+            .event_id = @constCast("$sent-event"),
+            .sender = @constCast("@local:example.com"),
+            .event_type = @constCast("m.room.message"),
+            .origin_server_ts = 10_000,
+            .body = @constCast("hello"),
+            .message_type = @constCast("m.text"),
+            .is_encrypted = false,
+            .is_decrypted = true,
+            .raw_content_json = @constCast("{\"body\":\"hello\"}"),
+            .normalized_content_json = @constCast("{\"body\":\"hello\"}"),
+        },
+        .{
+            .event_order = 11,
+            .room_id = @constCast("!dm:example.com"),
+            .event_id = @constCast("$empty"),
+            .sender = @constCast("@agent:example.com"),
+            .event_type = @constCast("m.room.message"),
+            .origin_server_ts = 10_001,
+            .body = null,
+            .message_type = @constCast("m.text"),
+            .is_encrypted = false,
+            .is_decrypted = true,
+            .raw_content_json = @constCast("{\"msgtype\":\"m.text\"}"),
+            .normalized_content_json = @constCast("{\"msgtype\":\"m.text\"}"),
+        },
+        .{
+            .event_order = 12,
+            .room_id = @constCast("!dm:example.com"),
+            .event_id = @constCast("$final"),
+            .sender = @constCast("@agent:example.com"),
+            .event_type = @constCast("m.room.message"),
+            .origin_server_ts = 10_002,
+            .body = @constCast("final answer"),
+            .message_type = @constCast("m.text"),
+            .is_encrypted = false,
+            .is_decrypted = true,
+            .raw_content_json = @constCast("{\"body\":\"final answer\"}"),
+            .normalized_content_json = @constCast("{\"body\":\"final answer\"}"),
+        },
+    };
+
+    const reply = findAssistantReply(
+        allocator,
+        &history,
+        "@agent:example.com",
+        "$sent-event",
+        10_000,
+    ) orelse return error.ExpectedReply;
+
+    try std.testing.expectEqualStrings("$final", reply.event_id);
+    try std.testing.expectEqualStrings("final answer", reply.body.?);
+}
+
+test "online chat waits for replacement instead of taking later noise after thinking placeholder" {
+    const allocator = std.testing.allocator;
+    const history = [_]ops_models_mod.HistoryEvent{
+        .{
+            .event_order = 10,
+            .room_id = @constCast("!dm:example.com"),
+            .event_id = @constCast("$sent-event"),
+            .sender = @constCast("@local:example.com"),
+            .event_type = @constCast("m.room.message"),
+            .origin_server_ts = 10_000,
+            .body = @constCast("hello"),
+            .message_type = @constCast("m.text"),
+            .is_encrypted = false,
+            .is_decrypted = true,
+            .raw_content_json = @constCast("{\"body\":\"hello\"}"),
+            .normalized_content_json = @constCast("{\"body\":\"hello\"}"),
+        },
+        .{
+            .event_order = 11,
+            .room_id = @constCast("!dm:example.com"),
+            .event_id = @constCast("$thinking"),
+            .sender = @constCast("@agent:example.com"),
+            .event_type = @constCast("m.room.message"),
+            .origin_server_ts = 10_001,
+            .body = @constCast("Thinking..."),
+            .message_type = @constCast("m.text"),
+            .is_encrypted = false,
+            .is_decrypted = true,
+            .raw_content_json = @constCast("{\"body\":\"Thinking...\",\"stream.id\":\"stream-1\"}"),
+            .normalized_content_json = @constCast("{\"body\":\"Thinking...\",\"stream.id\":\"stream-1\"}"),
+        },
+        .{
+            .event_order = 12,
+            .room_id = @constCast("!dm:example.com"),
+            .event_id = @constCast("$noise"),
+            .sender = @constCast("@agent:example.com"),
+            .event_type = @constCast("m.room.message"),
+            .origin_server_ts = 10_002,
+            .body = @constCast("other noise"),
+            .message_type = @constCast("m.text"),
+            .is_encrypted = false,
+            .is_decrypted = true,
+            .raw_content_json = @constCast("{\"body\":\"other noise\"}"),
+            .normalized_content_json = @constCast("{\"body\":\"other noise\"}"),
+        },
+    };
+
+    try std.testing.expect(findAssistantReply(
+        allocator,
+        &history,
+        "@agent:example.com",
+        "$sent-event",
+        10_000,
+    ) == null);
+}
+
+// Regression: parseEventRelationMetadata must not return slices into freed JSON parser memory.
+test "parseEventRelationMetadata returns owned relation metadata" {
+    const allocator = std.testing.allocator;
+    const event = ops_models_mod.HistoryEvent{
+        .event_order = 1,
+        .room_id = @constCast("!dm:example.com"),
+        .event_id = @constCast("$final"),
+        .sender = @constCast("@agent:example.com"),
+        .event_type = @constCast("m.room.message"),
+        .origin_server_ts = 10_002,
+        .body = @constCast("final answer"),
+        .message_type = @constCast("m.text"),
+        .is_encrypted = false,
+        .is_decrypted = true,
+        .raw_content_json = @constCast("{\"body\":\"final answer\",\"replace_stream_id\":\"stream-1\",\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":\"$thinking\"},\"stream\":{\"id\":\"stream-1\"}}"),
+        .normalized_content_json = @constCast("{\"body\":\"final answer\",\"replace_stream_id\":\"stream-1\",\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":\"$thinking\"},\"stream\":{\"id\":\"stream-1\"}}"),
+    };
+
+    const metadata = parseEventRelationMetadata(allocator, event);
+    defer metadata.deinit(allocator);
+
+    try std.testing.expect(metadata.stream_id != null);
+    try std.testing.expect(metadata.replace_stream_id != null);
+    try std.testing.expect(metadata.replaces_event_id != null);
+    try std.testing.expectEqualStrings("stream-1", metadata.stream_id.?);
+    try std.testing.expectEqualStrings("stream-1", metadata.replace_stream_id.?);
+    try std.testing.expectEqualStrings("$thinking", metadata.replaces_event_id.?);
+}
+
+test "online chat prefers replacement tied to thinking stream id" {
+    const allocator = std.testing.allocator;
+    const history = [_]ops_models_mod.HistoryEvent{
+        .{
+            .event_order = 10,
+            .room_id = @constCast("!dm:example.com"),
+            .event_id = @constCast("$sent-event"),
+            .sender = @constCast("@local:example.com"),
+            .event_type = @constCast("m.room.message"),
+            .origin_server_ts = 10_000,
+            .body = @constCast("hello"),
+            .message_type = @constCast("m.text"),
+            .is_encrypted = false,
+            .is_decrypted = true,
+            .raw_content_json = @constCast("{\"body\":\"hello\"}"),
+            .normalized_content_json = @constCast("{\"body\":\"hello\"}"),
+        },
+        .{
+            .event_order = 11,
+            .room_id = @constCast("!dm:example.com"),
+            .event_id = @constCast("$thinking"),
+            .sender = @constCast("@agent:example.com"),
+            .event_type = @constCast("m.room.message"),
+            .origin_server_ts = 10_001,
+            .body = @constCast("Thinking..."),
+            .message_type = @constCast("m.text"),
+            .is_encrypted = false,
+            .is_decrypted = true,
+            .raw_content_json = @constCast("{\"body\":\"Thinking...\",\"stream.id\":\"stream-1\"}"),
+            .normalized_content_json = @constCast("{\"body\":\"Thinking...\",\"stream.id\":\"stream-1\"}"),
+        },
+        .{
+            .event_order = 12,
+            .room_id = @constCast("!dm:example.com"),
+            .event_id = @constCast("$final"),
+            .sender = @constCast("@agent:example.com"),
+            .event_type = @constCast("m.room.message"),
+            .origin_server_ts = 10_002,
+            .body = @constCast("final answer"),
+            .message_type = @constCast("m.text"),
+            .is_encrypted = false,
+            .is_decrypted = true,
+            .raw_content_json = @constCast("{\"body\":\"final answer\",\"replace_stream_id\":\"stream-1\",\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":\"$thinking\"}}"),
+            .normalized_content_json = @constCast("{\"body\":\"final answer\",\"replace_stream_id\":\"stream-1\",\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":\"$thinking\"}}"),
+        },
+    };
+
+    const reply = findAssistantReply(
+        allocator,
+        &history,
+        "@agent:example.com",
+        "$sent-event",
+        10_000,
+    ) orelse return error.ExpectedReply;
+
+    try std.testing.expectEqualStrings("$final", reply.event_id);
+    try std.testing.expectEqualStrings("final answer", reply.body.?);
 }
 
 test "online chat accepts reply already present in baseline history after send" {
@@ -853,6 +1335,10 @@ test "online chat accepts reply already present in baseline history after send" 
                 .event_type = try alloc.dupe(u8, "m.room.message"),
                 .route_kind = .direct_message,
                 .direct_message_resolution = .existing,
+                .direct_message_route = .{
+                    .resolution = .existing,
+                    .last_confirmed_at_ms = std.time.milliTimestamp(),
+                },
                 .target_user_id = try alloc.dupe(u8, session.target_user_id),
                 .event_id = try alloc.dupe(u8, "$sent-event"),
                 .transaction_id = try alloc.dupe(u8, "ops-room-test"),

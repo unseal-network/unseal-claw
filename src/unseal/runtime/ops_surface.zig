@@ -236,7 +236,10 @@ fn openStoreForCredentials(allocator: std.mem.Allocator, creds_path: []const u8)
         creds_path,
     );
     defer allocator.free(db_path);
-    return store_mod.MatrixStore.open(allocator, db_path);
+    var store = try store_mod.MatrixStore.open(allocator, db_path);
+    errdefer store.close();
+    try store.reconcileRecoveryModeState();
+    return store;
 }
 
 pub fn renderRoomsForCredentialsPath(
@@ -248,7 +251,7 @@ pub fn renderRoomsForCredentialsPath(
     var store = try openStoreForCredentials(allocator, creds_path);
     defer store.close();
 
-    const rooms = try runtime_read_mod.listJoinedRooms(&store, allocator);
+    const rooms = try runtime_read_mod.listRooms(&store, allocator);
     defer {
         for (rooms) |*room| room.deinit(allocator);
         allocator.free(rooms);

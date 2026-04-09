@@ -37,6 +37,35 @@ pub inline fn listJoinedRooms(
     store: anytype,
     allocator: std.mem.Allocator,
 ) ![]ops_models_mod.RoomSummary {
+    const rooms = try store.getRoomsByLifecycleState(allocator, "join");
+    defer {
+        for (rooms) |*room| room.deinit(allocator);
+        allocator.free(rooms);
+    }
+
+    var normalized: std.ArrayListUnmanaged(ops_models_mod.RoomSummary) = .empty;
+    errdefer {
+        for (normalized.items) |*room| room.deinit(allocator);
+        normalized.deinit(allocator);
+    }
+
+    for (rooms) |room| {
+        const normalized_room = try ops_models_mod.buildRoomSummary(allocator, .{
+            .room_id = room.room_id,
+            .lifecycle_state = room.lifecycle_state,
+            .name = room.name,
+            .encryption_algorithm = room.encryption_algorithm,
+        });
+        try normalized.append(allocator, normalized_room);
+    }
+
+    return try normalized.toOwnedSlice(allocator);
+}
+
+pub inline fn listRooms(
+    store: anytype,
+    allocator: std.mem.Allocator,
+) ![]ops_models_mod.RoomSummary {
     const rooms = try store.getRooms(allocator);
     defer {
         for (rooms) |*room| room.deinit(allocator);
@@ -52,6 +81,7 @@ pub inline fn listJoinedRooms(
     for (rooms) |room| {
         const normalized_room = try ops_models_mod.buildRoomSummary(allocator, .{
             .room_id = room.room_id,
+            .lifecycle_state = room.lifecycle_state,
             .name = room.name,
             .encryption_algorithm = room.encryption_algorithm,
         });
@@ -235,6 +265,13 @@ fn expectStringValue(value: std.json.Value) ![]const u8 {
     };
 }
 
+fn extractEventContentObject(root: std.json.ObjectMap) std.json.ObjectMap {
+    if (root.get("content")) |content_value| {
+        if (content_value == .object) return content_value.object;
+    }
+    return root;
+}
+
 fn buildHistoryEventFromStoredEvent(
     allocator: std.mem.Allocator,
     room_id: []const u8,
@@ -265,10 +302,11 @@ fn buildHistoryEventFromStoredEvent(
     var body_value: ?[]const u8 = null;
     var message_type_value: ?[]const u8 = null;
     if (expectObjectValue(parsed.value)) |root| {
-        if (root.get("body")) |body_json| {
+        const content = extractEventContentObject(root);
+        if (content.get("body")) |body_json| {
             body_value = expectStringValue(body_json) catch null;
         }
-        if (root.get("msgtype")) |msgtype_json| {
+        if (content.get("msgtype")) |msgtype_json| {
             message_type_value = expectStringValue(msgtype_json) catch null;
         }
     } else |_| {}
@@ -350,12 +388,35 @@ pub inline fn readRuntimeOperatorStatus(
     const verification_status = try readVerificationStatus(store, allocator);
     errdefer verification_status.deinit(allocator);
 
+    const recovery_mode_markers = try store.loadRecoveryModeMarkers(allocator);
+    defer recovery_mode_markers.deinit(allocator);
+
+    const confidence_markers = try store.loadRuntimeConfidenceMarkers(allocator);
+    defer confidence_markers.deinit(allocator);
+
     const device_key_refresh_failure_markers = try store.loadDeviceKeyRefreshFailure(allocator);
     defer device_key_refresh_failure_markers.deinit(allocator);
 
     const room_key_activity_markers = try store.loadRoomKeyActivityMarkers();
     const pending_undecryptable_room_events = try store.countPendingUndecryptableRoomEvents();
     const pending_to_device_key_events = try store.countToDeviceKeyMaterialEvents();
+    const confidence = try ops_models_mod.buildMatrixRuntimeConfidenceStatus(allocator, .{
+        .sync_token_snapshot = confidence_markers.sync_token_snapshot,
+        .last_successful_sync_at_ms = confidence_markers.last_successful_sync_at_ms,
+        .last_sync_failure_at_ms = confidence_markers.last_sync_failure_at_ms,
+        .last_sync_failure_error_name = confidence_markers.last_sync_failure_error_name,
+        .last_sync_failure_error_message = confidence_markers.last_sync_failure_error_message,
+        .consecutive_sync_failures = confidence_markers.consecutive_sync_failures,
+        .last_recovery_at_ms = confidence_markers.last_recovery_at_ms,
+        .daemon_start_at_ms = confidence_markers.daemon_start_at_ms,
+        .continuity_generation = confidence_markers.continuity_generation,
+    });
+    errdefer confidence.deinit(allocator);
+    const recovery_status = try ops_models_mod.buildMatrixRuntimeRecoveryStatus(allocator, .{
+        .recovery_needed = recovery_mode_markers.recovery_needed,
+        .recovery_reason = recovery_mode_markers.recovery_reason,
+    });
+    errdefer recovery_status.deinit(allocator);
     const device_key_refresh_failure = try ops_models_mod.buildMatrixRuntimeDeviceKeyRefreshFailureStatus(allocator, .{
         .last_failed_at_ms = device_key_refresh_failure_markers.last_failed_at_ms,
         .user_id = device_key_refresh_failure_markers.user_id,
@@ -366,6 +427,8 @@ pub inline fn readRuntimeOperatorStatus(
 
     return .{
         .verification_status = verification_status,
+        .recovery_status = recovery_status,
+        .confidence = confidence,
         .pending_undecryptable_room_events = pending_undecryptable_room_events,
         .pending_to_device_key_events = pending_to_device_key_events,
         .device_key_refresh_failure = device_key_refresh_failure,
@@ -470,6 +533,10 @@ const FakeRuntimeStore = struct {
     profile_scope: ?store_mod.ProfileScope,
     device_keys: []store_mod.UserDeviceKeyRow,
     verification_markers: store_mod.VerificationMarkers,
+    recovery_mode_markers: store_mod.RecoveryModeMarkers = .{
+        .recovery_needed = false,
+        .recovery_reason = null,
+    },
     device_key_refresh_failure: store_mod.DeviceKeyRefreshFailureMarkers = .{
         .last_failed_at_ms = null,
         .user_id = null,
@@ -480,6 +547,17 @@ const FakeRuntimeStore = struct {
         .last_import_at_ms = null,
         .last_request_at_ms = null,
         .last_withheld_at_ms = null,
+    },
+    runtime_confidence: store_mod.RuntimeConfidenceSnapshot = .{
+        .sync_token_snapshot = null,
+        .last_successful_sync_at_ms = null,
+        .last_sync_failure_at_ms = null,
+        .last_sync_failure_error_name = null,
+        .last_sync_failure_error_message = null,
+        .consecutive_sync_failures = 0,
+        .last_recovery_at_ms = null,
+        .daemon_start_at_ms = null,
+        .continuity_generation = null,
     },
     sync_token: ?[]u8,
     last_successful_sync_at_ms: ?i64,
@@ -500,7 +578,9 @@ const FakeRuntimeStore = struct {
         for (self.device_keys) |*device| device.deinit(self.allocator);
         self.allocator.free(self.device_keys);
         self.verification_markers.deinit(self.allocator);
+        self.recovery_mode_markers.deinit(self.allocator);
         self.device_key_refresh_failure.deinit(self.allocator);
+        self.runtime_confidence.deinit(self.allocator);
         if (self.sync_token) |value| self.allocator.free(value);
         self.health.deinit(self.allocator);
     }
@@ -519,6 +599,7 @@ const FakeRuntimeStore = struct {
     fn cloneRoom(self: *FakeRuntimeStore, room: store_mod.RoomRow) !store_mod.RoomRow {
         return .{
             .room_id = try self.allocator.dupe(u8, room.room_id),
+            .lifecycle_state = try self.allocator.dupe(u8, room.lifecycle_state),
             .name = if (room.name) |value| try self.allocator.dupe(u8, value) else null,
             .encryption_algorithm = if (room.encryption_algorithm) |value| try self.allocator.dupe(u8, value) else null,
         };
@@ -618,6 +699,25 @@ const FakeRuntimeStore = struct {
         }
 
         for (self.rooms) |room| {
+            try rooms.append(allocator, try self.cloneRoom(room));
+        }
+
+        return try rooms.toOwnedSlice(allocator);
+    }
+
+    fn getRoomsByLifecycleState(
+        self: *FakeRuntimeStore,
+        allocator: std.mem.Allocator,
+        lifecycle_state: []const u8,
+    ) ![]store_mod.RoomRow {
+        var rooms: std.ArrayListUnmanaged(store_mod.RoomRow) = .empty;
+        errdefer {
+            for (rooms.items) |*room| room.deinit(allocator);
+            rooms.deinit(allocator);
+        }
+
+        for (self.rooms) |room| {
+            if (!std.mem.eql(u8, room.lifecycle_state, lifecycle_state)) continue;
             try rooms.append(allocator, try self.cloneRoom(room));
         }
 
@@ -761,6 +861,13 @@ const FakeRuntimeStore = struct {
         };
     }
 
+    fn loadRecoveryModeMarkers(self: *FakeRuntimeStore, allocator: std.mem.Allocator) !store_mod.RecoveryModeMarkers {
+        return .{
+            .recovery_needed = self.recovery_mode_markers.recovery_needed,
+            .recovery_reason = if (self.recovery_mode_markers.recovery_reason) |value| try allocator.dupe(u8, value) else null,
+        };
+    }
+
     fn loadDeviceKeyRefreshFailure(self: *FakeRuntimeStore, allocator: std.mem.Allocator) !store_mod.DeviceKeyRefreshFailureMarkers {
         return .{
             .last_failed_at_ms = self.device_key_refresh_failure.last_failed_at_ms,
@@ -832,6 +939,20 @@ const FakeRuntimeStore = struct {
             .consecutive_failures = self.health.consecutive_failures,
         };
     }
+
+    fn loadRuntimeConfidenceMarkers(self: *FakeRuntimeStore, allocator: std.mem.Allocator) !store_mod.RuntimeConfidenceSnapshot {
+        return .{
+            .sync_token_snapshot = if (self.runtime_confidence.sync_token_snapshot) |value| try allocator.dupe(u8, value) else null,
+            .last_successful_sync_at_ms = self.runtime_confidence.last_successful_sync_at_ms,
+            .last_sync_failure_at_ms = self.runtime_confidence.last_sync_failure_at_ms,
+            .last_sync_failure_error_name = if (self.runtime_confidence.last_sync_failure_error_name) |value| try allocator.dupe(u8, value) else null,
+            .last_sync_failure_error_message = if (self.runtime_confidence.last_sync_failure_error_message) |value| try allocator.dupe(u8, value) else null,
+            .consecutive_sync_failures = self.runtime_confidence.consecutive_sync_failures,
+            .last_recovery_at_ms = self.runtime_confidence.last_recovery_at_ms,
+            .daemon_start_at_ms = self.runtime_confidence.daemon_start_at_ms,
+            .continuity_generation = self.runtime_confidence.continuity_generation,
+        };
+    }
 };
 
 test "Matrix read runtime helpers prefer decrypted room message bodies" {
@@ -888,7 +1009,7 @@ test "Matrix read runtime helpers normalize room and member summaries" {
     const allocator = std.testing.allocator;
     var fake_store = FakeRuntimeStore{
         .allocator = allocator,
-        .rooms = try allocator.alloc(store_mod.RoomRow, 1),
+        .rooms = try allocator.alloc(store_mod.RoomRow, 3),
         .members = try allocator.alloc(store_mod.RoomMemberRow, 1),
         .events = &[_]store_mod.StoredEvent{},
         .profile_scope = null,
@@ -913,8 +1034,21 @@ test "Matrix read runtime helpers normalize room and member summaries" {
 
     fake_store.rooms[0] = .{
         .room_id = try allocator.dupe(u8, "!alpha:hs"),
+        .lifecycle_state = try allocator.dupe(u8, "join"),
         .name = try allocator.dupe(u8, "Alpha"),
         .encryption_algorithm = try allocator.dupe(u8, "m.megolm.v1.aes-sha2"),
+    };
+    fake_store.rooms[1] = .{
+        .room_id = try allocator.dupe(u8, "!beta:hs"),
+        .lifecycle_state = try allocator.dupe(u8, "invite"),
+        .name = try allocator.dupe(u8, "Beta"),
+        .encryption_algorithm = null,
+    };
+    fake_store.rooms[2] = .{
+        .room_id = try allocator.dupe(u8, "!gamma:hs"),
+        .lifecycle_state = try allocator.dupe(u8, "leave"),
+        .name = null,
+        .encryption_algorithm = null,
     };
     fake_store.members[0] = .{
         .user_id = try allocator.dupe(u8, "@alice:hs"),
@@ -922,15 +1056,28 @@ test "Matrix read runtime helpers normalize room and member summaries" {
         .display_name = try allocator.dupe(u8, "Alice"),
     };
 
-    const rooms = try listJoinedRooms(&fake_store, allocator);
+    const rooms = try listRooms(&fake_store, allocator);
     defer {
         for (rooms) |*room| room.deinit(allocator);
         allocator.free(rooms);
     }
-    try std.testing.expectEqual(@as(usize, 1), rooms.len);
+    try std.testing.expectEqual(@as(usize, 3), rooms.len);
     try std.testing.expectEqualStrings("!alpha:hs", rooms[0].room_id);
+    try std.testing.expectEqualStrings("join", rooms[0].lifecycle_state);
     try std.testing.expectEqualStrings("Alpha", rooms[0].name.?);
     try std.testing.expectEqualStrings("m.megolm.v1.aes-sha2", rooms[0].encryption_algorithm.?);
+    try std.testing.expectEqualStrings("!beta:hs", rooms[1].room_id);
+    try std.testing.expectEqualStrings("invite", rooms[1].lifecycle_state);
+    try std.testing.expectEqualStrings("!gamma:hs", rooms[2].room_id);
+    try std.testing.expectEqualStrings("leave", rooms[2].lifecycle_state);
+
+    const joined_rooms = try listJoinedRooms(&fake_store, allocator);
+    defer {
+        for (joined_rooms) |*room| room.deinit(allocator);
+        allocator.free(joined_rooms);
+    }
+    try std.testing.expectEqual(@as(usize, 1), joined_rooms.len);
+    try std.testing.expectEqualStrings("!alpha:hs", joined_rooms[0].room_id);
 
     const members = try listRoomMembers(&fake_store, allocator, "!alpha:hs");
     defer {
@@ -1143,6 +1290,17 @@ test "Matrix read runtime helpers return consolidated runtime status" {
             .last_request_at_ms = 5_000,
             .last_withheld_at_ms = 6_000,
         },
+        .runtime_confidence = .{
+            .sync_token_snapshot = try allocator.dupe(u8, "s1"),
+            .last_successful_sync_at_ms = 1_000,
+            .last_sync_failure_at_ms = null,
+            .last_sync_failure_error_name = null,
+            .last_sync_failure_error_message = null,
+            .consecutive_sync_failures = 0,
+            .last_recovery_at_ms = 1_250,
+            .daemon_start_at_ms = 900,
+            .continuity_generation = 7,
+        },
         .sync_token = try allocator.dupe(u8, "s1"),
         .last_successful_sync_at_ms = 1_000,
         .health = .{
@@ -1197,6 +1355,17 @@ test "Matrix read runtime helpers return consolidated runtime status" {
     try std.testing.expect(status.operator_status.verification_status.current_device_is_cross_signed);
     try std.testing.expectEqual(@as(u32, 1), status.operator_status.pending_undecryptable_room_events);
     try std.testing.expectEqual(@as(u32, 1), status.operator_status.pending_to_device_key_events);
+    try std.testing.expectEqualStrings("s1", status.operator_status.confidence.sync_token_snapshot.?);
+    try std.testing.expectEqual(@as(i64, 1_000), status.operator_status.confidence.last_successful_sync_at_ms.?);
+    try std.testing.expect(status.operator_status.confidence.last_sync_failure_at_ms == null);
+    try std.testing.expect(status.operator_status.confidence.last_sync_failure_error_name == null);
+    try std.testing.expect(status.operator_status.confidence.last_sync_failure_error_message == null);
+    try std.testing.expectEqual(@as(u32, 0), status.operator_status.confidence.consecutive_sync_failures);
+    try std.testing.expectEqual(@as(i64, 1_250), status.operator_status.confidence.last_recovery_at_ms.?);
+    try std.testing.expectEqual(@as(i64, 900), status.operator_status.confidence.daemon_start_at_ms.?);
+    try std.testing.expectEqual(@as(i64, 7), status.operator_status.confidence.continuity_generation.?);
+    try std.testing.expect(!status.operator_status.recovery_status.recovery_needed);
+    try std.testing.expect(status.operator_status.recovery_status.recovery_reason == null);
     try std.testing.expectEqual(@as(i64, 3_000), status.operator_status.device_key_refresh_failure.last_failed_at_ms.?);
     try std.testing.expectEqualStrings("@bob:example.com", status.operator_status.device_key_refresh_failure.user_id.?);
     try std.testing.expectEqual(@as(i64, 4_000), status.operator_status.room_key_activity.last_import_at_ms.?);

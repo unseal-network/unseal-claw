@@ -8,6 +8,52 @@ const runtime_root = @import("runtime/root.zig");
 const chat_repl_mod = @import("runtime/chat_repl.zig");
 const setup_mod = @import("setup.zig");
 const ops_models_mod = @import("runtime/ops_models.zig");
+const read_mod = @import("runtime/read.zig");
+const ingress_mod = @import("runtime/ingress.zig");
+
+fn ensureLocalRuntimeReady(
+    allocator: std.mem.Allocator,
+    credentials_path: []const u8,
+    creds: setup_mod.Credentials,
+) !void {
+    var store = try setup_mod.openMatrixStoreForCredentials(
+        allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        credentials_path,
+    );
+    defer store.close();
+
+    const readiness = try read_mod.readMatrixRuntimeReadiness(&store, allocator);
+    defer readiness.deinit(allocator);
+
+    if (readiness.state != .ready) return error.RuntimeNotReady;
+}
+
+fn requestContextViaImmediateIngress(
+    runner: *LocalChatExecutor,
+    agent_selector: []const u8,
+    credentials_path: []const u8,
+    creds: setup_mod.Credentials,
+    transport: setup_mod.TransportFn,
+) !void {
+    try ensureLocalRuntimeReady(runner.allocator, credentials_path, creds);
+
+    var runtime = try ingress_mod.IngressRuntime.initFromLogin(
+        runner.allocator,
+        creds.homeserver,
+        credentials_path,
+        transport,
+        creds.access_token,
+        creds.device_id,
+        creds.user_id,
+    );
+    defer runtime.deinit();
+
+    try runtime.requestContextFromSelectedAgent(agent_selector, "chat-local-refresh");
+}
+
 const requester_impl = if (builtin.is_test)
     struct {
         fn requestContextViaIngress(
@@ -21,27 +67,19 @@ const requester_impl = if (builtin.is_test)
     }
 else
     struct {
-        const ingress_mod = @import("runtime/ingress.zig");
-
         fn requestContextViaIngress(
             runner: *LocalChatExecutor,
             agent_selector: []const u8,
             credentials_path: []const u8,
             creds: setup_mod.Credentials,
         ) !void {
-            var runtime = try ingress_mod.IngressRuntime.initFromLogin(
-                runner.allocator,
-                creds.homeserver,
+            return requestContextViaImmediateIngress(
+                runner,
+                agent_selector,
                 credentials_path,
+                creds,
                 setup_mod.stdTransport,
-                creds.access_token,
-                creds.device_id,
-                creds.user_id,
             );
-            defer runtime.deinit();
-
-            try runtime.start();
-            try runtime.requestContextFromSelectedAgent(agent_selector, "chat-local-refresh");
         }
     };
 
@@ -59,6 +97,74 @@ pub const ParsedCli = struct {
     repl: bool = false,
     output_mode: OutputMode = .text,
 };
+
+const TestIngressTransportState = struct {
+    query_keys_calls: usize = 0,
+    claim_keys_calls: usize = 0,
+    send_to_device_calls: usize = 0,
+    sync_calls: usize = 0,
+    list_agents_calls: usize = 0,
+};
+
+var test_ingress_transport_state: ?*TestIngressTransportState = null;
+
+fn testIngressTransport(
+    allocator: std.mem.Allocator,
+    req: setup_mod.HttpRequest,
+) !setup_mod.HttpResponse {
+    const state = test_ingress_transport_state orelse return error.TestUnexpectedResult;
+
+    if (std.mem.indexOf(u8, req.url, "/chatbot/v1/agents") != null) {
+        state.list_agents_calls += 1;
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(
+                u8,
+                \\[{"id":"agent-kimi","user_id":"@kimi:keepsecret.io","display_name":"Kimi"}]
+            ),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/keys/query") != null) {
+        state.query_keys_calls += 1;
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(
+                u8,
+                \\{"device_keys":{"@kimi:keepsecret.io":{"KIMIDEV":{"user_id":"@kimi:keepsecret.io","device_id":"KIMIDEV","keys":{"curve25519:KIMIDEV":"curve-kimi","ed25519:KIMIDEV":"ed-kimi"}}}}}
+            ),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/keys/claim") != null) {
+        state.claim_keys_calls += 1;
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(
+                u8,
+                \\{"one_time_keys":{"@kimi:keepsecret.io":{"KIMIDEV":{"signed_curve25519:AAAA":{"key":"otk-kimi"}}}}}
+            ),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/sendToDevice/") != null) {
+        state.send_to_device_calls += 1;
+        return .{ .status = 200, .body = try allocator.dupe(u8, "{}") };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/sync") != null) {
+        state.sync_calls += 1;
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(
+                u8,
+                \\{"next_batch":"s1","to_device":{"events":[]},"rooms":{"join":{}},"device_lists":{"changed":[]}}
+            ),
+        };
+    }
+
+    return .{ .status = 200, .body = try allocator.dupe(u8, "{}") };
+}
 
 const USAGE =
     \\Usage:
@@ -228,7 +334,7 @@ fn writeSingleTurnResult(writer: anytype, result: SingleTurnResult) !void {
     try writer.print("{}", .{result.session_turn_index});
     try writer.writeAll(",\"room_history_count\":");
     try writer.print("{}", .{result.room_history_count});
-    var first_extra = true;
+    var first_extra = false;
     try writeOptionalJsonStringField(writer, &first_extra, "dm_room_id", result.dm_room_id);
     try writeOptionalRouteKindField(writer, &first_extra, "route_kind", result.route_kind);
     try writeOptionalDmResolutionField(writer, &first_extra, "direct_message_resolution", result.direct_message_resolution);
@@ -654,4 +760,100 @@ test "run online chat json includes dm and reply metadata" {
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"route_kind\":\"direct_message\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"reply_event_id\":\"$reply-event\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"assistant_output\":\"assistant reply\"") != null);
+    // Regression: single-turn output must not surface the legacy repaired DM resolution.
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"repaired\"") == null);
+}
+
+test "local ingress refresh requires a ready runtime session" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(root_dir);
+
+    const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
+    defer testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
+    defer testing.allocator.free(creds_path);
+    try makeCredentialsFixture(testing.allocator, creds_path);
+
+    var creds = (try setup_mod.loadCredentials(testing.allocator, creds_path)) orelse return error.TestUnexpectedResult;
+    defer creds.deinit(testing.allocator);
+
+    var runner = LocalChatExecutor.init(testing.allocator);
+    defer runner.deinit();
+
+    var state = TestIngressTransportState{};
+    test_ingress_transport_state = &state;
+    defer test_ingress_transport_state = null;
+
+    try testing.expectError(
+        error.RuntimeNotReady,
+        requestContextViaImmediateIngress(
+            &runner,
+            "@kimi:keepsecret.io",
+            creds_path,
+            creds,
+            testIngressTransport,
+        ),
+    );
+
+    try testing.expectEqual(@as(usize, 0), state.list_agents_calls);
+    try testing.expectEqual(@as(usize, 0), state.send_to_device_calls);
+    try testing.expectEqual(@as(usize, 0), state.sync_calls);
+}
+
+test "local ingress refresh sends context request without starting an extra sync loop" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(root_dir);
+
+    const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
+    defer testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
+    defer testing.allocator.free(creds_path);
+    try makeCredentialsFixture(testing.allocator, creds_path);
+
+    var creds = (try setup_mod.loadCredentials(testing.allocator, creds_path)) orelse return error.TestUnexpectedResult;
+    defer creds.deinit(testing.allocator);
+
+    var store = try setup_mod.openMatrixStoreForCredentials(
+        testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer store.close();
+    try store.recordRuntimeStartup();
+    try store.recordSyncSuccess();
+
+    var runner = LocalChatExecutor.init(testing.allocator);
+    defer runner.deinit();
+
+    var state = TestIngressTransportState{};
+    test_ingress_transport_state = &state;
+    defer test_ingress_transport_state = null;
+
+    try requestContextViaImmediateIngress(
+        &runner,
+        "@kimi:keepsecret.io",
+        creds_path,
+        creds,
+        testIngressTransport,
+    );
+
+    try testing.expectEqual(@as(usize, 1), state.list_agents_calls);
+    try testing.expect(state.query_keys_calls >= 1);
+    try testing.expect(state.claim_keys_calls >= 1);
+    try testing.expectEqual(@as(usize, 1), state.send_to_device_calls);
+    try testing.expectEqual(@as(usize, 0), state.sync_calls);
 }

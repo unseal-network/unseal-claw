@@ -8,6 +8,9 @@ const runtime_read_mod = @import("../runtime/read.zig");
 const store_mod = @import("store.zig");
 const log = std.log.scoped(.matrix_daemon);
 const health = @import("../../health.zig");
+const ROOM_LIFECYCLE_JOIN = "join";
+const ROOM_LIFECYCLE_INVITE = "invite";
+const ROOM_LIFECYCLE_LEAVE = "leave";
 const key_manager_mod = if (builtin.is_test) struct {
     pub const PendingA2DEvent = struct {
         sender_key: []u8,
@@ -2526,6 +2529,84 @@ test "MatrixDaemon.syncOnce stores joined room state members and timeline" {
     try std.testing.expectEqual(@as(usize, 1), events.len);
     try std.testing.expectEqualStrings("$timeline-1", events[0].event_id);
     try std.testing.expectEqualStrings("m.room.message", events[0].event_type);
+}
+
+test "MatrixDaemon.syncOnce stores invited and left room lifecycle projections and replays idempotently" {
+    var test_store = try openTestStore();
+    defer test_store.store.close();
+    defer test_store.tmp_dir.cleanup();
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "access-token",
+        "DEVICE",
+        syncTransportWithLifecycleRooms,
+    );
+    defer client.deinit();
+
+    var key_manager = key_manager_mod.KeyManager{};
+    defer key_manager.pending_a2d.deinit(std.testing.allocator);
+    var daemon = MatrixDaemon.init(std.testing.allocator, &client, &test_store.store, &key_manager);
+    defer daemon.deinit();
+
+    try daemon.syncOnce(std.testing.allocator);
+
+    const rooms = try test_store.store.getRooms(std.testing.allocator);
+    defer {
+        for (rooms) |*room| room.deinit(std.testing.allocator);
+        std.testing.allocator.free(rooms);
+    }
+    try std.testing.expectEqual(@as(usize, 3), rooms.len);
+    try std.testing.expectEqualStrings("join", rooms[0].lifecycle_state);
+    try std.testing.expectEqualStrings("invite", rooms[1].lifecycle_state);
+    try std.testing.expectEqualStrings("leave", rooms[2].lifecycle_state);
+
+    const invite_members = try test_store.store.getRoomMembers(std.testing.allocator, "!invite:hs");
+    defer {
+        for (invite_members) |*member| member.deinit(std.testing.allocator);
+        std.testing.allocator.free(invite_members);
+    }
+    try std.testing.expectEqual(@as(usize, 1), invite_members.len);
+    try std.testing.expectEqualStrings("invite", invite_members[0].membership);
+
+    const invite_state = try test_store.store.getRoomStateRows(std.testing.allocator, "!invite:hs");
+    defer {
+        for (invite_state) |*row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(invite_state);
+    }
+    try std.testing.expectEqual(@as(usize, 1), invite_state.len);
+    try std.testing.expectEqualStrings("m.room.member", invite_state[0].event_type);
+    try std.testing.expect(std.mem.indexOf(u8, invite_state[0].content_json, "\"membership\":\"invite\"") != null);
+
+    const leave_members = try test_store.store.getRoomMembers(std.testing.allocator, "!leave:hs");
+    defer {
+        for (leave_members) |*member| member.deinit(std.testing.allocator);
+        std.testing.allocator.free(leave_members);
+    }
+    try std.testing.expectEqual(@as(usize, 1), leave_members.len);
+    try std.testing.expectEqualStrings("leave", leave_members[0].membership);
+
+    const leave_state = try test_store.store.getRoomStateRows(std.testing.allocator, "!leave:hs");
+    defer {
+        for (leave_state) |*row| row.deinit(std.testing.allocator);
+        std.testing.allocator.free(leave_state);
+    }
+    try std.testing.expectEqual(@as(usize, 1), leave_state.len);
+    try std.testing.expectEqualStrings("m.room.member", leave_state[0].event_type);
+    try std.testing.expect(std.mem.indexOf(u8, leave_state[0].content_json, "\"membership\":\"leave\"") != null);
+
+    const rooms_count = try countRows(&test_store.store, "SELECT COUNT(*) FROM rooms");
+    const room_members_count = try countRows(&test_store.store, "SELECT COUNT(*) FROM room_members");
+    const room_state_count = try countRows(&test_store.store, "SELECT COUNT(*) FROM room_state");
+    const room_events_count = try countRows(&test_store.store, "SELECT COUNT(*) FROM room_events");
+
+    try daemon.syncOnce(std.testing.allocator);
+
+    try std.testing.expectEqual(rooms_count, try countRows(&test_store.store, "SELECT COUNT(*) FROM rooms"));
+    try std.testing.expectEqual(room_members_count, try countRows(&test_store.store, "SELECT COUNT(*) FROM room_members"));
+    try std.testing.expectEqual(room_state_count, try countRows(&test_store.store, "SELECT COUNT(*) FROM room_state"));
+    try std.testing.expectEqual(room_events_count, try countRows(&test_store.store, "SELECT COUNT(*) FROM room_events"));
 }
 
 test "MatrixDaemon.syncOnce stores decrypted joined room events when megolm session exists" {

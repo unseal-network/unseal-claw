@@ -14,6 +14,7 @@ const api_unseal_mod = @import("matrix/api_unseal.zig");
 const client_mod = @import("matrix/client.zig");
 const events_mod = @import("matrix/events.zig");
 const store_mod = @import("matrix/store.zig");
+const device_verification_mod = @import("crypto/device_verification.zig");
 const key_manager_mod = @import("crypto/key_manager.zig");
 const olm_mod = @import("crypto/olm.zig");
 const ops_models_mod = @import("runtime/ops_models.zig");
@@ -72,6 +73,13 @@ pub const RepairCommand = union(enum) {
     retry_pending_a2d,
     refresh_device_keys,
     request_room_key,
+    export_keys,
+    import_keys: struct {
+        source: []const u8,
+    },
+    restore_secret_storage: struct {
+        recovery_key_file: []const u8,
+    },
     reset_olm_session: struct {
         sender_key: []const u8,
     },
@@ -139,6 +147,37 @@ pub fn parseCli(allocator: std.mem.Allocator, args: []const []const u8) !ParsedC
             const parsed = parseOutputModeArgs(args[2..]);
             if (parsed.args.len != 0) return error.InvalidArguments;
             return .{ .command = .{ .repair = .request_room_key }, .output_mode = parsed.output_mode };
+        }
+        if (std.mem.eql(u8, repair_cmd, "export-keys")) {
+            const parsed = parseOutputModeArgs(args[2..]);
+            if (parsed.args.len != 0) return error.InvalidArguments;
+            return .{ .command = .{ .repair = .export_keys }, .output_mode = parsed.output_mode };
+        }
+        if (std.mem.eql(u8, repair_cmd, "import-keys")) {
+            const parsed = parseOutputModeArgs(args[2..]);
+            if (parsed.args.len != 1) return error.InvalidArguments;
+            return .{ .command = .{ .repair = .{ .import_keys = .{ .source = parsed.args[0] } } }, .output_mode = parsed.output_mode };
+        }
+        if (std.mem.eql(u8, repair_cmd, "restore-secret-storage")) {
+            const parsed = parseOutputModeArgs(args[2..]);
+            var recovery_key_file: ?[]const u8 = null;
+            var i: usize = 0;
+            while (i < parsed.args.len) {
+                const flag = parsed.args[i];
+                i += 1;
+
+                if (std.mem.eql(u8, flag, "--recovery-key-file")) {
+                    if (recovery_key_file != null or i >= parsed.args.len) return error.InvalidArguments;
+                    recovery_key_file = parsed.args[i];
+                    i += 1;
+                    continue;
+                }
+
+                return error.InvalidArguments;
+            }
+
+            if (recovery_key_file == null) return error.InvalidArguments;
+            return .{ .command = .{ .repair = .{ .restore_secret_storage = .{ .recovery_key_file = recovery_key_file.? } } }, .output_mode = parsed.output_mode };
         }
         if (std.mem.eql(u8, repair_cmd, "reset-olm-session")) {
             const parsed = parseOutputModeArgs(args[2..]);
@@ -487,6 +526,23 @@ fn renderSendResult(writer: anytype, result: ops_models_mod.SendResult, mode: op
             } else {
                 try writer.writeAll("null");
             }
+            try writer.writeAll(",\"direct_message_route\":");
+            if (result.direct_message_route) |route| {
+                try writer.writeByte('{');
+                try writer.writeAll("\"room_id\":");
+                try writeJsonString(writer, result.destination);
+                try writer.writeAll(",\"resolution\":");
+                try writeJsonString(writer, directMessageResolutionString(route.resolution));
+                try writer.writeAll(",\"last_confirmed_at_ms\":");
+                if (route.last_confirmed_at_ms) |confirmed_at_ms| {
+                    try writer.print("{d}", .{confirmed_at_ms});
+                } else {
+                    try writer.writeAll("null");
+                }
+                try writer.writeByte('}');
+            } else {
+                try writer.writeAll("null");
+            }
             try writer.writeAll(",\"target_user_id\":");
             if (result.target_user_id) |target_user_id| {
                 try writeJsonString(writer, target_user_id);
@@ -611,6 +667,9 @@ fn repairCommandName(repair: RepairCommand) []const u8 {
         .retry_pending_a2d => "retry-pending-a2d",
         .refresh_device_keys => "refresh-device-keys",
         .request_room_key => "request-room-key",
+        .export_keys => "export-keys",
+        .import_keys => "import-keys",
+        .restore_secret_storage => "restore-secret-storage",
         .reset_olm_session => "reset-olm-session",
         .rotate_outbound_session => "rotate-outbound-session",
     };
@@ -670,11 +729,382 @@ fn renderRepairNotSupported(
     }
 }
 
+fn renderRepairNoTarget(
+    stdout: anytype,
+    stderr: anytype,
+    repair: RepairCommand,
+    mode: ops_render_mod.OutputMode,
+    reason: []const u8,
+) !void {
+    _ = stderr;
+    switch (mode) {
+        .text => try stdout.print("repair\t{s}\tno-target\t{s}\n", .{ repairCommandName(repair), reason }),
+        .json => {
+            try stdout.writeByte('{');
+            try stdout.writeAll("\"repair\":");
+            try writeJsonString(stdout, repairCommandName(repair));
+            try stdout.writeAll(",\"status\":");
+            try writeJsonString(stdout, "no-target");
+            try stdout.writeAll(",\"reason\":");
+            try writeJsonString(stdout, reason);
+            try stdout.writeByte('}');
+            try stdout.writeByte('\n');
+        },
+    }
+}
+
+fn countRows(store: *store_mod.MatrixStore, sql: []const u8) !u32 {
+    if (!build_options.enable_sqlite) return error.SqliteDisabled;
+    var stmt: ?*c.sqlite3_stmt = null;
+    if (c.sqlite3_prepare_v2(store.db, sql.ptr, @intCast(sql.len), &stmt, null) != c.SQLITE_OK) {
+        return error.SqlitePrepareFailed;
+    }
+    defer _ = c.sqlite3_finalize(stmt);
+
+    if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return error.SqliteStepFailed;
+    return @intCast(c.sqlite3_column_int(stmt, 0));
+}
+
+fn renderRepairInvalidInput(
+    stdout: anytype,
+    stderr: anytype,
+    repair: RepairCommand,
+    mode: ops_render_mod.OutputMode,
+    reason: []const u8,
+) !void {
+    switch (mode) {
+        .text => try stderr.print("repair\t{s}\tinvalid\t{s}\n", .{ repairCommandName(repair), reason }),
+        .json => {
+            try stdout.writeByte('{');
+            try stdout.writeAll("\"repair\":");
+            try writeJsonString(stdout, repairCommandName(repair));
+            try stdout.writeAll(",\"status\":");
+            try writeJsonString(stdout, "invalid");
+            try stdout.writeAll(",\"reason\":");
+            try writeJsonString(stdout, reason);
+            try stdout.writeByte('}');
+            try stdout.writeByte('\n');
+        },
+    }
+}
+
+fn renderRecoveryKeyTransferOk(
+    stdout: anytype,
+    stderr: anytype,
+    repair: RepairCommand,
+    mode: ops_render_mod.OutputMode,
+    summary: ops_models_mod.MatrixRecoveryKeyTransferSummary,
+    recovery_mode: store_mod.RecoveryModeMarkers,
+) !void {
+    switch (mode) {
+        .text => {
+            try stdout.print("repair\t{s}\tok\n", .{repairCommandName(repair)});
+            try ops_render_mod.renderMatrixRecoveryKeyTransferSummary(stdout, summary, .text);
+            try stdout.writeAll("transfer.local_state_persisted\ttrue\n");
+            try stdout.writeAll("transfer.network_request_sent\tfalse\n");
+            try stdout.writeAll("transfer.partial_success\tfalse\n");
+            try stdout.print("recovery_needed\t{}\n", .{recovery_mode.recovery_needed});
+            if (recovery_mode.recovery_reason) |value| {
+                try stdout.print("recovery_reason\t{s}\n", .{value});
+            } else {
+                try stdout.writeAll("recovery_reason\t<none>\n");
+            }
+        },
+        .json => {
+            try stdout.writeByte('{');
+            try stdout.writeAll("\"repair\":");
+            try writeJsonString(stdout, repairCommandName(repair));
+            try stdout.writeAll(",\"status\":");
+            try writeJsonString(stdout, "ok");
+            try stdout.writeAll(",\"summary\":");
+            try stdout.writeByte('{');
+            try stdout.writeAll("\"format_version\":");
+            try stdout.print("{d}", .{summary.format_version});
+            try stdout.writeAll(",\"has_olm_account\":");
+            try stdout.print("{}", .{summary.has_olm_account});
+            try stdout.writeAll(",\"olm_session_count\":");
+            try stdout.print("{d}", .{summary.olm_session_count});
+            try stdout.writeAll(",\"pending_olm_session_count\":");
+            try stdout.print("{d}", .{summary.pending_olm_session_count});
+            try stdout.writeAll(",\"megolm_inbound_count\":");
+            try stdout.print("{d}", .{summary.megolm_inbound_count});
+            try stdout.writeAll(",\"megolm_outbound_count\":");
+            try stdout.print("{d}", .{summary.megolm_outbound_count});
+            try stdout.writeAll(",\"device_key_count\":");
+            try stdout.print("{d}", .{summary.device_key_count});
+            try stdout.writeAll(",\"trust_payloads_present\":");
+            try stdout.print("{}", .{summary.trust_payloads_present});
+            try stdout.writeByte('}');
+            try stdout.writeAll(",\"transfer\":{");
+            try stdout.writeAll("\"local_state_persisted\":true");
+            try stdout.writeAll(",\"network_request_sent\":false");
+            try stdout.writeAll(",\"partial_success\":false");
+            try stdout.writeByte('}');
+            try stdout.writeAll(",\"recovery_needed\":");
+            try stdout.print("{}", .{recovery_mode.recovery_needed});
+            try stdout.writeAll(",\"recovery_reason\":");
+            if (recovery_mode.recovery_reason) |value| {
+                try writeJsonString(stdout, value);
+            } else {
+                try stdout.writeAll("null");
+            }
+            try stdout.writeByte('}');
+            try stdout.writeByte('\n');
+        },
+    }
+    _ = stderr;
+}
+
+fn renderRequestRoomKeyOkJson(
+    stdout: anytype,
+    repair: RepairCommand,
+    request: struct {
+        room_id: []const u8,
+        sender: []const u8,
+        sender_key: []const u8,
+        target_device_id: []const u8,
+        session_id: []const u8,
+        event_id: []const u8,
+    },
+) !void {
+    try stdout.writeByte('{');
+    try stdout.writeAll("\"repair\":");
+    try writeJsonString(stdout, repairCommandName(repair));
+    try stdout.writeAll(",\"status\":");
+    try writeJsonString(stdout, "ok");
+    try stdout.writeAll(",\"request\":{");
+    try stdout.writeAll("\"local_state_reserved\":true");
+    try stdout.writeAll(",\"network_request_sent\":true");
+    try stdout.writeAll(",\"bounded\":true");
+    try stdout.writeAll(",\"request_count\":1");
+    try stdout.writeAll(",\"room_id\":");
+    try writeJsonString(stdout, request.room_id);
+    try stdout.writeAll(",\"sender\":");
+    try writeJsonString(stdout, request.sender);
+    try stdout.writeAll(",\"sender_key\":");
+    try writeJsonString(stdout, request.sender_key);
+    try stdout.writeAll(",\"target_device_id\":");
+    try writeJsonString(stdout, request.target_device_id);
+    try stdout.writeAll(",\"session_id\":");
+    try writeJsonString(stdout, request.session_id);
+    try stdout.writeAll(",\"event_id\":");
+    try writeJsonString(stdout, request.event_id);
+    try stdout.writeByte('}');
+    try stdout.writeByte('}');
+    try stdout.writeByte('\n');
+}
+
+fn renderRefreshDeviceKeysOkJson(
+    stdout: anytype,
+    repair: RepairCommand,
+    target_count: u32,
+    success_count: u32,
+    failure_count: u32,
+) !void {
+    try stdout.writeByte('{');
+    try stdout.writeAll("\"repair\":");
+    try writeJsonString(stdout, repairCommandName(repair));
+    try stdout.writeAll(",\"status\":");
+    try writeJsonString(stdout, "ok");
+    try stdout.writeAll(",\"refresh\":{");
+    try stdout.writeAll("\"scope\":");
+    try writeJsonString(stdout, "current-profile+joined-room-members");
+    try stdout.writeAll(",\"target_count\":");
+    try stdout.print("{d}", .{target_count});
+    try stdout.writeAll(",\"success_count\":");
+    try stdout.print("{d}", .{success_count});
+    try stdout.writeAll(",\"failure_count\":");
+    try stdout.print("{d}", .{failure_count});
+    try stdout.writeAll(",\"partial_success\":");
+    try stdout.print("{}", .{failure_count > 0});
+    try stdout.writeAll(",\"local_state_persisted\":true");
+    try stdout.writeAll(",\"network_request_sent\":true");
+    try stdout.writeByte('}');
+    try stdout.writeByte('}');
+    try stdout.writeByte('\n');
+}
+
+fn renderRefreshDeviceKeysFailureJson(
+    stdout: anytype,
+    repair: RepairCommand,
+    target_count: u32,
+    success_count: u32,
+    failure_count: u32,
+    err: anyerror,
+) !void {
+    try stdout.writeByte('{');
+    try stdout.writeAll("\"repair\":");
+    try writeJsonString(stdout, repairCommandName(repair));
+    try stdout.writeAll(",\"status\":");
+    try writeJsonString(stdout, if (success_count > 0) "partial-failure" else "failed");
+    try stdout.writeAll(",\"refresh\":{");
+    try stdout.writeAll("\"scope\":");
+    try writeJsonString(stdout, "current-profile+joined-room-members");
+    try stdout.writeAll(",");
+    try stdout.writeAll("\"target_count\":");
+    try stdout.print("{d}", .{target_count});
+    try stdout.writeAll(",\"success_count\":");
+    try stdout.print("{d}", .{success_count});
+    try stdout.writeAll(",\"failure_count\":");
+    try stdout.print("{d}", .{failure_count});
+    try stdout.writeAll(",\"partial_success\":");
+    try stdout.print("{}", .{success_count > 0 and failure_count > 0});
+    try stdout.writeAll(",\"local_state_persisted\":");
+    try stdout.print("{}", .{success_count > 0});
+    try stdout.writeAll(",\"network_request_sent\":");
+    try stdout.print("{}", .{success_count > 0});
+    try stdout.writeAll(",\"error_name\":");
+    try writeJsonString(stdout, @errorName(err));
+    try stdout.writeByte('}');
+    try stdout.writeByte('}');
+    try stdout.writeByte('\n');
+}
+
+fn renderRecoveryKeyExportOk(
+    stdout: anytype,
+    repair: RepairCommand,
+    mode: ops_render_mod.OutputMode,
+    summary: store_mod.RecoveryKeyBundleSummary,
+    bundle_json: []const u8,
+) !void {
+    const transfer_summary = ops_models_mod.MatrixRecoveryKeyTransferSummary{
+        .format_version = summary.format_version,
+        .has_olm_account = summary.has_olm_account,
+        .olm_session_count = summary.olm_session_count,
+        .pending_olm_session_count = summary.pending_olm_session_count,
+        .megolm_inbound_count = summary.megolm_inbound_count,
+        .megolm_outbound_count = summary.megolm_outbound_count,
+        .device_key_count = summary.device_key_count,
+        .trust_payloads_present = summary.trust_payloads_present,
+    };
+
+    switch (mode) {
+        .text => {
+            try stdout.print("repair\t{s}\tok\n", .{repairCommandName(repair)});
+            try stdout.writeAll("export.local_state_written\ttrue\n");
+            try stdout.writeAll("export.network_request_sent\tfalse\n");
+            try stdout.writeAll("export.partial_success\tfalse\n");
+            try ops_render_mod.renderMatrixRecoveryKeyTransferSummary(stdout, transfer_summary, .text);
+            try stdout.writeAll(bundle_json);
+        },
+        .json => {
+            try stdout.writeByte('{');
+            try stdout.writeAll("\"repair\":");
+            try writeJsonString(stdout, repairCommandName(repair));
+            try stdout.writeAll(",\"status\":");
+            try writeJsonString(stdout, "ok");
+            try stdout.writeAll(",\"summary\":{");
+            try stdout.writeAll("\"format_version\":");
+            try stdout.print("{d}", .{summary.format_version});
+            try stdout.writeAll(",\"has_olm_account\":");
+            try stdout.print("{}", .{summary.has_olm_account});
+            try stdout.writeAll(",\"olm_session_count\":");
+            try stdout.print("{d}", .{summary.olm_session_count});
+            try stdout.writeAll(",\"pending_olm_session_count\":");
+            try stdout.print("{d}", .{summary.pending_olm_session_count});
+            try stdout.writeAll(",\"megolm_inbound_count\":");
+            try stdout.print("{d}", .{summary.megolm_inbound_count});
+            try stdout.writeAll(",\"megolm_outbound_count\":");
+            try stdout.print("{d}", .{summary.megolm_outbound_count});
+            try stdout.writeAll(",\"device_key_count\":");
+            try stdout.print("{d}", .{summary.device_key_count});
+            try stdout.writeAll(",\"trust_payloads_present\":");
+            try stdout.print("{}", .{summary.trust_payloads_present});
+            try stdout.writeByte('}');
+            try stdout.writeAll(",\"export\":{");
+            try stdout.writeAll("\"local_state_written\":true");
+            try stdout.writeAll(",\"network_request_sent\":false");
+            try stdout.writeAll(",\"partial_success\":false");
+            try stdout.writeByte('}');
+            try stdout.writeAll(",\"bundle\":");
+            try stdout.writeAll(bundle_json);
+            try stdout.writeByte('}');
+            try stdout.writeByte('\n');
+        },
+    }
+}
+
+fn restoreStatusString(status: device_verification_mod.DeviceVerification.SecretStorageRestoreStatus) []const u8 {
+    return switch (status) {
+        .restored => "restored",
+        .unavailable => "unavailable",
+        .incomplete => "incomplete",
+        .invalid_key => "invalid-key",
+    };
+}
+
+fn renderSecretStorageRestoreResult(
+    stdout: anytype,
+    repair: RepairCommand,
+    mode: ops_render_mod.OutputMode,
+    result: device_verification_mod.DeviceVerification.SecretStorageRestoreResult,
+) !void {
+    switch (mode) {
+        .text => {
+            try stdout.print("repair\t{s}\t{s}\n", .{ repairCommandName(repair), restoreStatusString(result.status) });
+            try stdout.print("restore.remote_trust_updated\t{}\n", .{result.remote_trust_updated});
+            try stdout.print("restore.local_state_persisted\t{}\n", .{result.local_state_persisted});
+            try stdout.print("restore.recovery_needed_cleared\t{}\n", .{result.recovery_marker_cleared});
+            try stdout.print("restore.partial_success\t{}\n", .{result.status == .incomplete});
+            if (result.reason) |reason| {
+                try stdout.print("restore.reason\t{s}\n", .{reason});
+            } else {
+                try stdout.writeAll("restore.reason\t<none>\n");
+            }
+        },
+        .json => {
+            try stdout.writeByte('{');
+            try stdout.writeAll("\"repair\":");
+            try writeJsonString(stdout, repairCommandName(repair));
+            try stdout.writeAll(",\"status\":");
+            try writeJsonString(stdout, restoreStatusString(result.status));
+            try stdout.writeAll(",\"restore\":{");
+            try stdout.writeAll("\"remote_trust_updated\":");
+            try stdout.print("{}", .{result.remote_trust_updated});
+            try stdout.writeAll(",\"local_state_persisted\":");
+            try stdout.print("{}", .{result.local_state_persisted});
+            try stdout.writeAll(",\"recovery_needed_cleared\":");
+            try stdout.print("{}", .{result.recovery_marker_cleared});
+            try stdout.writeAll(",\"partial_success\":");
+            try stdout.print("{}", .{result.status == .incomplete});
+            try stdout.writeAll(",\"reason\":");
+            if (result.reason) |reason| {
+                try writeJsonString(stdout, reason);
+            } else {
+                try stdout.writeAll("null");
+            }
+            try stdout.writeByte('}');
+            try stdout.writeByte('}');
+            try stdout.writeByte('\n');
+        },
+    }
+}
+
 fn repairArgsWantJson(args: []const []const u8) bool {
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--json")) return true;
     }
     return false;
+}
+
+fn findDeviceIdByIdentityKey(
+    allocator: std.mem.Allocator,
+    store: *store_mod.MatrixStore,
+    user_id: []const u8,
+    identity_key: []const u8,
+) !?[]u8 {
+    const devices = try store.listDeviceKeysForUser(allocator, user_id);
+    defer {
+        for (devices) |device| device.deinit(allocator);
+        allocator.free(devices);
+    }
+
+    for (devices) |device| {
+        if (std.mem.eql(u8, device.identity_key, identity_key)) {
+            return try allocator.dupe(u8, device.device_id);
+        }
+    }
+    return null;
 }
 
 fn renderRepairParseErrorJson(
@@ -712,9 +1142,151 @@ fn runRepairCommand(
             try renderRepairNotSupported(stdout, stderr, repair, mode, "pending A2D dispatches are in-memory daemon state");
             return error.NotSupported;
         },
+        .export_keys => {
+            var store = try openStoreForCredentials(allocator, creds_path);
+            defer store.close();
+            var bundle_buf: std.ArrayListUnmanaged(u8) = .empty;
+            defer bundle_buf.deinit(allocator);
+            const summary = store.writeRecoveryKeyBundleJson(bundle_buf.writer(allocator), allocator) catch |err| switch (err) {
+                error.MissingRecoveryAccount => {
+                    try renderRepairInvalidInput(stdout, stderr, repair, mode, "no Olm account stored");
+                    return err;
+                },
+                else => return err,
+            };
+            try renderRecoveryKeyExportOk(stdout, repair, mode, summary, bundle_buf.items);
+        },
+        .import_keys => |import_keys| {
+            var store = try openStoreForCredentials(allocator, creds_path);
+            defer store.close();
+
+            const bundle_json = loadRecoveryBundleSourceJson(allocator, import_keys.source) catch |err| switch (err) {
+                error.InvalidRecoveryBundle => {
+                    try renderRepairInvalidInput(stdout, stderr, repair, mode, "recovery bundle source unreadable");
+                    return err;
+                },
+                else => return err,
+            };
+            defer allocator.free(bundle_json);
+
+            const summary = store.importRecoveryKeyBundleJson(allocator, bundle_json) catch |err| switch (err) {
+                error.InvalidRecoveryBundle => {
+                    try renderRepairInvalidInput(stdout, stderr, repair, mode, "malformed or unsupported recovery bundle");
+                    return err;
+                },
+                error.UnsupportedRecoveryBundleVersion => {
+                    try renderRepairInvalidInput(stdout, stderr, repair, mode, "unsupported recovery bundle version");
+                    return err;
+                },
+                else => return err,
+            };
+
+            const recovery_mode = try store.loadRecoveryModeMarkers(allocator);
+            defer recovery_mode.deinit(allocator);
+
+            try renderRecoveryKeyTransferOk(stdout, stderr, repair, mode, ops_models_mod.MatrixRecoveryKeyTransferSummary{
+                .format_version = summary.format_version,
+                .has_olm_account = summary.has_olm_account,
+                .olm_session_count = summary.olm_session_count,
+                .pending_olm_session_count = summary.pending_olm_session_count,
+                .megolm_inbound_count = summary.megolm_inbound_count,
+                .megolm_outbound_count = summary.megolm_outbound_count,
+                .device_key_count = summary.device_key_count,
+                .trust_payloads_present = summary.trust_payloads_present,
+            }, recovery_mode);
+        },
+        .restore_secret_storage => |restore_secret_storage| {
+            var ops_client = try loadOpsClient(allocator, creds_path);
+            defer ops_client.deinit(allocator);
+            var store = try openStoreForCredentials(allocator, creds_path);
+            defer store.close();
+            const recovery_key = loadRecoveryKeyFile(allocator, restore_secret_storage.recovery_key_file) catch |err| switch (err) {
+                error.InvalidRecoveryKeyInput => {
+                    try renderRepairInvalidInput(stdout, stderr, repair, mode, "recovery key file unreadable or empty");
+                    return err;
+                },
+                else => return err,
+            };
+            defer allocator.free(recovery_key);
+            var device_verification = device_verification_mod.DeviceVerification.init(
+                allocator,
+                ops_client.creds.homeserver,
+                ops_client.creds.access_token,
+                ops_client.creds.device_id,
+                ops_client.creds.user_id,
+                false,
+            );
+            defer device_verification.deinit();
+
+            const result = try device_verification.restoreCrossSigningFromRecoveryKey(
+                ops_client.matrix.transport,
+                &store,
+                recovery_key,
+            );
+            defer result.deinit(allocator);
+
+            try renderSecretStorageRestoreResult(stdout, repair, mode, result);
+        },
         .request_room_key => {
-            try renderRepairNotSupported(stdout, stderr, repair, mode, "room-key request repair is not wired to a send primitive yet");
-            return error.NotSupported;
+            var ops_client = try loadOpsClient(allocator, creds_path);
+            defer ops_client.deinit(allocator);
+            var store = try openStoreForCredentials(allocator, creds_path);
+            defer store.close();
+            var key_manager = try key_manager_mod.KeyManager.init(
+                allocator,
+                &store,
+                &ops_client.matrix,
+                ops_client.creds.device_id,
+                extractServerName(ops_client.creds.user_id),
+            );
+            defer key_manager.deinit();
+
+            const repair_target = try store.reserveNextRoomEventRepairRequest(allocator) orelse {
+                try renderRepairNoTarget(stdout, stderr, repair, mode, "no pending undecryptable room events");
+                return;
+            };
+            defer repair_target.deinit(allocator);
+
+            const maybe_target_device_id = blk: {
+                errdefer store.requeueRoomEventRepairRequest(repair_target.event_id) catch {};
+                break :blk try findDeviceIdByIdentityKey(
+                    allocator,
+                    &store,
+                    repair_target.sender,
+                    repair_target.sender_key,
+                );
+            };
+            const target_device_id = maybe_target_device_id orelse {
+                try store.requeueRoomEventRepairRequest(repair_target.event_id);
+                try renderRepairNoTarget(stdout, stderr, repair, mode, "no matching device key for the stored sender key");
+                return;
+            };
+            defer allocator.free(target_device_id);
+
+            {
+                errdefer store.requeueRoomEventRepairRequest(repair_target.event_id) catch {};
+                try key_manager.requestRoomKeyRepair(
+                    allocator,
+                    repair_target.sender,
+                    target_device_id,
+                    repair_target.room_id,
+                    repair_target.sender_key,
+                    repair_target.session_id,
+                    repair_target.event_id,
+                );
+            }
+
+            switch (mode) {
+                .text => try renderRepairOk(stdout, repair, mode, "local_state=requested; network_request=sent; bounded=1"),
+                .json => try renderRequestRoomKeyOkJson(stdout, repair, .{
+                    .room_id = repair_target.room_id,
+                    .sender = repair_target.sender,
+                    .sender_key = repair_target.sender_key,
+                    .target_device_id = target_device_id,
+                    .session_id = repair_target.session_id,
+                    .event_id = repair_target.event_id,
+                }),
+            }
         },
         .refresh_device_keys => {
             var ops_client = try loadOpsClient(allocator, creds_path);
@@ -740,10 +1312,13 @@ fn runRepairCommand(
             var first_error: ?anyerror = null;
             var attempted: bool = false;
             var saw_failure: bool = false;
+            var success_count: u32 = 0;
+            var failure_count: u32 = 0;
             for (targets) |target_user_id| {
                 attempted = true;
                 key_manager.refreshDeviceKeysForUser(allocator, target_user_id) catch |err| {
                     saw_failure = true;
+                    failure_count += 1;
                     if (first_error == null) first_error = err;
                     store.recordDeviceKeyRefreshFailure(
                         target_user_id,
@@ -752,6 +1327,7 @@ fn runRepairCommand(
                     ) catch {};
                     continue;
                 };
+                success_count += 1;
             }
 
             if (attempted and !saw_failure) {
@@ -759,11 +1335,18 @@ fn runRepairCommand(
             }
 
             if (first_error) |err| {
+                if (mode == .json) {
+                    try renderRefreshDeviceKeysFailureJson(stdout, repair, @as(u32, @intCast(targets.len)), success_count, failure_count, err);
+                    return error.RefreshDeviceKeysFailed;
+                }
                 try stderr.print("repair\trefresh-device-keys\tfailed\t{s}\n", .{@errorName(err)});
                 return err;
             }
 
-            try renderRepairOk(stdout, repair, mode, "scope=current-profile+joined-room-members");
+            switch (mode) {
+                .text => try renderRepairOk(stdout, repair, mode, "scope=current-profile+joined-room-members"),
+                .json => try renderRefreshDeviceKeysOkJson(stdout, repair, @as(u32, @intCast(targets.len)), success_count, failure_count),
+            }
         },
         .reset_olm_session => |reset_olm_session| {
             var store = try openStoreForCredentials(allocator, creds_path);
@@ -811,7 +1394,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
             var store = try openStoreForCredentials(allocator, creds_path);
             defer store.close();
 
-            const rooms = try runtime_read_mod.listJoinedRooms(&store, allocator);
+            const rooms = try runtime_read_mod.listRooms(&store, allocator);
             defer {
                 for (rooms) |*room| room.deinit(allocator);
                 allocator.free(rooms);
@@ -826,6 +1409,24 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
         },
         .verification_status => {
             try renderVerificationStatusForCredentialsPath(allocator, creds_path, out, parsed.output_mode);
+        },
+        .to_device => |to_device| {
+            try ops_surface_mod.renderToDeviceForCredentialsPath(
+                allocator,
+                creds_path,
+                to_device.filter,
+                out,
+                parsed.output_mode,
+            );
+        },
+        .room_state => |room_state| {
+            try ops_surface_mod.renderRoomStateForCredentialsPath(
+                allocator,
+                creds_path,
+                room_state.room_id,
+                out,
+                parsed.output_mode,
+            );
         },
         .members => |members| {
             var store = try openStoreForCredentials(allocator, creds_path);
@@ -969,12 +1570,19 @@ pub fn printUsage(writer: anytype) !void {
         \\  unseal ops to-device [--event-type <type>] [--inner-type <type>] [--sender <user-id>] [--transaction-id <txn>] [--json]
         \\
         \\Repair commands:
-        \\  repair commands may mutate local store and/or send Matrix requests
+        \\  repair commands may mutate local store and/or send Matrix network requests
         \\  repair refresh-device-keys refreshes the current profile user plus joined-room members only
+        \\  repair request-room-key reserves the oldest eligible repair candidate locally, then sends one Matrix room-key request, or reports no-target
+        \\  repair export-keys writes a deterministic local recovery bundle to stdout; no Matrix request is sent
+        \\  repair import-keys <bundle-json-or-path> restores a bounded local recovery bundle and updates local recovery state
+        \\  repair restore-secret-storage --recovery-key-file <path> restores cross-signing state from secret storage when available and may be partial
         \\  repair reset-olm-session and repair rotate-outbound-session are idempotent and may no-op if nothing matches
         \\  unseal ops repair retry-pending-a2d [--json]
         \\  unseal ops repair refresh-device-keys [--json]
         \\  unseal ops repair request-room-key [--json]
+        \\  unseal ops repair export-keys [--json]
+        \\  unseal ops repair import-keys <bundle-json-or-path> [--json]
+        \\  unseal ops repair restore-secret-storage --recovery-key-file <path> [--json]
         \\  unseal ops repair reset-olm-session <sender-key> [--json]
         \\  unseal ops repair rotate-outbound-session <room-id> [--json]
         \\
@@ -1037,6 +1645,119 @@ fn currentOpsTransport() client_mod.TransportFn {
     return opsTransport;
 }
 
+fn base58EncodeForTest(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    var digits = try allocator.alloc(u8, input.len * 2 + 1);
+    defer allocator.free(digits);
+
+    var digits_len: usize = 1;
+    digits[0] = 0;
+
+    for (input) |byte| {
+        var carry: u32 = byte;
+        var i: usize = 0;
+        while (i < digits_len) : (i += 1) {
+            const value: u32 = @as(u32, digits[i]) * 256 + carry;
+            digits[i] = @intCast(value % 58);
+            carry = value / 58;
+        }
+        while (carry > 0) {
+            digits[digits_len] = @intCast(carry % 58);
+            digits_len += 1;
+            carry /= 58;
+        }
+    }
+
+    var leading_zero_count: usize = 0;
+    while (leading_zero_count < input.len and input[leading_zero_count] == 0) {
+        leading_zero_count += 1;
+    }
+
+    const out = try allocator.alloc(u8, leading_zero_count + digits_len);
+    errdefer allocator.free(out);
+
+    var out_index: usize = 0;
+    while (out_index < leading_zero_count) : (out_index += 1) {
+        out[out_index] = alphabet[0];
+    }
+
+    var digit_index: usize = 0;
+    while (digit_index < digits_len) : (digit_index += 1) {
+        out[leading_zero_count + digit_index] = alphabet[digits[digits_len - 1 - digit_index]];
+    }
+
+    return out;
+}
+
+fn buildRecoveryKeyForTest(allocator: std.mem.Allocator, raw_key: [32]u8) ![]u8 {
+    var payload: [35]u8 = undefined;
+    payload[0] = 0x8b;
+    payload[1] = 0x01;
+    @memcpy(payload[2..34], &raw_key);
+
+    var parity: u8 = 0;
+    for (payload[0..34]) |byte| {
+        parity ^= byte;
+    }
+    payload[34] = parity;
+
+    return base58EncodeForTest(allocator, payload[0..35]);
+}
+
+const RestoreTransportMode = enum {
+    unavailable,
+    incomplete,
+};
+
+var restore_transport_mode: RestoreTransportMode = .unavailable;
+
+fn restoreSecretStorageTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !client_mod.HttpResponse {
+    if (std.mem.indexOf(u8, req.url, "m.secret_storage.default_key") != null) {
+        return switch (restore_transport_mode) {
+            .unavailable => .{
+                .status = 404,
+                .body = try allocator.dupe(u8, "{}"),
+            },
+            .incomplete => .{
+                .status = 200,
+                .body = try allocator.dupe(u8, "{\"key\":\"restore-key\"}"),
+            },
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "m.secret_storage.key.restore-key") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{\"iv\":\"AAAAAAAAAAAAAAAAAAAAAA==\",\"mac\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}"),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "account_data/m.cross_signing.self_signing") != null) {
+        return switch (restore_transport_mode) {
+            .unavailable => .{
+                .status = 404,
+                .body = try allocator.dupe(u8, "{}"),
+            },
+            .incomplete => .{
+                .status = 200,
+                .body = try allocator.dupe(u8, "{}"),
+            },
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/keys/signatures/upload") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{}"),
+        };
+    }
+
+    return .{
+        .status = 500,
+        .body = try allocator.dupe(u8, "unexpected restore transport call"),
+    };
+}
+
 fn loadOpsClient(allocator: std.mem.Allocator, creds_path: []const u8) !LoadedOpsClient {
     var creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
     errdefer creds.deinit(allocator);
@@ -1079,6 +1800,31 @@ fn openStoreForCredentials(allocator: std.mem.Allocator, creds_path: []const u8)
         creds.device_id,
         creds_path,
     );
+}
+
+const MAX_RECOVERY_BUNDLE_BYTES = 64 * 1024 * 1024;
+
+fn loadRecoveryBundleSourceJson(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
+    const trimmed = std.mem.trim(u8, source, " \t\r\n");
+    if (trimmed.len > 0 and (trimmed[0] == '{' or trimmed[0] == '[')) {
+        if (source.len > MAX_RECOVERY_BUNDLE_BYTES) return error.InvalidRecoveryBundle;
+        return allocator.dupe(u8, trimmed);
+    }
+
+    return std.fs.cwd().readFileAlloc(allocator, trimmed, MAX_RECOVERY_BUNDLE_BYTES) catch
+        return error.InvalidRecoveryBundle;
+}
+
+fn loadRecoveryKeyFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const key = std.fs.cwd().readFileAlloc(allocator, path, 8 * 1024) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidRecoveryKeyInput,
+    };
+    defer allocator.free(key);
+
+    const trimmed = std.mem.trim(u8, key, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidRecoveryKeyInput;
+    return allocator.dupe(u8, trimmed);
 }
 
 fn absolutePathExists(path: []const u8) bool {
@@ -1129,6 +1875,31 @@ fn repairQueryKeysTransport(
         .status = 200,
         .body = try allocator.dupe(u8, response),
     };
+}
+
+fn repairRefreshDeviceKeysPartialTransport(
+    allocator: std.mem.Allocator,
+    req: client_mod.HttpRequest,
+) anyerror!client_mod.HttpResponse {
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/keys/query") == null) {
+        return error.UnexpectedRequest;
+    }
+
+    const body = req.body orelse return error.MissingRequestBody;
+    if (std.mem.indexOf(u8, body, "@bob:example.com") != null) {
+        return .{
+            .status = 500,
+            .body = try allocator.dupe(u8, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"refresh failure\"}"),
+        };
+    }
+    if (std.mem.indexOf(u8, body, "@alice:example.com") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{\"device_keys\":{\"@alice:example.com\":{\"CURRENT\":{\"user_id\":\"@alice:example.com\",\"device_id\":\"CURRENT\",\"keys\":{\"curve25519:CURRENT\":\"curve-current\",\"ed25519:CURRENT\":\"sign-current\"}}}}}"),
+        };
+    }
+
+    return error.UnexpectedUser;
 }
 
 test "parseCli parses history with explicit limit" {
@@ -1215,8 +1986,29 @@ test "parseCli parses runtime-status command" {
     }
 }
 
+test "parseCli parses restore-secret-storage recovery key file flag" {
+    var parsed = try parseCli(std.testing.allocator, &.{
+        "repair",
+        "restore-secret-storage",
+        "--recovery-key-file",
+        "/tmp/recovery-key.txt",
+        "--json",
+    });
+    defer parsed.deinit(std.testing.allocator);
+    switch (parsed.command) {
+        .repair => |repair| switch (repair) {
+            .restore_secret_storage => |restore_secret_storage| {
+                try std.testing.expectEqualStrings("/tmp/recovery-key.txt", restore_secret_storage.recovery_key_file);
+            },
+            else => return error.UnexpectedCommand,
+        },
+        else => return error.UnexpectedCommand,
+    }
+    try std.testing.expectEqual(ops_render_mod.OutputMode.json, parsed.output_mode);
+}
+
 test "parseCli parses devices command" {
-    var parsed = try parseCli(std.testing.allocator, &.{"devices", "--json"});
+    var parsed = try parseCli(std.testing.allocator, &.{ "devices", "--json" });
     defer parsed.deinit(std.testing.allocator);
     switch (parsed.command) {
         .devices => {},
@@ -1260,7 +2052,7 @@ test "parseCli parses to-device and room-state commands" {
     }
     try std.testing.expectEqual(ops_render_mod.OutputMode.json, to_device.output_mode);
 
-    var room_state = try parseCli(std.testing.allocator, &.{"room-state", "!room:hs"});
+    var room_state = try parseCli(std.testing.allocator, &.{ "room-state", "!room:hs" });
     defer room_state.deinit(std.testing.allocator);
     switch (room_state.command) {
         .room_state => |value| try std.testing.expectEqualStrings("!room:hs", value.room_id),
@@ -1270,7 +2062,7 @@ test "parseCli parses to-device and room-state commands" {
 }
 
 test "parseCli parses repair commands" {
-    var refresh = try parseCli(std.testing.allocator, &.{"repair", "refresh-device-keys", "--json"});
+    var refresh = try parseCli(std.testing.allocator, &.{ "repair", "refresh-device-keys", "--json" });
     defer refresh.deinit(std.testing.allocator);
     switch (refresh.command) {
         .repair => |repair| switch (repair) {
@@ -1281,7 +2073,7 @@ test "parseCli parses repair commands" {
     }
     try std.testing.expectEqual(ops_render_mod.OutputMode.json, refresh.output_mode);
 
-    var reset = try parseCli(std.testing.allocator, &.{"repair", "reset-olm-session", "sender-key"});
+    var reset = try parseCli(std.testing.allocator, &.{ "repair", "reset-olm-session", "sender-key" });
     defer reset.deinit(std.testing.allocator);
     switch (reset.command) {
         .repair => |repair| switch (repair) {
@@ -1292,7 +2084,7 @@ test "parseCli parses repair commands" {
     }
     try std.testing.expectEqual(ops_render_mod.OutputMode.text, reset.output_mode);
 
-    var rotate = try parseCli(std.testing.allocator, &.{"repair", "rotate-outbound-session", "!room:hs", "--json"});
+    var rotate = try parseCli(std.testing.allocator, &.{ "repair", "rotate-outbound-session", "!room:hs", "--json" });
     defer rotate.deinit(std.testing.allocator);
     switch (rotate.command) {
         .repair => |repair| switch (repair) {
@@ -1302,6 +2094,28 @@ test "parseCli parses repair commands" {
         else => return error.UnexpectedCommand,
     }
     try std.testing.expectEqual(ops_render_mod.OutputMode.json, rotate.output_mode);
+
+    var export_keys = try parseCli(std.testing.allocator, &.{ "repair", "export-keys" });
+    defer export_keys.deinit(std.testing.allocator);
+    switch (export_keys.command) {
+        .repair => |repair| switch (repair) {
+            .export_keys => {},
+            else => return error.UnexpectedCommand,
+        },
+        else => return error.UnexpectedCommand,
+    }
+    try std.testing.expectEqual(ops_render_mod.OutputMode.text, export_keys.output_mode);
+
+    var import_keys = try parseCli(std.testing.allocator, &.{ "repair", "import-keys", "{\"format\":\"nullclaw.matrix.recovery-keys\"}", "--json" });
+    defer import_keys.deinit(std.testing.allocator);
+    switch (import_keys.command) {
+        .repair => |repair| switch (repair) {
+            .import_keys => |value| try std.testing.expectEqualStrings("{\"format\":\"nullclaw.matrix.recovery-keys\"}", value.source),
+            else => return error.UnexpectedCommand,
+        },
+        else => return error.UnexpectedCommand,
+    }
+    try std.testing.expectEqual(ops_render_mod.OutputMode.json, import_keys.output_mode);
 }
 
 test "repair retry-pending-a2d reports not supported explicitly" {
@@ -1314,7 +2128,7 @@ test "repair retry-pending-a2d reports not supported explicitly" {
         error.NotSupported,
         run(
             std.testing.allocator,
-            &.{"repair", "retry-pending-a2d"},
+            &.{ "repair", "retry-pending-a2d" },
             stdout_buf.writer(std.testing.allocator),
             stderr_buf.writer(std.testing.allocator),
         ),
@@ -1333,7 +2147,7 @@ test "repair retry-pending-a2d reports not supported in json mode" {
         error.NotSupported,
         run(
             std.testing.allocator,
-            &.{"repair", "retry-pending-a2d", "--json"},
+            &.{ "repair", "retry-pending-a2d", "--json" },
             stdout_buf.writer(std.testing.allocator),
             stderr_buf.writer(std.testing.allocator),
         ),
@@ -1344,25 +2158,365 @@ test "repair retry-pending-a2d reports not supported in json mode" {
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
-test "repair request-room-key reports not supported in json mode" {
+test "repair request-room-key sends one bounded Matrix request" {
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+    ops_test_transport = captureTransport;
+    defer ops_test_transport = null;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
+        .access_token = try std.testing.allocator.dupe(u8, "token"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVICE"),
+        .user_id = try std.testing.allocator.dupe(u8, "@local:hs.example"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+
+    {
+        var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+        defer store.close();
+        try store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
+        try store.saveDeviceKey("@alice:hs.example", "ALICEDEV", "curve-alice", "sign-alice", "{\"device_id\":\"ALICEDEV\"}", false);
+        try store.insertRoomEvent(
+            "$repair-1",
+            "!room:hs.example",
+            "@alice:hs.example",
+            "m.room.encrypted",
+            "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"session_id\":\"SID1\",\"sender_key\":\"curve-alice\",\"ciphertext\":\"cipher\"}",
+            null,
+            100,
+        );
+        try store.recordRoomEventRepairCandidate("$repair-1", "!room:hs.example", "@alice:hs.example", "curve-alice", "SID1");
+    }
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    try run(
+        std.testing.allocator,
+        &.{ "repair", "request-room-key" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair\trequest-room-key\tok"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "local_state=requested; network_request=sent; bounded=1"));
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    try std.testing.expect(state.claim_body == null);
+    try std.testing.expect(state.send_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_url.?, "/sendToDevice/m.room_key_request/") != null);
+    try std.testing.expect(state.send_body != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"action\":\"request\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"sender_key\":\"curve-alice\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"requesting_device_id\":\"DEVICE\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"request_id\":\"$repair-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"@alice:hs.example\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"ALICEDEV\"") != null);
+
+    const store_after_request = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    defer store_after_request.close();
+    try std.testing.expectEqual(@as(u32, 1), try countRows(&store_after_request, "SELECT COUNT(*) FROM room_key_repairs WHERE repair_state = 'requested'"));
+}
+
+test "repair request-room-key renders json success with bounded Matrix request" {
+    // Regression: request-room-key must render a valid JSON success payload after a bounded send.
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer stdout_buf.deinit(std.testing.allocator);
     var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer stderr_buf.deinit(std.testing.allocator);
 
-    try std.testing.expectError(
-        error.NotSupported,
-        run(
-            std.testing.allocator,
-            &.{"repair", "request-room-key", "--json"},
-            stdout_buf.writer(std.testing.allocator),
-            stderr_buf.writer(std.testing.allocator),
-        ),
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+    ops_test_transport = captureTransport;
+    defer ops_test_transport = null;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+    defer if (previous_home_z) |value_z| std.testing.allocator.free(value_z);
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
+        .access_token = try std.testing.allocator.dupe(u8, "token"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVICE"),
+        .user_id = try std.testing.allocator.dupe(u8, "@local:hs.example"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
     );
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "\"repair\":\"request-room-key\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "\"status\":\"not-supported\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "\"reason\":"));
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+
+    {
+        var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+        defer store.close();
+        try store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
+        try store.saveDeviceKey("@alice:hs.example", "ALICEDEV", "curve-alice", "sign-alice", "{\"device_id\":\"ALICEDEV\"}", false);
+        try store.insertRoomEvent(
+            "$repair-json-1",
+            "!room:hs.example",
+            "@alice:hs.example",
+            "m.room.encrypted",
+            "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"session_id\":\"SID1\",\"sender_key\":\"curve-alice\",\"ciphertext\":\"cipher\"}",
+            null,
+            100,
+        );
+        try store.recordRoomEventRepairCandidate("$repair-json-1", "!room:hs.example", "@alice:hs.example", "curve-alice", "SID1");
+    }
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    try run(
+        std.testing.allocator,
+        &.{ "repair", "request-room-key", "--json" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("request-room-key", object.get("repair").?.string);
+    try std.testing.expectEqualStrings("ok", object.get("status").?.string);
+    const request = switch (object.get("request").?) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expect(request.get("local_state_reserved").?.bool);
+    try std.testing.expect(request.get("network_request_sent").?.bool);
+    try std.testing.expect(request.get("bounded").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), request.get("request_count").?.integer);
+    try std.testing.expectEqualStrings("!room:hs.example", request.get("room_id").?.string);
+    try std.testing.expectEqualStrings("@alice:hs.example", request.get("sender").?.string);
+    try std.testing.expectEqualStrings("curve-alice", request.get("sender_key").?.string);
+    try std.testing.expectEqualStrings("ALICEDEV", request.get("target_device_id").?.string);
+    try std.testing.expectEqualStrings("SID1", request.get("session_id").?.string);
+    try std.testing.expectEqualStrings("$repair-json-1", request.get("event_id").?.string);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    try std.testing.expect(state.claim_body == null);
+    try std.testing.expect(state.send_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_url.?, "/sendToDevice/m.room_key_request/") != null);
+    try std.testing.expect(state.send_body != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"request_id\":\"$repair-json-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"sender_key\":\"curve-alice\"") != null);
+}
+
+test "repair request-room-key reports no-target consistently in text and json mode" {
+    var text_stdout: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_stdout.deinit(std.testing.allocator);
+    var text_stderr: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_stderr.deinit(std.testing.allocator);
+    var json_stdout: std.ArrayListUnmanaged(u8) = .empty;
+    defer json_stdout.deinit(std.testing.allocator);
+    var json_stderr: std.ArrayListUnmanaged(u8) = .empty;
+    defer json_stderr.deinit(std.testing.allocator);
+
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+    ops_test_transport = captureTransport;
+    defer ops_test_transport = null;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
+        .access_token = try std.testing.allocator.dupe(u8, "token"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVICE"),
+        .user_id = try std.testing.allocator.dupe(u8, "@local:hs.example"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+
+    {
+        var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+        defer store.close();
+        try store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
+        try store.insertRoomEvent(
+            "$repair-2",
+            "!room:hs.example",
+            "@alice:hs.example",
+            "m.room.encrypted",
+            "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"session_id\":\"SID2\",\"sender_key\":\"curve-alice\",\"ciphertext\":\"cipher\"}",
+            null,
+            100,
+        );
+        try store.recordRoomEventRepairCandidate("$repair-2", "!room:hs.example", "@alice:hs.example", "curve-alice", "SID2");
+    }
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    try run(
+        std.testing.allocator,
+        &.{ "repair", "request-room-key" },
+        text_stdout.writer(std.testing.allocator),
+        text_stderr.writer(std.testing.allocator),
+    );
+    try std.testing.expectEqual(@as(usize, 0), text_stderr.items.len);
+    try std.testing.expect(std.mem.containsAtLeast(u8, text_stdout.items, 1, "repair\trequest-room-key\tno-target"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, text_stdout.items, 1, "no matching device key"));
+    try std.testing.expect(state.claim_body == null);
+    try std.testing.expect(state.send_body == null);
+
+    try run(
+        std.testing.allocator,
+        &.{ "repair", "request-room-key", "--json" },
+        json_stdout.writer(std.testing.allocator),
+        json_stderr.writer(std.testing.allocator),
+    );
+    try std.testing.expectEqual(@as(usize, 0), json_stderr.items.len);
+    try std.testing.expect(std.mem.containsAtLeast(u8, json_stdout.items, 1, "\"repair\":\"request-room-key\""));
+    try std.testing.expect(std.mem.containsAtLeast(u8, json_stdout.items, 1, "\"status\":\"no-target\""));
+    try std.testing.expect(std.mem.containsAtLeast(u8, json_stdout.items, 1, "\"reason\":\"no matching device key"));
+    try std.testing.expect(state.send_url == null);
+    try std.testing.expect(state.claim_body == null);
+
+    const store_after_runs = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    defer store_after_runs.close();
+    try std.testing.expectEqual(@as(u32, 1), try countRows(&store_after_runs, "SELECT COUNT(*) FROM room_key_repairs WHERE repair_state = 'pending'"));
 }
 
 test "repair parse errors render json when requested" {
@@ -1375,7 +2529,7 @@ test "repair parse errors render json when requested" {
         error.UnknownCommand,
         run(
             std.testing.allocator,
-            &.{"repair", "no-such-command", "--json"},
+            &.{ "repair", "no-such-command", "--json" },
             stdout_buf.writer(std.testing.allocator),
             stderr_buf.writer(std.testing.allocator),
         ),
@@ -1397,7 +2551,7 @@ test "repair malformed arguments render json when requested" {
         error.InvalidArguments,
         run(
             std.testing.allocator,
-            &.{"repair", "reset-olm-session", "--json"},
+            &.{ "repair", "reset-olm-session", "--json" },
             stdout_buf.writer(std.testing.allocator),
             stderr_buf.writer(std.testing.allocator),
         ),
@@ -1407,6 +2561,691 @@ test "repair malformed arguments render json when requested" {
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "\"status\":\"error\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "\"error\":\"InvalidArguments\""));
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "repair import-keys unreadable source renders json invalid" {
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://hs.example"),
+        .access_token = try std.testing.allocator.dupe(u8, "token"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVICE"),
+        .user_id = try std.testing.allocator.dupe(u8, "@local:hs.example"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+    {
+        var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+        defer store.close();
+    }
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    try std.testing.expectError(
+        error.InvalidRecoveryBundle,
+        run(
+            std.testing.allocator,
+            &.{ "repair", "import-keys", "missing-recovery-bundle.json", "--json" },
+            stdout_buf.writer(std.testing.allocator),
+            stderr_buf.writer(std.testing.allocator),
+        ),
+    );
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "\"repair\":\"import-keys\""));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "\"status\":\"invalid\""));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "\"reason\":\"recovery bundle source unreadable\""));
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "repair import-keys rejects oversized inline json source" {
+    // Regression: inline recovery bundle sources must honor the same 64 MiB cap as file-backed input.
+    var source = try std.testing.allocator.alloc(u8, MAX_RECOVERY_BUNDLE_BYTES + 1);
+    defer std.testing.allocator.free(source);
+    @memset(source, 'a');
+    source[0] = '{';
+
+    try std.testing.expectError(
+        error.InvalidRecoveryBundle,
+        loadRecoveryBundleSourceJson(std.testing.allocator, source),
+    );
+}
+
+test "repair import-keys json clears recovery-needed status after successful restore" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+    try store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
+
+    var matrix_client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.access_token,
+        creds.device_id,
+        currentOpsTransport(),
+    );
+    defer matrix_client.deinit();
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        std.testing.allocator,
+        &store,
+        &matrix_client,
+        creds.device_id,
+        "example.com",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    var bundle_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer bundle_buf.deinit(std.testing.allocator);
+    try store.writeRecoveryKeyBundleJson(bundle_buf.writer(std.testing.allocator), std.testing.allocator);
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(
+        std.testing.allocator,
+        &.{ "repair", "import-keys", bundle_buf.items, "--json" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    const summary = switch (root.get("summary").?) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    const transfer = switch (root.get("transfer").?) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+
+    try std.testing.expectEqualStrings("import-keys", root.get("repair").?.string);
+    try std.testing.expectEqualStrings("ok", root.get("status").?.string);
+    try std.testing.expect(summary.get("has_olm_account").?.bool);
+    try std.testing.expectEqual(@as(u32, 0), @as(u32, @intCast(summary.get("olm_session_count").?.integer)));
+    try std.testing.expect(transfer.get("local_state_persisted").?.bool);
+    try std.testing.expect(!transfer.get("network_request_sent").?.bool);
+    try std.testing.expect(!transfer.get("partial_success").?.bool);
+    try std.testing.expect(!root.get("recovery_needed").?.bool);
+    try std.testing.expect(switch (root.get("recovery_reason").?) {
+        .null => true,
+        else => false,
+    });
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+
+    try run(
+        std.testing.allocator,
+        &.{ "repair", "import-keys", bundle_buf.items },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair\timport-keys\tok"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "transfer.local_state_persisted\ttrue"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "transfer.network_request_sent\tfalse"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "transfer.partial_success\tfalse"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "recovery_needed\tfalse"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "recovery_reason\t<none>"));
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "repair restore-secret-storage json reports unavailable and incomplete outcomes explicitly" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    if (std.fs.path.dirname(db_path)) |db_dir| {
+        try std.fs.cwd().makePath(db_dir);
+    }
+
+    const recovery_key_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "recovery-key.txt" });
+    defer std.testing.allocator.free(recovery_key_path);
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    const recovery_key = blk: {
+        var raw_key: [32]u8 = undefined;
+        for (&raw_key, 0..) |*byte, index| {
+            byte.* = @intCast(index + 1);
+        }
+        break :blk try buildRecoveryKeyForTest(std.testing.allocator, raw_key);
+    };
+    defer std.testing.allocator.free(recovery_key);
+
+    {
+        var file = try std.fs.cwd().createFile(recovery_key_path, .{ .truncate = true });
+        defer file.close();
+        try file.writeAll(recovery_key);
+        try file.writeByte('\n');
+    }
+
+    ops_test_transport = restoreSecretStorageTransport;
+    defer ops_test_transport = null;
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    restore_transport_mode = .unavailable;
+    try run(
+        std.testing.allocator,
+        &.{ "repair", "restore-secret-storage", "--recovery-key-file", recovery_key_path, "--json" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
+        defer parsed.deinit();
+        const unavailable_root = switch (parsed.value) {
+            .object => |object| object,
+            else => return error.ExpectedJsonObject,
+        };
+        const unavailable_restore = switch (unavailable_root.get("restore").?) {
+            .object => |object| object,
+            else => return error.ExpectedJsonObject,
+        };
+        try std.testing.expectEqualStrings("restore-secret-storage", unavailable_root.get("repair").?.string);
+        try std.testing.expectEqualStrings("unavailable", unavailable_root.get("status").?.string);
+        try std.testing.expect(!unavailable_restore.get("remote_trust_updated").?.bool);
+        try std.testing.expect(!unavailable_restore.get("local_state_persisted").?.bool);
+        try std.testing.expect(!unavailable_restore.get("recovery_needed_cleared").?.bool);
+        try std.testing.expect(!unavailable_restore.get("partial_success").?.bool);
+        try std.testing.expect(switch (unavailable_restore.get("reason").?) {
+            .null => false,
+            else => true,
+        });
+        try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    }
+
+    stdout_buf.clearRetainingCapacity();
+    stderr_buf.clearRetainingCapacity();
+
+    restore_transport_mode = .incomplete;
+    try run(
+        std.testing.allocator,
+        &.{ "repair", "restore-secret-storage", "--recovery-key-file", recovery_key_path, "--json" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
+        defer parsed.deinit();
+        const incomplete_root = switch (parsed.value) {
+            .object => |object| object,
+            else => return error.ExpectedJsonObject,
+        };
+        const incomplete_restore = switch (incomplete_root.get("restore").?) {
+            .object => |object| object,
+            else => return error.ExpectedJsonObject,
+        };
+        try std.testing.expectEqualStrings("restore-secret-storage", incomplete_root.get("repair").?.string);
+        try std.testing.expectEqualStrings("incomplete", incomplete_root.get("status").?.string);
+        try std.testing.expect(!incomplete_restore.get("remote_trust_updated").?.bool);
+        try std.testing.expect(!incomplete_restore.get("local_state_persisted").?.bool);
+        try std.testing.expect(!incomplete_restore.get("recovery_needed_cleared").?.bool);
+        try std.testing.expect(incomplete_restore.get("partial_success").?.bool);
+        try std.testing.expect(switch (incomplete_restore.get("reason").?) {
+            .null => false,
+            else => true,
+        });
+        try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    }
+}
+
+test "repair restore-secret-storage render exposes partial success fields explicitly" {
+    const allocator = std.testing.allocator;
+
+    const result = device_verification_mod.DeviceVerification.SecretStorageRestoreResult{
+        .status = .incomplete,
+        .reason = try allocator.dupe(u8, "remote upload succeeded but local verification persistence failed"),
+        .remote_trust_updated = true,
+        .local_state_persisted = false,
+        .recovery_marker_cleared = false,
+    };
+    defer result.deinit(allocator);
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(allocator);
+
+    try renderSecretStorageRestoreResult(stdout_buf.writer(allocator), .{ .restore_secret_storage = .{ .recovery_key_file = "/tmp/recovery-key.txt" } }, .json, result);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, stdout_buf.items, .{});
+    defer parsed.deinit();
+
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    const restore = switch (root.get("restore").?) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("restore-secret-storage", root.get("repair").?.string);
+    try std.testing.expectEqualStrings("incomplete", root.get("status").?.string);
+    try std.testing.expect(restore.get("remote_trust_updated").?.bool);
+    try std.testing.expect(!restore.get("local_state_persisted").?.bool);
+    try std.testing.expect(!restore.get("recovery_needed_cleared").?.bool);
+    try std.testing.expect(restore.get("partial_success").?.bool);
+    try std.testing.expectEqualStrings(
+        "remote upload succeeded but local verification persistence failed",
+        restore.get("reason").?.string,
+    );
+
+    var text_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_buf.deinit(allocator);
+    try renderSecretStorageRestoreResult(text_buf.writer(allocator), .{ .restore_secret_storage = .{ .recovery_key_file = "/tmp/recovery-key.txt" } }, .text, result);
+    try std.testing.expect(std.mem.containsAtLeast(u8, text_buf.items, 1, "repair\trestore-secret-storage\tincomplete"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, text_buf.items, 1, "restore.remote_trust_updated\ttrue"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, text_buf.items, 1, "restore.local_state_persisted\tfalse"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, text_buf.items, 1, "restore.recovery_needed_cleared\tfalse"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, text_buf.items, 1, "restore.partial_success\ttrue"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, text_buf.items, 1, "restore.reason\tremote upload succeeded but local verification persistence failed"));
+}
+
+test "repair refresh-device-keys json reports partial failure explicitly" {
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "CURRENT"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+    try store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
+    try store.upsertRoom("!ops:example.com", "Ops", null);
+    try store.upsertRoomMember("!ops:example.com", "@alice:example.com", "join", null);
+    try store.upsertRoomMember("!ops:example.com", "@bob:example.com", "join", null);
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    ops_test_transport = repairRefreshDeviceKeysPartialTransport;
+    defer ops_test_transport = null;
+
+    try std.testing.expectError(
+        error.RefreshDeviceKeysFailed,
+        run(
+            std.testing.allocator,
+            &.{ "repair", "refresh-device-keys", "--json" },
+            stdout_buf.writer(std.testing.allocator),
+            stderr_buf.writer(std.testing.allocator),
+        ),
+    );
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    const refresh = switch (root.get("refresh").?) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("refresh-device-keys", root.get("repair").?.string);
+    try std.testing.expectEqualStrings("partial-failure", root.get("status").?.string);
+    try std.testing.expectEqual(@as(i64, 2), refresh.get("target_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), refresh.get("success_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), refresh.get("failure_count").?.integer);
+    try std.testing.expect(refresh.get("partial_success").?.bool);
+    try std.testing.expect(refresh.get("error_name").?.string.len > 0);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "repair export-keys renders operator summary and nested bundle payload in text and json" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+    try store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
+    try store.saveOlmAccount("olm-pickle", "curve-account", "sign-account");
+    try store.saveOlmSession("SID1", "curve-alice", "olm-session-pickle");
+    try store.stagePendingOlmSession("PSID1", "curve-pending", "pending-pickle");
+    try store.saveMegolmInbound("INBOUND1", "!room:hs", "curve-inbound", "sign-inbound", "megolm-inbound-pickle", 7, true);
+    try store.saveMegolmOutbound("!room:hs", "OUTBOUND1", "megolm-outbound-pickle", 9, 1_234, false, 100, 604_800_000);
+    try store.saveDeviceKey("@alice:example.com", "ALICEDEV", "curve-alice-dev", "sign-alice-dev", "{\"device_id\":\"ALICEDEV\"}", false);
+    try store.recordVerificationSuccess("@alice:example.com", "ALICEDEV", .{
+        .last_verified_method = "recovery_key",
+        .last_verified_at_ms = 55_000,
+        .ssss_default_key_present = true,
+        .recovery_key_path_available = true,
+    });
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var text_stdout: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_stdout.deinit(std.testing.allocator);
+    var text_stderr: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_stderr.deinit(std.testing.allocator);
+
+    try run(
+        std.testing.allocator,
+        &.{ "repair", "export-keys" },
+        text_stdout.writer(std.testing.allocator),
+        text_stderr.writer(std.testing.allocator),
+    );
+    try std.testing.expect(std.mem.containsAtLeast(u8, text_stdout.items, 1, "repair\texport-keys\tok"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, text_stdout.items, 1, "export.local_state_written\ttrue"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, text_stdout.items, 1, "export.network_request_sent\tfalse"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, text_stdout.items, 1, "export.partial_success\tfalse"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, text_stdout.items, 1, "{\"format\":\"nullclaw.matrix.recovery-keys\""));
+    try std.testing.expectEqual(@as(usize, 0), text_stderr.items.len);
+
+    var json_stdout: std.ArrayListUnmanaged(u8) = .empty;
+    defer json_stdout.deinit(std.testing.allocator);
+    var json_stderr: std.ArrayListUnmanaged(u8) = .empty;
+    defer json_stderr.deinit(std.testing.allocator);
+
+    try run(
+        std.testing.allocator,
+        &.{ "repair", "export-keys", "--json" },
+        json_stdout.writer(std.testing.allocator),
+        json_stderr.writer(std.testing.allocator),
+    );
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json_stdout.items, .{});
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    const summary = switch (root.get("summary").?) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    const export_result = switch (root.get("export").?) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    const bundle = switch (root.get("bundle").?) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+
+    try std.testing.expectEqualStrings("export-keys", root.get("repair").?.string);
+    try std.testing.expectEqualStrings("ok", root.get("status").?.string);
+    try std.testing.expect(summary.get("has_olm_account").?.bool);
+    try std.testing.expect(export_result.get("local_state_written").?.bool);
+    try std.testing.expect(!export_result.get("network_request_sent").?.bool);
+    try std.testing.expect(!export_result.get("partial_success").?.bool);
+    try std.testing.expectEqualStrings("nullclaw.matrix.recovery-keys", bundle.get("format").?.string);
+    try std.testing.expectEqual(@as(i64, 1), bundle.get("version").?.integer);
+    try std.testing.expectEqual(@as(usize, 0), json_stderr.items.len);
 }
 
 test "parseCli parses send with room message mention and reply-to" {
@@ -1528,8 +3367,15 @@ test "ops bare command prints grouped help" {
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "Examples:"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "Repair commands:"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair refresh-device-keys refreshes the current profile user plus joined-room members only"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair request-room-key reserves the oldest eligible repair candidate locally, then sends one Matrix room-key request, or reports no-target"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair export-keys writes a deterministic local recovery bundle to stdout; no Matrix request is sent"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair import-keys <bundle-json-or-path> restores a bounded local recovery bundle and updates local recovery state"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair restore-secret-storage --recovery-key-file <path> restores cross-signing state from secret storage when available and may be partial"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair reset-olm-session and repair rotate-outbound-session are idempotent and may no-op if nothing matches"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair refresh-device-keys [--json]"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair export-keys [--json]"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair import-keys <bundle-json-or-path> [--json]"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair restore-secret-storage --recovery-key-file <path> [--json]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops devices [--json]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops verification-status [--json]"));
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
@@ -1550,6 +3396,8 @@ test "ops read commands render persisted state through runtime read surface" {
 
     try store.upsertRoom("!alpha:hs", "Alpha", "m.megolm.v1.aes-sha2");
     try store.upsertRoom("!beta:hs", null, null);
+    try store.upsertRoomLifecycle("!gamma:hs", "invite", "Gamma", null);
+    try store.upsertRoomLifecycle("!delta:hs", "leave", null, null);
     try store.upsertRoomMember("!alpha:hs", "@alice:hs", "join", "Alice");
     try store.insertRoomEvent(
         "$ev1",
@@ -1561,7 +3409,7 @@ test "ops read commands render persisted state through runtime read surface" {
         100,
     );
 
-    const rooms = try runtime_read_mod.listJoinedRooms(&store, std.testing.allocator);
+    const rooms = try runtime_read_mod.listRooms(&store, std.testing.allocator);
     defer {
         for (rooms) |*room| room.deinit(std.testing.allocator);
         std.testing.allocator.free(rooms);
@@ -1589,8 +3437,10 @@ test "ops read commands render persisted state through runtime read surface" {
     }
 
     const expected =
-        "!alpha:hs\tAlpha\tm.megolm.v1.aes-sha2\n" ++
-        "!beta:hs\n" ++
+        "!alpha:hs\tjoin\tAlpha\tm.megolm.v1.aes-sha2\n" ++
+        "!beta:hs\tjoin\n" ++
+        "!gamma:hs\tinvite\tGamma\n" ++
+        "!delta:hs\tleave\n" ++
         "@alice:hs\tjoin\tAlice\n" ++
         "100\t$ev1\t@alice:hs\thello\n";
     try std.testing.expectEqualStrings(expected, buffer.items);
@@ -1786,7 +3636,7 @@ test "repair refresh-device-keys refreshes joined member device keys" {
 
     try run(
         std.testing.allocator,
-        &.{"repair", "refresh-device-keys", "--json"},
+        &.{ "repair", "refresh-device-keys", "--json" },
         stdout_buf.writer(std.testing.allocator),
         stderr_buf.writer(std.testing.allocator),
     );
@@ -1799,7 +3649,17 @@ test "repair refresh-device-keys refreshes joined member device keys" {
     };
     try std.testing.expectEqualStrings("refresh-device-keys", repair_object.get("repair").?.string);
     try std.testing.expectEqualStrings("ok", repair_object.get("status").?.string);
-    try std.testing.expectEqualStrings("scope=current-profile+joined-room-members", repair_object.get("detail").?.string);
+    const refresh = switch (repair_object.get("refresh").?) {
+        .object => |value| value,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("current-profile+joined-room-members", refresh.get("scope").?.string);
+    try std.testing.expectEqual(@as(i64, 2), refresh.get("target_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), refresh.get("success_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), refresh.get("failure_count").?.integer);
+    try std.testing.expect(!refresh.get("partial_success").?.bool);
+    try std.testing.expect(refresh.get("local_state_persisted").?.bool);
+    try std.testing.expect(refresh.get("network_request_sent").?.bool);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 
     var verify_store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
@@ -1888,7 +3748,7 @@ test "repair rotate-outbound-session clears stored outbound session" {
 
     try run(
         std.testing.allocator,
-        &.{"repair", "rotate-outbound-session", "!ops:example.com"},
+        &.{ "repair", "rotate-outbound-session", "!ops:example.com" },
         stdout_buf.writer(std.testing.allocator),
         stderr_buf.writer(std.testing.allocator),
     );
@@ -2117,6 +3977,19 @@ test "ops runtime status json renders consolidated runtime state" {
     });
     errdefer failure_status.deinit(std.testing.allocator);
 
+    const confidence_status = try ops_models_mod.buildMatrixRuntimeConfidenceStatus(std.testing.allocator, .{
+        .sync_token_snapshot = "s-sync-status",
+        .last_successful_sync_at_ms = 1_000,
+        .last_sync_failure_at_ms = 750,
+        .last_sync_failure_error_name = "TestTransientSyncFailure",
+        .last_sync_failure_error_message = "syncOnce: TestTransientSyncFailure",
+        .consecutive_sync_failures = 2,
+        .last_recovery_at_ms = 900,
+        .daemon_start_at_ms = 800,
+        .continuity_generation = 3,
+    });
+    errdefer confidence_status.deinit(std.testing.allocator);
+
     const sync_token = try std.testing.allocator.dupe(u8, "s-sync-status");
     errdefer std.testing.allocator.free(sync_token);
 
@@ -2140,6 +4013,11 @@ test "ops runtime status json renders consolidated runtime state" {
         },
         .{
             .verification_status = verification_status,
+            .recovery_status = .{
+                .recovery_needed = false,
+                .recovery_reason = null,
+            },
+            .confidence = confidence_status,
             .pending_undecryptable_room_events = 2,
             .pending_to_device_key_events = 1,
             .device_key_refresh_failure = failure_status,
@@ -2158,7 +4036,7 @@ test "ops runtime status json renders consolidated runtime state" {
     try ops_render_mod.renderRuntimeStatus(writer, status, .json);
 
     try std.testing.expectEqualStrings(
-        "{\"sync_status\":{\"sync_token\":\"s-sync-status\",\"last_successful_sync_at_ms\":1000,\"freshness_age_ms\":500},\"readiness\":{\"state\":\"ready\",\"freshness_state\":\"fresh\",\"health\":{\"state\":\"healthy\",\"last_sync_success_at\":1000,\"last_sync_failure_at\":null,\"consecutive_sync_failures\":0,\"failure_error_name\":null,\"failure_error_message\":null}},\"operator_status\":{\"verification_status\":{\"current_device_is_cross_signed\":true,\"ssss_default_key_present\":true,\"recovery_key_path_available\":false,\"last_verification_method\":\"recovery_key\",\"last_verified_at_ms\":1500},\"pending_undecryptable_room_events\":2,\"pending_to_device_key_events\":1,\"device_key_refresh_failure\":{\"last_failed_at_ms\":9876543,\"user_id\":\"@bob:example.com\",\"error_name\":\"TestRefreshFailure\",\"error_message\":\"refreshDeviceKeysForUser failed\"},\"room_key_activity\":{\"last_import_at_ms\":111,\"last_request_at_ms\":222,\"last_withheld_at_ms\":333}}}\n",
+        "{\"sync_status\":{\"sync_token\":\"s-sync-status\",\"last_successful_sync_at_ms\":1000,\"freshness_age_ms\":500},\"readiness\":{\"state\":\"ready\",\"freshness_state\":\"fresh\",\"health\":{\"state\":\"healthy\",\"last_sync_success_at\":1000,\"last_sync_failure_at\":null,\"consecutive_sync_failures\":0,\"failure_error_name\":null,\"failure_error_message\":null}},\"operator_status\":{\"verification_status\":{\"current_device_is_cross_signed\":true,\"ssss_default_key_present\":true,\"recovery_key_path_available\":false,\"last_verification_method\":\"recovery_key\",\"last_verified_at_ms\":1500},\"recovery_status\":{\"recovery_needed\":false,\"recovery_reason\":null},\"confidence\":{\"sync_token_snapshot\":\"s-sync-status\",\"last_successful_sync_at_ms\":1000,\"last_sync_failure_at_ms\":750,\"last_sync_failure_error_name\":\"TestTransientSyncFailure\",\"last_sync_failure_error_message\":\"syncOnce: TestTransientSyncFailure\",\"consecutive_sync_failures\":2,\"last_recovery_at_ms\":900,\"daemon_start_at_ms\":800,\"continuity_generation\":3},\"pending_undecryptable_room_events\":2,\"pending_to_device_key_events\":1,\"device_key_refresh_failure\":{\"last_failed_at_ms\":9876543,\"user_id\":\"@bob:example.com\",\"error_name\":\"TestRefreshFailure\",\"error_message\":\"refreshDeviceKeysForUser failed\"},\"room_key_activity\":{\"last_import_at_ms\":111,\"last_request_at_ms\":222,\"last_withheld_at_ms\":333}}}\n",
         buffer.items,
     );
 }
@@ -2219,14 +4097,15 @@ test "ops runtime-status command renders consolidated runtime state as json" {
         .ssss_default_key_present = true,
         .recovery_key_path_available = false,
     });
+    try store.recordRuntimeStartup();
+    try store.recordSyncFailure("TestTransientSyncFailure", "syncOnce: TestTransientSyncFailure");
     try store.recordDeviceKeyRefreshFailure("@bob:example.com", "TestRefreshFailure", "refreshDeviceKeysForUser failed");
     try store.recordRoomKeyImport();
     try store.recordRoomKeyRequest();
     try store.recordRoomKeyWithheld();
     try store.insertRoomEvent("$room-event", "!room:hs", "@alice:example.com", "m.room.encrypted", "{\"ciphertext\":\"secret\"}", null, 123);
     try store.insertInboxToDeviceEvent("m.key.verification.key", "m.room_key", "@alice:example.com", "{\"type\":\"m.room_key\"}", null, "sync-1", 1, "txn-1");
-    try store.setSyncTokenAt("s-sync-status", 1_000);
-    try store.recordSyncSuccess();
+    try store.recordSuccessfulSyncAt("s-sync-status", 1_000);
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
@@ -2270,6 +4149,10 @@ test "ops runtime-status command renders consolidated runtime state as json" {
         .object => |object| object,
         else => return error.ExpectedJsonObject,
     };
+    const recovery_status = switch (operator.get("recovery_status").?) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
     const failure = switch (operator.get("device_key_refresh_failure").?) {
         .object => |object| object,
         else => return error.ExpectedJsonObject,
@@ -2280,15 +4163,133 @@ test "ops runtime-status command renders consolidated runtime state as json" {
     };
 
     try std.testing.expectEqualStrings("s-sync-status", sync_status.get("sync_token").?.string);
+    try std.testing.expectEqual(@as(i64, 1000), sync_status.get("last_successful_sync_at_ms").?.integer);
     try std.testing.expectEqualStrings("ready", readiness.get("state").?.string);
     try std.testing.expect(verification.get("current_device_is_cross_signed").?.bool);
+    const confidence = switch (operator.get("confidence").?) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
     try std.testing.expectEqual(@as(i64, 1), operator.get("pending_undecryptable_room_events").?.integer);
     try std.testing.expectEqual(@as(i64, 1), operator.get("pending_to_device_key_events").?.integer);
+    try std.testing.expectEqualStrings("s-sync-status", confidence.get("sync_token_snapshot").?.string);
+    try std.testing.expectEqual(@as(i64, 1000), confidence.get("last_successful_sync_at_ms").?.integer);
+    try std.testing.expectEqual(@as(i64, 900), confidence.get("last_recovery_at_ms").?.integer);
+    try std.testing.expectEqual(@as(i64, 800), confidence.get("daemon_start_at_ms").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), confidence.get("continuity_generation").?.integer);
+    try std.testing.expect(!recovery_status.get("recovery_needed").?.bool);
+    try std.testing.expect(switch (recovery_status.get("recovery_reason").?) {
+        .null => true,
+        else => false,
+    });
+    try std.testing.expect(switch (confidence.get("last_sync_failure_at_ms").?) {
+        .null => true,
+        else => false,
+    });
+    try std.testing.expect(switch (confidence.get("last_sync_failure_error_name").?) {
+        .null => true,
+        else => false,
+    });
+    try std.testing.expect(switch (confidence.get("last_sync_failure_error_message").?) {
+        .null => true,
+        else => false,
+    });
+    try std.testing.expectEqual(@as(i64, 0), confidence.get("consecutive_sync_failures").?.integer);
     try std.testing.expectEqualStrings("@bob:example.com", failure.get("user_id").?.string);
     try std.testing.expect(failure.get("last_failed_at_ms").?.integer > 0);
     try std.testing.expect(room_key_activity.get("last_import_at_ms").?.integer > 0);
     try std.testing.expect(room_key_activity.get("last_request_at_ms").?.integer > 0);
     try std.testing.expect(room_key_activity.get("last_withheld_at_ms").?.integer > 0);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "ops runtime-status json surfaces recovery-needed after missing olm account startup" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const db_path = try unseal_setup.matrixDbPath(
+        std.testing.allocator,
+        creds.homeserver,
+        creds.user_id,
+        creds.device_id,
+        creds_path,
+    );
+    defer std.testing.allocator.free(db_path);
+    const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
+    try std.fs.cwd().makePath(db_dir);
+
+    var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
+    defer store.close();
+    try store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(std.testing.allocator, &.{ "runtime-status", "--json" }, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    const operator = switch (root.get("operator_status").?) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    const recovery_status = switch (operator.get("recovery_status").?) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+
+    try std.testing.expect(recovery_status.get("recovery_needed").?.bool);
+    try std.testing.expectEqualStrings("missing olm account", recovery_status.get("recovery_reason").?.string);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
@@ -2359,7 +4360,7 @@ test "ops runtime-status command accepts writer interface pointers from entry wi
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
-    try store.setSyncTokenAt("s-sync-status", 1_000);
+    try store.recordSuccessfulSyncAt("s-sync-status", 1_000);
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
@@ -2546,6 +4547,17 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
         };
     }
 
+    if (std.mem.indexOf(u8, req.url, "/sendToDevice/m.room_key_request/") != null) {
+        if (state.send_url) |value| allocator.free(value);
+        if (state.send_body) |value| allocator.free(value);
+        state.send_url = try allocator.dupe(u8, req.url);
+        state.send_body = if (req.body) |value| try allocator.dupe(u8, value) else null;
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{}"),
+        };
+    }
+
     if (std.mem.indexOf(u8, req.url, "/sendToDevice/io.unseal.a2d/") != null) {
         if (state.send_url) |value| allocator.free(value);
         if (state.send_body) |value| allocator.free(value);
@@ -2703,12 +4715,53 @@ test "ops chat command returns resolved room information as json" {
         stderr_buf.writer(std.testing.allocator),
     );
 
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"destination\":\"!dm-room:hs.example\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"route_kind\":\"direct_message\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"direct_message_resolution\":\"existing\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"target_user_id\":\"@target:hs.example\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"event_type\":\"m.room.message\"") != null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    const route = switch (root.get("direct_message_route").?) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("!dm-room:hs.example", root.get("destination").?.string);
+    try std.testing.expectEqualStrings("direct_message", root.get("route_kind").?.string);
+    try std.testing.expectEqualStrings("existing", root.get("direct_message_resolution").?.string);
+    try std.testing.expectEqualStrings("!dm-room:hs.example", route.get("room_id").?.string);
+    try std.testing.expectEqualStrings("existing", route.get("resolution").?.string);
+    try std.testing.expect(route.get("last_confirmed_at_ms").?.integer > 0);
+    try std.testing.expectEqualStrings("@target:hs.example", root.get("target_user_id").?.string);
+    try std.testing.expectEqualStrings("m.room.message", root.get("event_type").?.string);
+    try std.testing.expectEqualStrings("$event", root.get("event_id").?.string);
+    try std.testing.expect(root.get("transaction_id").?.string.len > 0);
+    // Regression: direct-message route output must stay on the current machine-consumable states only.
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"repaired\"") == null);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
+test "ops send result json omits confirmation timestamp when route persistence is unconfirmed" {
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+
+    const result = ops_models_mod.SendResult{
+        .destination = try std.testing.allocator.dupe(u8, "!dm-room:hs.example"),
+        .event_type = try std.testing.allocator.dupe(u8, "m.room.message"),
+        .route_kind = .direct_message,
+        .direct_message_resolution = .created,
+        .direct_message_route = .{
+            .resolution = .created,
+            .last_confirmed_at_ms = null,
+        },
+        .target_user_id = try std.testing.allocator.dupe(u8, "@target:hs.example"),
+        .event_id = try std.testing.allocator.dupe(u8, "$event"),
+        .transaction_id = try std.testing.allocator.dupe(u8, "txn-1"),
+    };
+    defer result.deinit(std.testing.allocator);
+
+    try renderSendResult(stdout_buf.writer(std.testing.allocator), result, .json);
+
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"direct_message_route\":{\"room_id\":\"!dm-room:hs.example\",\"resolution\":\"created\",\"last_confirmed_at_ms\":null}") != null);
 }
 
 test "ops send command renders event id in text mode" {
@@ -2877,6 +4930,7 @@ test "ops send command renders structured result in json mode" {
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"destination\":\"!ops-room:hs.example\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"route_kind\":\"room\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"direct_message_resolution\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"direct_message_route\":null") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"target_user_id\":null") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"event_type\":\"m.room.message\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"event_id\":\"$event\"") != null);
