@@ -1,34 +1,8 @@
-## MODIFIED Requirements
+# matrix-runtime Specification
 
-### Requirement: Immediate Send Commands Bypass The Sync Loop
-
-The system SHALL support immediate outbound Matrix sends without routing those
-operations through the sync loop.
-
-#### Scenario: Room message send is immediate
-
-- **GIVEN** the local runtime needs to send a room or DM message
-- **WHEN** the send command is executed
-- **THEN** the runtime performs the outbound Matrix send directly
-- **AND** the send does not wait for or run inside the sync loop
-
-#### Scenario: To-device send is immediate
-
-- **GIVEN** the local runtime needs to send a to-device message
-- **WHEN** the send command is executed
-- **THEN** the runtime performs the outbound Matrix send directly
-- **AND** the send does not route through the sync loop
-
-#### Scenario: Semantic room send fields are expanded by runtime helpers
-
-- **GIVEN** a caller provides high-level room send inputs such as `message`,
-  `mention`, and `reply_to`
-- **WHEN** the runtime executes the send
-- **THEN** the runtime constructs the required Matrix event content internally
-- **AND** the caller does not need to provide the final Matrix `content_json`
-
-## ADDED Requirements
-
+## Purpose
+TBD - created by archiving change update-unseal-ops-command-surface. Update Purpose after archive.
+## Requirements
 ### Requirement: History Reads Prefer Decrypted Normalized Events
 
 The system SHALL expose room history through normalized event records that
