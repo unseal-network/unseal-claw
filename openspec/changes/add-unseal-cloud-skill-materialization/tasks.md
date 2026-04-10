@@ -8,4 +8,4 @@
   `docs/superpowers/specs/`.
 - [x] 1.4 Validate the change with
   `openspec validate add-unseal-cloud-skill-materialization --strict`.
-- [ ] 1.5 Commit the spec change.
+- [x] 1.5 Commit the spec change.
