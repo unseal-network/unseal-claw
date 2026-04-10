@@ -820,10 +820,19 @@ pub fn buildToolInstructions(allocator: std.mem.Allocator, tools: anytype) ![]co
 /// Allocating wrapper around appendSkillsSection for callers that need
 /// skill guidance as a standalone string (e.g. subagent runner).
 pub fn buildSkillsSection(allocator: std.mem.Allocator, workspace_dir: []const u8, observer: ?observability.Observer) ![]const u8 {
+    return buildSkillsSectionWithExtraRoots(allocator, workspace_dir, &.{}, observer);
+}
+
+pub fn buildSkillsSectionWithExtraRoots(
+    allocator: std.mem.Allocator,
+    workspace_dir: []const u8,
+    extra_roots: []const []const u8,
+    observer: ?observability.Observer,
+) ![]const u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
     const w = buf.writer(allocator);
-    try appendSkillsSection(allocator, w, workspace_dir, observer);
+    try appendSkillsSectionWithExtraRoots(allocator, w, workspace_dir, extra_roots, observer);
     return try buf.toOwnedSlice(allocator);
 }
 
@@ -850,27 +859,27 @@ fn appendSkillsSection(
     workspace_dir: []const u8,
     observer: ?observability.Observer,
 ) !void {
-    // Two-source loading: workspace skills + config directory skills/
+    try appendSkillsSectionWithExtraRoots(allocator, w, workspace_dir, &.{}, observer);
+}
+
+fn appendSkillsSectionWithExtraRoots(
+    allocator: std.mem.Allocator,
+    w: anytype,
+    workspace_dir: []const u8,
+    extra_roots: []const []const u8,
+    observer: ?observability.Observer,
+) !void {
     const community_base = config_paths.defaultConfigDir(allocator) catch null;
     defer if (community_base) |cb| allocator.free(cb);
 
-    // listSkillsMerged already calls checkRequirements on each skill.
-    // The fallback listSkills path needs explicit checkRequirements calls.
-    var used_merged = false;
-    const skill_list = if (community_base) |cb| blk: {
-        const merged = skills_mod.listSkillsMerged(allocator, cb, workspace_dir, observer) catch
-            break :blk skills_mod.listSkills(allocator, workspace_dir, observer) catch return;
-        used_merged = true;
-        break :blk merged;
-    } else skills_mod.listSkills(allocator, workspace_dir, observer) catch return;
-    defer skills_mod.freeSkills(allocator, skill_list);
+    var roots: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer roots.deinit(allocator);
+    if (community_base) |cb| try roots.append(allocator, cb);
+    try roots.append(allocator, workspace_dir);
+    try roots.appendSlice(allocator, extra_roots);
 
-    // checkRequirements only needed for the non-merged path
-    if (!used_merged) {
-        for (skill_list) |*skill| {
-            skills_mod.checkRequirements(allocator, skill);
-        }
-    }
+    const skill_list = skills_mod.listSkillsFromRoots(allocator, roots.items, observer) catch return;
+    defer skills_mod.freeSkills(allocator, skill_list);
 
     if (skill_list.len == 0) return;
 
@@ -2126,6 +2135,36 @@ test "buildSkillsSection with no skills returns empty" {
     const content = try buildSkillsSection(allocator, "/tmp/nullclaw-prompt-test-no-skills-wrapper", null);
     defer allocator.free(content);
     try std.testing.expectEqual(@as(usize, 0), content.len);
+}
+
+test "buildSkillsSectionWithExtraRoots renders skills from extra roots" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("workspace");
+    try tmp.dir.makePath("cloud-cache/skills/cloud-materialized");
+    try tmp.dir.writeFile(.{
+        .sub_path = "cloud-cache/skills/cloud-materialized/skill.json",
+        .data = "{\"name\": \"cloud-materialized\", \"description\": \"materialized from cloud\"}",
+    });
+    try tmp.dir.writeFile(.{
+        .sub_path = "cloud-cache/skills/cloud-materialized/SKILL.md",
+        .data = "Use the cached cloud skill instructions.",
+    });
+
+    const base = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const workspace_root = try std.fs.path.join(allocator, &.{ base, "workspace" });
+    defer allocator.free(workspace_root);
+    const cloud_root = try std.fs.path.join(allocator, &.{ base, "cloud-cache" });
+    defer allocator.free(cloud_root);
+
+    const content = try buildSkillsSectionWithExtraRoots(allocator, workspace_root, &.{cloud_root}, null);
+    defer allocator.free(content);
+
+    try std.testing.expect(std.mem.indexOf(u8, content, "<name>cloud-materialized</name>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "cloud-cache/skills/cloud-materialized/SKILL.md</location>") != null);
 }
 
 test "appendSkillsSection renders summary XML for always=false skill" {
