@@ -1356,6 +1356,7 @@ pub const DeviceRuntimeHost = struct {
             const primary_root = materialized_roots[0];
             for (materialized_roots[1..]) |root| self.allocator.free(root);
             try appendSelectedCloudSkillSnapshot(self, &refreshed, skill_id, primary_root);
+            self.allocator.free(primary_root);
         }
 
         selected.deinit(self.allocator);
