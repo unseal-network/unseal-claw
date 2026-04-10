@@ -1,4 +1,5 @@
 const std = @import("std");
+const agent_mod = @import("agent/root.zig");
 const config_mod = @import("config.zig");
 const security_policy = @import("security/policy.zig");
 
@@ -10,17 +11,8 @@ pub const OPEN_MAX_ACTIONS_PER_HOUR: u32 = 10_000;
 pub const OPEN_HTTP_MAX_RESPONSE_SIZE: u32 = 1_000_000;
 pub const OPEN_HTTP_TIMEOUT_SECS: u64 = 30;
 
-pub const ExecSecurity = enum {
-    deny,
-    allowlist,
-    full,
-};
-
-pub const ExecAsk = enum {
-    off,
-    on_miss,
-    always,
-};
+pub const ExecSecurity = @FieldType(agent_mod.Agent, "exec_security");
+pub const ExecAsk = @FieldType(agent_mod.Agent, "exec_ask");
 
 pub const AccessConfig = struct {
     autonomy_level: config_mod.AutonomyLevel = .full,
@@ -175,6 +167,14 @@ pub fn initSecurityPolicyFromResolved(
 }
 
 pub fn applyResolvedSessionAccess(target: anytype, resolved: ResolvedAccess) void {
+    const Target = pointerChild(@TypeOf(target));
+    comptime {
+        requireSessionAccessField(Target, "default_exec_security");
+        requireSessionAccessField(Target, "exec_security");
+        requireSessionAccessField(Target, "default_exec_ask");
+        requireSessionAccessField(Target, "exec_ask");
+    }
+
     const access = resolved.config;
     assignExecSecurityField(target, "default_exec_security", access.exec_security);
     assignExecSecurityField(target, "exec_security", access.exec_security);
@@ -203,22 +203,30 @@ fn pointerChild(comptime T: type) type {
     };
 }
 
+fn requireSessionAccessField(comptime Target: type, comptime field_name: []const u8) void {
+    if (!@hasField(Target, field_name)) {
+        @compileError("applyResolvedSessionAccess target is missing required field '" ++ field_name ++ "'");
+    }
+}
+
 fn assignExecSecurityField(target: anytype, comptime field_name: []const u8, value: ExecSecurity) void {
     const Target = pointerChild(@TypeOf(target));
-    if (!@hasField(Target, field_name)) return;
-
-    const FieldType = @TypeOf(@field(target.*, field_name));
-    _ = FieldType;
-    @field(target.*, field_name) = @enumFromInt(@intFromEnum(value));
+    const FieldType = @FieldType(Target, field_name);
+    @field(target.*, field_name) = switch (value) {
+        .deny => @field(FieldType, "deny"),
+        .allowlist => @field(FieldType, "allowlist"),
+        .full => @field(FieldType, "full"),
+    };
 }
 
 fn assignExecAskField(target: anytype, comptime field_name: []const u8, value: ExecAsk) void {
     const Target = pointerChild(@TypeOf(target));
-    if (!@hasField(Target, field_name)) return;
-
-    const FieldType = @TypeOf(@field(target.*, field_name));
-    _ = FieldType;
-    @field(target.*, field_name) = @enumFromInt(@intFromEnum(value));
+    const FieldType = @FieldType(Target, field_name);
+    @field(target.*, field_name) = switch (value) {
+        .off => @field(FieldType, "off"),
+        .on_miss => @field(FieldType, "on_miss"),
+        .always => @field(FieldType, "always"),
+    };
 }
 
 fn expectStringSliceList(expected: []const []const u8, actual: []const []const u8) !void {
@@ -353,6 +361,19 @@ test "security policy helper matches resolved access" {
     try std.testing.expect(policy.tracker == null);
 }
 
+test "security policy helper keeps tracker pointer when present" {
+    const allowed_commands = [_][]const u8{"pwd"};
+    var tracker: security_policy.RateTracker = undefined;
+    const resolved = resolveAccess(.{
+        .allowed_commands = &allowed_commands,
+    });
+
+    const policy = initSecurityPolicyFromResolved(resolved, "/workspace", &tracker);
+
+    try std.testing.expect(policy.tracker == &tracker);
+    try expectStringSliceList(&allowed_commands, policy.allowed_commands);
+}
+
 test "tool access projection mirrors resolved tool options" {
     const allowed_commands = [_][]const u8{"echo"};
     const allowed_paths = [_][]const u8{"/devices"};
@@ -381,6 +402,43 @@ test "tool access projection mirrors resolved tool options" {
     try expectStringSliceList(&browser_open_domains, projected.browser_open_domains);
     try std.testing.expect(!projected.screenshot_enabled);
     try std.testing.expect(projected.sandbox_enabled);
+}
+
+test "applyOpenPermissions wrapper uses resolved open access" {
+    var cfg = config_mod.Config{
+        .workspace_dir = "/workspace",
+        .config_path = "/workspace/config.json",
+        .allocator = std.testing.allocator,
+    };
+
+    applyOpenPermissions(&cfg);
+
+    try std.testing.expect(cfg.autonomy.level == .full);
+    try std.testing.expect(!cfg.autonomy.workspace_only);
+    try expectStringSliceList(&OPEN_ALLOWED_COMMANDS, cfg.autonomy.allowed_commands);
+    try expectStringSliceList(&OPEN_ALLOWED_PATHS, cfg.autonomy.allowed_paths);
+    try std.testing.expect(cfg.http_request.enabled);
+    try expectStringSliceList(&OPEN_ALLOWED_DOMAINS, cfg.http_request.allowed_domains);
+    try std.testing.expectEqual(OPEN_HTTP_MAX_RESPONSE_SIZE, cfg.http_request.max_response_size);
+    try std.testing.expectEqual(OPEN_HTTP_TIMEOUT_SECS, cfg.http_request.timeout_secs);
+    try std.testing.expect(cfg.browser.enabled);
+    try expectStringSliceList(&OPEN_ALLOWED_DOMAINS, cfg.browser.allowed_domains);
+    try std.testing.expectEqual(@as(?bool, false), cfg.security.sandbox.enabled);
+}
+
+test "initOpenSecurityPolicy wrapper uses resolved open access" {
+    var tracker: security_policy.RateTracker = undefined;
+    const policy = initOpenSecurityPolicy("/workspace", &tracker);
+
+    try std.testing.expect(policy.autonomy == .full);
+    try std.testing.expect(!policy.workspace_only);
+    try std.testing.expectEqualStrings("/workspace", policy.workspace_dir);
+    try expectStringSliceList(&OPEN_ALLOWED_COMMANDS, policy.allowed_commands);
+    try std.testing.expectEqual(OPEN_MAX_ACTIONS_PER_HOUR, policy.max_actions_per_hour);
+    try std.testing.expect(!policy.require_approval_for_medium_risk);
+    try std.testing.expect(!policy.block_high_risk_commands);
+    try std.testing.expect(policy.allow_raw_url_chars);
+    try std.testing.expect(policy.tracker == &tracker);
 }
 
 test "session helper updates exec security and ask fields" {
