@@ -298,6 +298,23 @@ fn cloneStringList(allocator: std.mem.Allocator, values: []const []const u8) ![]
     return cloned;
 }
 
+fn appendSelectedCloudSkillSnapshot(
+    self: *DeviceRuntimeHost,
+    refreshed: *SelectedCloudSkillState,
+    skill_id: []const u8,
+    root: []const u8,
+) !void {
+    const owned_skill_id = try self.allocator.dupe(u8, skill_id);
+    errdefer self.allocator.free(owned_skill_id);
+
+    const owned_root = try self.allocator.dupe(u8, root);
+    errdefer self.allocator.free(owned_root);
+
+    try refreshed.skill_ids.append(self.allocator, owned_skill_id);
+    errdefer _ = refreshed.skill_ids.pop();
+    try refreshed.roots.append(self.allocator, owned_root);
+}
+
 const SkillCapabilityMetadata = struct {
     direct_callable: bool = false,
     requires_agent: bool = true,
@@ -1307,7 +1324,7 @@ pub const DeviceRuntimeHost = struct {
         var refreshed = SelectedCloudSkillState{};
         errdefer refreshed.deinit(self.allocator);
 
-        for (selected_skill_ids) |skill_id| {
+        for (selected_skill_ids, 0..) |skill_id, index| {
             const selected_entry = for (catalog.entries) |catalog_entry| {
                 if (std.mem.eql(u8, catalog_entry.skill_id, skill_id)) break catalog_entry;
             } else null;
@@ -1320,29 +1337,25 @@ pub const DeviceRuntimeHost = struct {
             var materialized_roots = self.materializeCloudSkillRootsFromEntries(agent_id, &.{entry}) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
-                    log.warn("selected cloud skill {s} refresh failed for {s}: {}", .{ skill_id, agent_id, err });
+                    log.warn("selected cloud skill {s} refresh failed for {s}: {}, keeping cached root", .{ skill_id, agent_id, err });
+                    if (index < selected.roots.items.len) {
+                        try appendSelectedCloudSkillSnapshot(self, &refreshed, skill_id, selected.roots.items[index]);
+                    }
                     continue;
                 },
             };
             defer self.allocator.free(materialized_roots);
             if (materialized_roots.len == 0) {
-                log.warn("selected cloud skill {s} produced no materialized root for {s}", .{ skill_id, agent_id });
+                log.warn("selected cloud skill {s} produced no materialized root for {s}, keeping cached root", .{ skill_id, agent_id });
+                if (index < selected.roots.items.len) {
+                    try appendSelectedCloudSkillSnapshot(self, &refreshed, skill_id, selected.roots.items[index]);
+                }
                 continue;
             }
 
             const primary_root = materialized_roots[0];
             for (materialized_roots[1..]) |root| self.allocator.free(root);
-
-            const owned_skill_id = try self.allocator.dupe(u8, entry.skill_id);
-            errdefer self.allocator.free(owned_skill_id);
-            try refreshed.skill_ids.append(self.allocator, owned_skill_id);
-            errdefer _ = refreshed.skill_ids.pop();
-            refreshed.roots.append(self.allocator, primary_root) catch |err| {
-                _ = refreshed.skill_ids.pop();
-                self.allocator.free(owned_skill_id);
-                self.allocator.free(primary_root);
-                return err;
-            };
+            try appendSelectedCloudSkillSnapshot(self, &refreshed, skill_id, primary_root);
         }
 
         selected.deinit(self.allocator);
@@ -2261,6 +2274,7 @@ const DownloadCaptureState = struct {
     timeout_secs: ?[]u8 = null,
     body: ?[]u8 = null,
     calls: usize = 0,
+    fail_next_download: bool = false,
 
     fn deinit(self: *DownloadCaptureState) void {
         if (self.url) |value| self.allocator.free(value);
@@ -2642,9 +2656,18 @@ fn captureCloudSkillDownload(allocator: std.mem.Allocator, request: CloudSkillDo
     return try allocator.dupe(u8, body);
 }
 
-fn failCloudSkillDownload(allocator: std.mem.Allocator, request: CloudSkillDownloadRequest) ![]u8 {
-    _ = allocator;
-    _ = request;
+fn failOnceThenCaptureCloudSkillDownload(allocator: std.mem.Allocator, request: CloudSkillDownloadRequest) ![]u8 {
+    const state = download_capture_state orelse return error.MissingCaptureState;
+    if (state.fail_next_download) {
+        state.fail_next_download = false;
+        state.calls += 1;
+        return error.CurlFailed;
+    }
+
+    return captureCloudSkillDownload(allocator, request);
+}
+
+fn failCloudSkillDownload(_: std.mem.Allocator, _: CloudSkillDownloadRequest) ![]u8 {
     return error.CurlFailed;
 }
 
@@ -3655,6 +3678,86 @@ test "DeviceRuntimeHost buildLocalSkillEntries falls back to cached selected clo
     try testing.expectEqual(@as(usize, 1), host.selectedCloudSkillRoots("agent-a").?.len);
     try testing.expectEqualStrings(previous_root, host.selectedCloudSkillRoots("agent-a").?[0]);
     try testing.expectEqual(@as(usize, 1), download_state.calls);
+}
+
+test "DeviceRuntimeHost keeps cached selected cloud roots when refresh materialization fails transiently" {
+    var temp_dir = testing.tmpDir(.{});
+    defer temp_dir.cleanup();
+
+    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(dir_path);
+
+    const previous_home = try setTestHome(testing.allocator, dir_path);
+    defer restoreTestHome(testing.allocator, previous_home);
+
+    var state = TestTransportState.init(testing.allocator);
+    defer state.deinit();
+    state.skill_list_response_sequence = &.{
+        \\{"skills":[{"id":"cloud-docs","originalSkillId":"cloud-docs","name":"Cloud Docs","description":"Cloud docs","visibility":"shared","metadata":{"manifest_version":"skill_01J","files_manifest_version":"files_01J"},"createdAt":"2026-04-07T12:00:00Z","updatedAt":"2026-04-07T12:00:00Z","s3Keys":["skills/cloud-docs/SKILL.md"]}]}
+        ,
+        \\{"skills":[{"id":"cloud-docs","originalSkillId":"cloud-docs","name":"Cloud Docs","description":"Cloud docs","visibility":"shared","metadata":{"manifest_version":"skill_01J","files_manifest_version":"files_01J"},"createdAt":"2026-04-07T12:00:00Z","updatedAt":"2026-04-07T12:00:00Z","s3Keys":["skills/cloud-docs/SKILL.md"]}]}
+        ,
+        \\{"skills":[{"id":"cloud-docs","originalSkillId":"cloud-docs","name":"Cloud Docs","description":"Cloud docs","visibility":"shared","metadata":{"manifest_version":"skill_01K","files_manifest_version":"files_01K"},"createdAt":"2026-04-08T12:00:00Z","updatedAt":"2026-04-08T12:00:00Z","s3Keys":["skills/cloud-docs/SKILL.md"]}]}
+        ,
+    };
+    test_transport_state = &state;
+    defer test_transport_state = null;
+
+    var download_state = DownloadCaptureState{ .allocator = testing.allocator };
+    defer download_state.deinit();
+    download_capture_state = &download_state;
+    defer download_capture_state = null;
+    cloud_skill_download_override = failOnceThenCaptureCloudSkillDownload;
+    defer cloud_skill_download_override = null;
+
+    var matrix_client = client_mod.MatrixClient.init(
+        testing.allocator,
+        "https://matrix.example.com",
+        "test-token",
+        "DEVICE",
+        captureTransport,
+    );
+
+    var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
+    defer host.deinit();
+
+    try host.handleVerifiedA2D(
+        "@alice:example.com",
+        "device-a",
+        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
+    ,
+        1_700_000_000_000,
+    );
+
+    try host.handleVerifiedA2D(
+        "@alice:example.com",
+        "device-a",
+        \\{"v":1,"msgtype":"capability.describe","id":"req-cap-skill","agent_id":"agent-a","ts":3,"attempt":1,"content":{"name":"Cloud Docs"}}
+    ,
+        1_700_000_000_002,
+    );
+    try testing.expectEqual(@as(usize, 1), download_state.calls);
+
+    const selected_before = host.selectedCloudSkillRoots("agent-a").?;
+    try testing.expectEqual(@as(usize, 1), selected_before.len);
+    const previous_root = try testing.allocator.dupe(u8, selected_before[0]);
+    defer testing.allocator.free(previous_root);
+
+    download_state.fail_next_download = true;
+    const entries = try host.buildLocalSkillEntries("agent-a");
+    defer freeSkillEntries(testing.allocator, entries);
+
+    var found_cloud_docs = false;
+    for (entries) |entry| {
+        if (!std.mem.eql(u8, entry.id, "cloud-docs")) continue;
+        found_cloud_docs = true;
+        break;
+    }
+
+    try testing.expect(found_cloud_docs);
+    try testing.expectEqual(@as(usize, 1), host.selectedCloudSkillRoots("agent-a").?.len);
+    try testing.expectEqualStrings(previous_root, host.selectedCloudSkillRoots("agent-a").?[0]);
+    try testing.expectEqual(@as(usize, 2), download_state.calls);
 }
 
 test "DeviceRuntimeHost cloneConversationRequestWithPrompt falls back to cached selected cloud roots when catalog refresh fails" {
