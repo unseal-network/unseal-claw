@@ -389,6 +389,129 @@ fn buildUnsupportedControlMessageError(
     };
 }
 
+fn a2dMsgtypeName(msgtype: a2d_protocol_mod.A2DMsgtype) []const u8 {
+    return switch (msgtype) {
+        .context_request => "context.request",
+        .context_assign => "context.assign",
+        .context_invalidate => "context.invalidate",
+        .task_execute => "task.execute",
+        .task_cancel => "task.cancel",
+        .task_accepted => "task.accepted",
+        .task_progress => "task.progress",
+        .task_result => "task.result",
+        .task_forward => "task.forward",
+        .tool_execute => "tool.execute",
+        .tool_cancel => "tool.cancel",
+        .tool_accepted => "tool.accepted",
+        .tool_progress => "tool.progress",
+        .tool_output => "tool.output",
+        .tool_result => "tool.result",
+        .capability_list => "capability.list",
+        .capability_list_result => "capability.list.result",
+        .capability_describe => "capability.describe",
+        .capability_describe_result => "capability.describe.result",
+        .skill_catalog => "skill.catalog",
+        .skill_catalog_result => "skill.catalog.result",
+        .skill_entries => "skill.entries",
+        .skill_entries_result => "skill.entries.result",
+        .skill_entry_stat => "skill.entry.stat",
+        .skill_entry_stat_result => "skill.entry.stat.result",
+        .skill_entry_read => "skill.entry.read",
+        .skill_entry_read_result => "skill.entry.read.result",
+        .@"error" => "error",
+        .unknown => "unknown",
+    };
+}
+
+fn isInvalidPayloadError(err: anyerror) bool {
+    return switch (err) {
+        error.InvalidA2DEnvelope,
+        error.InvalidA2DEnvelopeVersion,
+        error.InvalidAgentShape,
+        error.InvalidBoolField,
+        error.InvalidCapabilityDescribeContent,
+        error.InvalidCapabilityListContent,
+        error.InvalidContextAssignAgentId,
+        error.InvalidContextAssignApiKey,
+        error.InvalidContextAssignContent,
+        error.InvalidContextAssignExpiresAt,
+        error.InvalidContextAssignModel,
+        error.InvalidContextAssignProvider,
+        error.InvalidContextAssignStsCredentials,
+        error.InvalidContextAssignStsS3Config,
+        error.InvalidContextInvalidateContent,
+        error.InvalidD2DPayload,
+        error.InvalidIso8601,
+        error.InvalidSkillCatalogContent,
+        error.InvalidSkillEntriesContent,
+        error.InvalidSoulShape,
+        error.InvalidStsPayload,
+        error.InvalidTaskCancelContent,
+        error.InvalidTaskExecuteContent,
+        error.InvalidTaskExecuteDelegation,
+        error.InvalidTaskExecuteDelegationMode,
+        error.InvalidTaskExecuteRoomContext,
+        error.InvalidToolCancelContent,
+        error.InvalidToolExecuteContent,
+        error.MissingAgentId,
+        error.MissingCallId,
+        error.MissingCapabilityName,
+        error.MissingModel,
+        error.MissingPrompt,
+        error.MissingProvider,
+        error.MissingSkillId,
+        error.MissingTaskExecuteDelegationMode,
+        error.MissingTaskExecuteRoomId,
+        error.MissingTaskId,
+        error.MissingToolArguments,
+        error.MissingToolName,
+        => true,
+        else => false,
+    };
+}
+
+fn buildInvalidPayloadError(
+    allocator: std.mem.Allocator,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    fallback_agent_id: []const u8,
+    cause: anyerror,
+) !a2d_protocol_mod.ErrorContent {
+    var meta = try buildErrorMeta(allocator, envelope, fallback_agent_id);
+    errdefer meta.deinit(allocator);
+    const message = try std.fmt.allocPrint(
+        allocator,
+        "{s} payload is invalid",
+        .{a2dMsgtypeName(envelope.msgtype)},
+    );
+    errdefer allocator.free(message);
+    const details = try std.fmt.allocPrint(
+        allocator,
+        "{{\"msgtype\":{f},\"cause\":{f}}}",
+        .{
+            std.json.fmt(a2dMsgtypeName(envelope.msgtype), .{}),
+            std.json.fmt(@errorName(cause), .{}),
+        },
+    );
+    errdefer allocator.free(details);
+    return .{
+        .meta = .{
+            .id = meta.id,
+            .agent_id = meta.agent_id,
+            .lease_id = meta.lease_id,
+            .reply_to = meta.reply_to,
+            .causation_id = meta.causation_id,
+            .ts = meta.ts,
+            .attempt = meta.attempt,
+            .deadline_ms = meta.deadline_ms,
+        },
+        .code = "invalid_payload",
+        .message = message,
+        .retryable = false,
+        .related_id = envelope.id,
+        .details = details,
+    };
+}
+
 fn buildErrorMetaFromHeader(
     allocator: std.mem.Allocator,
     header: *const a2d_protocol_mod.ParsedEnvelopeHeader,
@@ -2605,7 +2728,7 @@ pub const DeviceRuntimeHost = struct {
             else => {},
         }
 
-        var outcome = try self.entry.handle(
+        var outcome = self.entry.handle(
             self.allocator,
             .{
                 .sender_user_id = sender_user_id,
@@ -2613,7 +2736,41 @@ pub const DeviceRuntimeHost = struct {
             },
             content_json,
             now_ms,
-        );
+        ) catch |err| {
+            if (!isInvalidPayloadError(err)) return err;
+
+            var bridge = reply_bridge_mod.ReplyBridge.init(
+                self.allocator,
+                @ptrCast(self),
+                sendReply,
+                persistRoomEvent,
+            );
+            const error_content = try buildInvalidPayloadError(self.allocator, &envelope, sender_user_id, err);
+            defer self.allocator.free(error_content.meta.id);
+            defer self.allocator.free(error_content.meta.agent_id);
+            defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+            defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
+            defer self.allocator.free(error_content.message);
+            defer if (error_content.details) |value| self.allocator.free(value);
+
+            const reply_json = try a2d_protocol_mod.serializeError(self.allocator, error_content);
+            defer self.allocator.free(reply_json);
+            try bridge.sendError(.{
+                .user_id = sender_user_id,
+                .device_id = sender_device_id,
+            }, error_content);
+            if (envelope.id) |message_id| {
+                try self.message_tracker.recordTerminalReply(
+                    sender_user_id,
+                    sender_device_id,
+                    envelope.agent_id orelse sender_user_id,
+                    message_id,
+                    content_json,
+                    reply_json,
+                );
+            }
+            return;
+        };
         defer outcome.deinit(self.allocator);
 
         switch (outcome) {
@@ -4276,7 +4433,7 @@ test "DeviceRuntimeHost returns idempotency conflict for duplicate tool.execute 
     try fixture.assertLatestProtocolError("idempotency_conflict", "duplicate request id reused with different payload");
 }
 
-test "DeviceRuntimeHost clears accepted replay when execution fails before terminal reply" {
+test "DeviceRuntimeHost emits invalid_payload without accepted reply for malformed task.execute" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
 
@@ -4285,13 +4442,14 @@ test "DeviceRuntimeHost clears accepted replay when execution fails before termi
     const malformed_task_execute_json =
         \\{"v":1,"msgtype":"task.execute","id":"req-bad","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"taskId":"task-1"}}
     ;
-    try testing.expectError(
-        error.MissingPrompt,
-        fixture.host.handleVerifiedA2D("@alice:example.com", "device-a", malformed_task_execute_json, 1_700_000_000_001),
-    );
+    try fixture.host.handleVerifiedA2D("@alice:example.com", "device-a", malformed_task_execute_json, 1_700_000_000_001);
 
-    try testing.expectEqual(@as(usize, 0), fixture.state.send_to_device_history.items.len);
-    try testing.expect(fixture.host.message_tracker.lookup("@alice:example.com", "device-a", "agent-a", "req-bad") == null);
+    try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"msgtype\":\"error\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"code\":\"invalid_payload\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"MissingPrompt\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"reply_to\":\"req-bad\"") != null);
+    try testing.expect(fixture.host.message_tracker.lookup("@alice:example.com", "device-a", "agent-a", "req-bad") != null);
 }
 
 test "task.cancel emits terminal task.result reply" {
