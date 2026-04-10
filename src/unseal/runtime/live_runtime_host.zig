@@ -253,10 +253,11 @@ pub const LiveRuntimeHost = struct {
             .group_id = request.room_id,
         });
 
-        const assistant_output_const = try self.sessionManager().processMessage(
+        const assistant_output_const = try self.sessionManager().processMessageWithExtraSkillRoots(
             session_key.value,
             request.payload.conversational_turn.prompt,
             conversation_context,
+            request.extra_skill_roots[0..],
         );
         errdefer self.allocator.free(assistant_output_const);
         const assistant_output = @constCast(assistant_output_const);

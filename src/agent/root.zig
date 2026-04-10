@@ -1,4 +1,3 @@
-
 //! Agent core — struct definition, turn loop, tool execution.
 //!
 //! Sub-modules: dispatcher.zig (tool call parsing), compaction.zig (history
@@ -268,6 +267,7 @@ pub const Agent = struct {
     temperature: f64,
     workspace_dir: []const u8,
     workspace_dir_owned: bool = false,
+    extra_skill_roots: []const []const u8 = &.{},
     allowed_paths: []const []const u8 = &.{},
     multimodal_unrestricted: bool = false,
     /// List of models that do not support image/vision input.
@@ -1645,6 +1645,7 @@ pub const Agent = struct {
         const workspace_fp: ?u64 = prompt.workspacePromptFingerprint(
             self.allocator,
             self.workspace_dir,
+            self.extra_skill_roots,
             self.bootstrap,
             if (cfg_for_prompt_ptr) |cfg| cfg.identity else null,
         ) catch null;
@@ -1681,6 +1682,7 @@ pub const Agent = struct {
                 .model_name = turn_model_name,
                 .tools = self.tools,
                 .timezone = if (cfg_for_prompt_ptr) |cfg_ptr| cfg_ptr.agent.timezone else "UTC",
+                .extra_skill_roots = self.extra_skill_roots,
                 .capabilities_section = capabilities_section,
                 .conversation_context = self.conversation_context,
                 .bootstrap_provider = self.bootstrap,

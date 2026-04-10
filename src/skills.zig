@@ -751,6 +751,24 @@ fn findSkillIndex(skills: []const Skill, name: []const u8) ?usize {
     return null;
 }
 
+fn listSkillsFromRoot(
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    observer: ?observability.Observer,
+) ![]Skill {
+    const skills_dir_path = try std.fmt.allocPrint(allocator, "{s}/skills", .{root});
+    defer allocator.free(skills_dir_path);
+
+    if (std.fs.cwd().openDir(skills_dir_path, .{ .iterate = true })) |_| {
+        return listSkills(allocator, root, observer);
+    } else |_| {}
+
+    const direct_skill = loadSkill(allocator, root, observer) catch return try allocator.alloc(Skill, 0);
+    var single = try allocator.alloc(Skill, 1);
+    single[0] = direct_skill;
+    return single;
+}
+
 /// Load skills from multiple roots.
 /// Later roots override earlier roots when skill names collide.
 /// Also runs checkRequirements() on each loaded skill.
@@ -766,7 +784,7 @@ pub fn listSkillsFromRoots(
     }
 
     for (roots) |root| {
-        const root_skills = listSkills(allocator, root, observer) catch try allocator.alloc(Skill, 0);
+        const root_skills = listSkillsFromRoot(allocator, root, observer) catch try allocator.alloc(Skill, 0);
         errdefer allocator.free(root_skills);
 
         for (root_skills, 0..) |skill, idx| {
@@ -4350,6 +4368,34 @@ test "listSkillsFromRoots merges workspace and materialized cloud roots" {
     try std.testing.expect(found_local_only);
     try std.testing.expect(found_cloud_only);
     try std.testing.expectEqualStrings("cloud version", shared_desc.?);
+}
+
+test "listSkillsFromRoots loads direct materialized skill roots" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("cloud-cache/materialized-skill");
+    try tmp.dir.writeFile(.{
+        .sub_path = "cloud-cache/materialized-skill/skill.json",
+        .data = "{\"name\": \"materialized-skill\", \"description\": \"direct root\"}",
+    });
+    try tmp.dir.writeFile(.{
+        .sub_path = "cloud-cache/materialized-skill/SKILL.md",
+        .data = "Cloud materialized skill instructions.",
+    });
+
+    const base = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const cloud_root = try std.fs.path.join(allocator, &.{ base, "cloud-cache", "materialized-skill" });
+    defer allocator.free(cloud_root);
+
+    const skills = try listSkillsFromRoots(allocator, &.{cloud_root}, null);
+    defer freeSkills(allocator, skills);
+
+    try std.testing.expectEqual(@as(usize, 1), skills.len);
+    try std.testing.expectEqualStrings("materialized-skill", skills[0].name);
+    try std.testing.expectEqualStrings("direct root", skills[0].description);
 }
 
 // ── SyncResult API Tests ────────────────────────────────────────
