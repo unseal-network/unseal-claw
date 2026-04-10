@@ -10,6 +10,17 @@
 
 ---
 
+## Hard Gate
+
+This plan is governed by a non-negotiable unified acceptance gate:
+
+- no item deletion
+- no downgrade
+- no “follow-up later” reclassification
+- no unilateral scope reduction
+
+Any unchecked item in the unified acceptance matrix is treated as a major incident.
+
 ## Status
 
 - [ ] Task 1: Fix protocol-blocking reply wire shapes (implementation complete, commit pending)
@@ -23,6 +34,26 @@
 - [ ] Task 9: Implement the full `skill.*` responder surface
 - [ ] Task 10: Enforce `skill.*` path and permission boundaries
 - [ ] Task 11: Verify discovery -> invocation end-to-end and update protocol references
+
+## Unified Acceptance Matrix
+
+- [ ] `context.request -> context.assign` end-to-end passes
+- [ ] `capability.list` end-to-end passes
+- [ ] `capability.describe` end-to-end passes
+- [ ] `tool.execute -> tool.accepted -> tool.progress -> tool.output -> tool.result` end-to-end passes
+- [ ] `task.execute -> task.accepted -> task.progress -> task.result` end-to-end passes
+- [ ] `task.cancel` end-to-end passes
+- [ ] `tool.cancel` end-to-end passes
+- [ ] duplicate same payload replay passes
+- [ ] duplicate conflicting payload returns `error.idempotency_conflict`
+- [ ] `skill.catalog` end-to-end passes
+- [ ] `skill.entries` end-to-end passes
+- [ ] `skill.entry.stat` end-to-end passes
+- [ ] `skill.entry.read` end-to-end passes
+- [ ] direct-callable skill discover/describe/execute/result end-to-end passes
+- [ ] all normal-path control messages use encrypted transport
+- [ ] every A2D message emitted by `nullclaw` is parseable by `unseal-agents`
+- [ ] every A2D message emitted by `unseal-agents` is parseable and handleable by `nullclaw`
 
 ## File Map
 

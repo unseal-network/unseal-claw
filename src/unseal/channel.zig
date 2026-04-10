@@ -367,6 +367,9 @@ pub const UnsealChannel = struct {
         target_device_id: ?[]const u8,
         reason: ?[]const u8,
     ) !void {
+        const known_lease_id = try self.loadKnownLeaseIdForTarget(target_user_id, target_device_id);
+        defer if (known_lease_id) |value| self.allocator.free(value);
+
         self.txn_counter += 1;
         const txn_id = try std.fmt.allocPrint(self.allocator, "ctx-req-{d}-{d}", .{
             std.time.nanoTimestamp(),
@@ -386,7 +389,7 @@ pub const UnsealChannel = struct {
                 .deadline_ms = null,
             },
             .reason = reason,
-            .known_lease_id = null,
+            .known_lease_id = known_lease_id,
         });
         defer self.allocator.free(content_json);
 
@@ -411,6 +414,29 @@ pub const UnsealChannel = struct {
         const messages_json = try buildTargetedMessagesJson(self.allocator, target_user_id, target_device_id, content_json);
         defer self.allocator.free(messages_json);
         try mc.sendToDevice(events_mod.EVENT_A2D, txn_id, messages_json);
+    }
+
+    fn loadKnownLeaseIdForTarget(
+        self: *UnsealChannel,
+        target_user_id: []const u8,
+        target_device_id: ?[]const u8,
+    ) !?[]u8 {
+        const device_id = target_device_id orelse return null;
+        const runtime_host = try self.ensureRuntimeHost();
+        const now_ms = std.time.milliTimestamp();
+        var active_lease = try runtime_host.lease_store.loadActiveForSender(
+            self.allocator,
+            target_user_id,
+            device_id,
+            now_ms,
+        );
+        defer if (active_lease) |*value| value.deinit(self.allocator);
+
+        if (active_lease) |lease| {
+            if (lease.lease_id.len == 0) return null;
+            return try self.allocator.dupe(u8, lease.lease_id);
+        }
+        return null;
     }
 
     pub fn requestContextFromSelectedAgent(
@@ -768,6 +794,49 @@ test "sendContextRequest targets selected agent user_id only" {
     try std.testing.expect(std.mem.indexOf(u8, state.body.?, "\"*\"") != null);
 }
 
+test "sendContextRequestTargeted includes active known_lease_id for explicit target device" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const credentials_path = try makeCredentialsPath(std.testing.allocator, &tmp);
+    defer std.testing.allocator.free(credentials_path);
+
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "tok",
+        "LOCALDEV",
+        lookupTransport,
+    );
+    defer client.deinit();
+
+    var ch = initTestChannel(credentials_path, "off");
+    defer ch.deinit();
+    ch.setMatrixClient(&client);
+
+    // Regression: targeted context.request must surface the device's current lease id
+    // so cloud can decide whether it needs to rotate context.
+    try ch.eventHandler().handleA2DEvent(
+        std.testing.allocator,
+        "@agent:hs",
+        "AGENTDEV",
+        "{\"v\":1,\"msgtype\":\"context.assign\",\"id\":\"assign-lease-known\",\"agent_id\":\"@agent:hs\",\"lease_id\":\"lease-current\",\"ts\":1,\"attempt\":1,\"content\":{\"agent\":{\"id\":\"@agent:hs\",\"apiKey\":\"k\",\"provider\":\"openai\",\"model\":\"gpt-test\",\"baseUrl\":\"https://api.example.com\"},\"soul\":\"sys\",\"expires_at\":4102444800000}}",
+    );
+
+    try ch.sendContextRequestTargeted("@agent:hs", "AGENTDEV", "refresh");
+
+    try std.testing.expectEqualStrings("PUT", state.method.?);
+    try std.testing.expect(std.mem.indexOf(u8, state.url.?, "/sendToDevice/io.unseal.a2d/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.body.?, "\"msgtype\":\"context.request\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.body.?, "\"known_lease_id\":\"lease-current\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.body.?, "\"AGENTDEV\"") != null);
+}
+
 test "eventHandler context.assign stores runtime lease and hydrates agent memory" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -989,7 +1058,7 @@ test "eventHandler context.request emits explicit protocol error instead of sile
     try expectLatestA2DProtocolError(&state, "\"code\":\"unsupported_inbound_message\"", "context.request is not supported at device ingress");
 }
 
-test "eventHandler task.cancel emits explicit protocol error instead of channel swallow" {
+test "eventHandler task.cancel forwards to runtime and emits terminal reply instead of channel swallow" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -1022,7 +1091,10 @@ test "eventHandler task.cancel emits explicit protocol error instead of channel 
         "{\"v\":1,\"msgtype\":\"task.cancel\",\"id\":\"req-task-cancel\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{\"task_id\":\"task-1\"}}",
     );
 
-    try expectLatestA2DProtocolError(&state, "\"code\":\"unsupported_control_message\"", "task.cancel is not supported yet");
+    try std.testing.expectEqualStrings("PUT", state.method.?);
+    try std.testing.expect(std.mem.indexOf(u8, state.url.?, "/sendToDevice/io.unseal.a2d/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.body.?, "\"msgtype\":\"task.result\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.body.?, "\"error_code\":\"task_cancel_not_supported\"") != null);
 }
 
 test "eventHandler unknown msgtype emits explicit protocol error instead of silent ignore" {

@@ -287,6 +287,26 @@ test "MessageTracker detects duplicate request id payload conflicts within sende
     }
 }
 
+test "MessageTracker replays duplicate request id with matching payload within sender scope" {
+    const testing = std.testing;
+    var tracker = MessageTracker.init(testing.allocator);
+    defer tracker.deinit();
+
+    const payload_json =
+        \\{"v":1,"msgtype":"task.execute","id":"req-4","agent_id":"@agent:hs","content":{"task_id":"task-1","prompt":"alpha"}}
+    ;
+    try tracker.recordTerminalReply("@sender:hs", "DEV1", "@agent:hs", "req-4", payload_json, "{\"msgtype\":\"task.result\"}");
+
+    const resolution = try tracker.resolve("@sender:hs", "DEV1", "@agent:hs", "req-4", payload_json);
+    switch (resolution) {
+        .replay => |entry| {
+            try testing.expectEqual(.terminal_reply, entry.state);
+            try testing.expectEqualStrings("{\"msgtype\":\"task.result\"}", entry.message_json.?);
+        },
+        else => return error.ExpectedIdempotencyReplay,
+    }
+}
+
 test "MessageTracker looks up long agent and message ids without truncation" {
     const testing = std.testing;
     var tracker = MessageTracker.init(testing.allocator);
