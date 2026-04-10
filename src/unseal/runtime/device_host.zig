@@ -354,6 +354,9 @@ const CloudSkillMaterializeState = struct {
     allocator: std.mem.Allocator,
     skill_id: []const u8,
     objects: []cloud_skill_storage_mod.DownloadedObject,
+    storage: ?cloud_skill_storage_mod.CloudSkillStorage = null,
+    agent_id: []const u8 = "",
+    object_keys: []const []const u8 = &.{},
 
     fn deinit(self: *CloudSkillMaterializeState) void {
         for (self.objects) |*object| object.deinit(self.allocator);
@@ -363,21 +366,42 @@ const CloudSkillMaterializeState = struct {
 
     fn materialize(ctx: ?*anyopaque, allocator: std.mem.Allocator, temp_dir_path: []const u8) !void {
         const state: *CloudSkillMaterializeState = @ptrCast(@alignCast(ctx orelse return error.MissingCloudSkillMaterializeState));
-        for (state.objects) |object| {
-            const relative_path = cloudSkillObjectRelativePath(state.skill_id, object.key);
-            const file_path = try std.fs.path.join(allocator, &.{ temp_dir_path, relative_path });
-            defer allocator.free(file_path);
-
-            if (std.fs.path.dirname(file_path)) |parent| {
-                try std.fs.cwd().makePath(parent);
+        if (state.storage) |*storage| {
+            const downloaded = try storage.fetchObjects(.{
+                .agent_id = state.agent_id,
+                .object_keys = state.object_keys,
+            });
+            defer {
+                for (downloaded) |*object| object.deinit(allocator);
+                allocator.free(downloaded);
             }
-
-            const file = try std.fs.createFileAbsolute(file_path, .{});
-            defer file.close();
-            try file.writeAll(object.body);
+            try writeCloudSkillObjects(allocator, state.skill_id, downloaded, temp_dir_path);
+            return;
         }
+        try writeCloudSkillObjects(allocator, state.skill_id, state.objects, temp_dir_path);
     }
 };
+
+fn writeCloudSkillObjects(
+    allocator: std.mem.Allocator,
+    skill_id: []const u8,
+    objects: []const cloud_skill_storage_mod.DownloadedObject,
+    temp_dir_path: []const u8,
+) !void {
+    for (objects) |object| {
+        const relative_path = cloudSkillObjectRelativePath(skill_id, object.key);
+        const file_path = try std.fs.path.join(allocator, &.{ temp_dir_path, relative_path });
+        defer allocator.free(file_path);
+
+        if (std.fs.path.dirname(file_path)) |parent| {
+            try std.fs.cwd().makePath(parent);
+        }
+
+        const file = try std.fs.createFileAbsolute(file_path, .{});
+        defer file.close();
+        try file.writeAll(object.body);
+    }
+}
 
 fn materializeCloudSkillObjects(
     allocator: std.mem.Allocator,
@@ -391,12 +415,22 @@ fn materializeCloudSkillObjects(
         .objects = objects,
     };
     defer state.deinit();
-    try CloudSkillMaterializeState.materialize(&state, allocator, temp_dir_path);
+    try writeCloudSkillObjects(allocator, skill_id, objects, temp_dir_path);
 }
 
 fn appendOwnedSkillRoots(
     allocator: std.mem.Allocator,
     roots: *std.ArrayListUnmanaged([]const u8),
+    extra_roots: []const []const u8,
+) !void {
+    for (extra_roots) |root| {
+        try roots.append(allocator, try allocator.dupe(u8, root));
+    }
+}
+
+fn appendOwnedMutableSkillRoots(
+    allocator: std.mem.Allocator,
+    roots: *std.ArrayListUnmanaged([]u8),
     extra_roots: []const []const u8,
 ) !void {
     for (extra_roots) |root| {
@@ -1050,32 +1084,23 @@ pub const DeviceRuntimeHost = struct {
             if (entry.s3_keys.len == 0) continue;
 
             var client = self.skillClient();
-            var storage = cloud_skill_storage_mod.CloudSkillStorage.init(self.allocator, &client, null, fetchCloudSkillObject);
-            const downloaded = storage.fetchObjects(.{
-                .agent_id = agent_id,
-                .object_keys = entry.s3_keys,
-            }) catch |err| {
-                log.warn("cloud skill materialization: failed to fetch objects for {s}: {}", .{ entry.skill_id, err });
-                continue;
-            };
-
             var materialize_state = CloudSkillMaterializeState{
                 .allocator = self.allocator,
                 .skill_id = entry.skill_id,
-                .objects = downloaded,
+                .objects = &.{},
+                .storage = cloud_skill_storage_mod.CloudSkillStorage.init(self.allocator, &client, null, fetchCloudSkillObject),
+                .agent_id = agent_id,
+                .object_keys = entry.s3_keys,
             };
             defer materialize_state.deinit();
 
-            const materialized_path = materializer.ensureMaterialized(.{
+            const materialized_path = try materializer.ensureMaterialized(.{
                 .skill_id = entry.skill_id,
                 .manifest_version = entry.manifest_version orelse "",
                 .files_manifest_version = entry.files_manifest_version orelse "",
                 .materialize_ctx = &materialize_state,
                 .materialize_fn = CloudSkillMaterializeState.materialize,
-            }) catch |err| {
-                log.warn("cloud skill materialization: failed to publish cache for {s}: {}", .{ entry.skill_id, err });
-                continue;
-            };
+            });
             try roots.append(self.allocator, materialized_path);
         }
 
@@ -1172,6 +1197,25 @@ pub const DeviceRuntimeHost = struct {
 
         self.allocator.free(next.execution_request.payload.conversational_turn.prompt);
         next.execution_request.payload.conversational_turn.prompt = try self.allocator.dupe(u8, prompt);
+        if (self.selectedCloudSkillRoots(next.execution_request.agent_id)) |selected_roots| {
+            const existing_roots = next.execution_request.extra_skill_roots;
+            const combined_roots = try self.allocator.alloc([]u8, existing_roots.len + selected_roots.len);
+            errdefer self.allocator.free(combined_roots);
+            std.mem.copyForwards([]u8, combined_roots[0..existing_roots.len], existing_roots);
+
+            var initialized = existing_roots.len;
+            errdefer {
+                for (combined_roots[existing_roots.len..initialized]) |root| self.allocator.free(root);
+            }
+
+            for (selected_roots) |root| {
+                combined_roots[initialized] = try self.allocator.dupe(u8, root);
+                initialized += 1;
+            }
+
+            if (existing_roots.len > 0) self.allocator.free(existing_roots);
+            next.execution_request.extra_skill_roots = combined_roots;
+        }
         return next;
     }
 
@@ -1494,10 +1538,7 @@ pub const DeviceRuntimeHost = struct {
                 if (std.ascii.eqlIgnoreCase(catalog_entry.skill_id, entry.id) or std.ascii.eqlIgnoreCase(catalog_entry.name, entry.name)) break catalog_entry;
             } else null;
             const materialized_roots = if (catalog_entry) |selected_entry|
-                self.materializeCloudSkillRootsFromEntries(selected_agent_id, &.{selected_entry}) catch |err| blk: {
-                    log.warn("cloud skill materialization: unable to materialize selected skill {s}: {}", .{ entry.id, err });
-                    break :blk try self.allocator.alloc([]u8, 0);
-                }
+                try self.materializeCloudSkillRootsFromEntries(selected_agent_id, &.{selected_entry})
             else blk: {
                 log.warn("cloud skill materialization: no catalog entry found for selected skill {s}", .{entry.id});
                 break :blk try self.allocator.alloc([]u8, 0);
@@ -2028,6 +2069,29 @@ const SentReply = struct {
     }
 };
 
+fn setTestHome(allocator: std.mem.Allocator, home_dir: []const u8) !?[]u8 {
+    const previous_home = std.process.getEnvVarOwned(allocator, "HOME") catch null;
+    const home_z = try allocator.dupeZ(u8, home_dir);
+    defer allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    return previous_home;
+}
+
+fn restoreTestHome(allocator: std.mem.Allocator, previous_home: ?[]u8) void {
+    if (previous_home) |value| {
+        const home_z = allocator.dupeZ(u8, value) catch {
+            allocator.free(value);
+            _ = c.unsetenv("HOME");
+            return;
+        };
+        defer allocator.free(home_z);
+        _ = c.setenv("HOME", home_z.ptr, 1);
+        allocator.free(value);
+    } else {
+        _ = c.unsetenv("HOME");
+    }
+}
+
 const DeviceHostFixture = struct {
     allocator: std.mem.Allocator,
     tmp_dir: std.testing.TmpDir,
@@ -2357,6 +2421,12 @@ fn captureCloudSkillDownload(allocator: std.mem.Allocator, request: CloudSkillDo
     ;
     state.body = try state.allocator.dupe(u8, body);
     return try allocator.dupe(u8, body);
+}
+
+fn failCloudSkillDownload(allocator: std.mem.Allocator, request: CloudSkillDownloadRequest) ![]u8 {
+    _ = allocator;
+    _ = request;
+    return error.CurlFailed;
 }
 
 fn countSubstring(haystack: []const u8, needle: []const u8) usize {
@@ -2752,6 +2822,9 @@ test "DeviceRuntimeHost replies to capability.describe for a visible skill" {
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
+    const previous_home = try setTestHome(testing.allocator, dir_path);
+    defer restoreTestHome(testing.allocator, previous_home);
+
     var state = TestTransportState.init(testing.allocator);
     defer state.deinit();
     state.skill_list_response =
@@ -2759,6 +2832,13 @@ test "DeviceRuntimeHost replies to capability.describe for a visible skill" {
     ;
     test_transport_state = &state;
     defer test_transport_state = null;
+
+    var download_state = DownloadCaptureState{ .allocator = testing.allocator };
+    defer download_state.deinit();
+    download_capture_state = &download_state;
+    defer download_capture_state = null;
+    cloud_skill_download_override = captureCloudSkillDownload;
+    defer cloud_skill_download_override = null;
 
     var matrix_client = client_mod.MatrixClient.init(
         testing.allocator,
@@ -2801,10 +2881,8 @@ test "DeviceRuntimeHost materializes a selected cloud skill on demand" {
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
-    const home_z = try testing.allocator.dupeZ(u8, dir_path);
-    defer testing.allocator.free(home_z);
-    defer _ = c.unsetenv("HOME");
-    try testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    const previous_home = try setTestHome(testing.allocator, dir_path);
+    defer restoreTestHome(testing.allocator, previous_home);
 
     var state = TestTransportState.init(testing.allocator);
     defer state.deinit();
@@ -2854,6 +2932,164 @@ test "DeviceRuntimeHost materializes a selected cloud skill on demand" {
     try host.handleVerifiedA2D("@alice:example.com", "device-a", capability_describe_json, 1_700_000_000_002);
     try testing.expectEqual(@as(usize, 1), download_state.calls);
     try testing.expectEqualStrings("https://s3.example.com/agents/agents/agent-a/skills/cloud-docs/SKILL.md", download_state.url.?);
+}
+
+test "DeviceRuntimeHost reuses a cached cloud skill without re-downloading" {
+    var temp_dir = testing.tmpDir(.{});
+    defer temp_dir.cleanup();
+
+    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(dir_path);
+    try writeLocalSkillFixture(dir_path, "local-helper");
+
+    const previous_home = try setTestHome(testing.allocator, dir_path);
+    defer restoreTestHome(testing.allocator, previous_home);
+
+    var state = TestTransportState.init(testing.allocator);
+    defer state.deinit();
+    state.skill_list_response =
+        \\{"skills":[{"id":"cloud-docs","originalSkillId":"cloud-docs","name":"Cloud Docs","description":"Cloud docs","visibility":"shared","metadata":{"manifest_version":"skill_01J","files_manifest_version":"files_01J"},"createdAt":"2026-04-07T12:00:00Z","updatedAt":"2026-04-07T12:00:00Z","s3Keys":["skills/cloud-docs/SKILL.md"]}]}
+    ;
+    test_transport_state = &state;
+    defer test_transport_state = null;
+
+    var download_state = DownloadCaptureState{ .allocator = testing.allocator };
+    defer download_state.deinit();
+    download_capture_state = &download_state;
+    defer download_capture_state = null;
+    cloud_skill_download_override = captureCloudSkillDownload;
+    defer cloud_skill_download_override = null;
+
+    const cache_root = try cloud_skill_cache_mod.CloudSkillCache.cacheRoot(testing.allocator, dir_path);
+    defer testing.allocator.free(cache_root);
+    const version_key = try cloud_skill_cache_mod.CloudSkillCache.buildVersionKey(testing.allocator, .{
+        .skill_id = "cloud-docs",
+        .manifest_version = "skill_01J",
+        .files_manifest_version = "files_01J",
+    });
+    defer testing.allocator.free(version_key);
+    const materialized_root = try std.fs.path.join(testing.allocator, &.{ cache_root, "cloud-docs", version_key });
+    defer testing.allocator.free(materialized_root);
+    try std.fs.cwd().makePath(materialized_root);
+    const cached_skill_md = try std.fs.path.join(testing.allocator, &.{ materialized_root, "SKILL.md" });
+    defer testing.allocator.free(cached_skill_md);
+    var cached_file = try std.fs.createFileAbsolute(cached_skill_md, .{});
+    defer cached_file.close();
+    try cached_file.writeAll("# Cached Skill\n");
+
+    var matrix_client = client_mod.MatrixClient.init(
+        testing.allocator,
+        "https://matrix.example.com",
+        "test-token",
+        "DEVICE",
+        captureTransport,
+    );
+
+    var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
+    defer host.deinit();
+
+    try host.handleVerifiedA2D(
+        "@alice:example.com",
+        "device-a",
+        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
+    ,
+        1_700_000_000_000,
+    );
+
+    const capability_describe_json =
+        \\{"v":1,"msgtype":"capability.describe","id":"req-cap-skill","agent_id":"agent-a","ts":3,"attempt":1,"content":{"name":"Cloud Docs"}}
+    ;
+    try host.handleVerifiedA2D("@alice:example.com", "device-a", capability_describe_json, 1_700_000_000_002);
+
+    try testing.expectEqual(@as(usize, 0), download_state.calls);
+}
+
+test "DeviceRuntimeHost fails selected cloud skill materialization explicitly" {
+    var temp_dir = testing.tmpDir(.{});
+    defer temp_dir.cleanup();
+
+    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(dir_path);
+    try writeLocalSkillFixture(dir_path, "local-helper");
+
+    const previous_home = try setTestHome(testing.allocator, dir_path);
+    defer restoreTestHome(testing.allocator, previous_home);
+
+    var state = TestTransportState.init(testing.allocator);
+    defer state.deinit();
+    state.skill_list_response =
+        \\{"skills":[{"id":"cloud-docs","originalSkillId":"cloud-docs","name":"Cloud Docs","description":"Cloud docs","visibility":"shared","metadata":{"manifest_version":"skill_01J","files_manifest_version":"files_01J"},"createdAt":"2026-04-07T12:00:00Z","updatedAt":"2026-04-07T12:00:00Z","s3Keys":["skills/cloud-docs/SKILL.md"]}]}
+    ;
+    test_transport_state = &state;
+    defer test_transport_state = null;
+
+    cloud_skill_download_override = failCloudSkillDownload;
+    defer cloud_skill_download_override = null;
+
+    var matrix_client = client_mod.MatrixClient.init(
+        testing.allocator,
+        "https://matrix.example.com",
+        "test-token",
+        "DEVICE",
+        captureTransport,
+    );
+
+    var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
+    defer host.deinit();
+
+    try host.handleVerifiedA2D(
+        "@alice:example.com",
+        "device-a",
+        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
+    ,
+        1_700_000_000_000,
+    );
+
+    const capability_describe_json =
+        \\{"v":1,"msgtype":"capability.describe","id":"req-cap-skill","agent_id":"agent-a","ts":3,"attempt":1,"content":{"name":"Cloud Docs"}}
+    ;
+    try testing.expectError(error.CurlFailed, host.handleVerifiedA2D("@alice:example.com", "device-a", capability_describe_json, 1_700_000_000_002));
+    try testing.expectEqual(@as(usize, 0), state.send_to_device_history.items.len);
+}
+
+test "DeviceRuntimeHost injects selected cloud skill roots into execution requests" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    const selected_root = try testing.allocator.dupe(u8, "/tmp/cloud-skill");
+    try fixture.host.appendSelectedCloudSkillRoot("agent-a", selected_root);
+
+    var execution = a2d_entry_mod.ExecutionOutcome{
+        .runtime_spec = .{
+            .provider = try testing.allocator.dupe(u8, "openai"),
+            .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+            .api_key = try testing.allocator.dupe(u8, "test-key"),
+            .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
+            .soul = try testing.allocator.dupe(u8, "Be helpful."),
+        },
+        .execution_request = .{
+            .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+            .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+            .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+            .mode = .conversational_turn,
+            .room_id = try testing.allocator.dupe(u8, "!room:hs"),
+            .thread_id = null,
+            .payload = .{
+                .conversational_turn = .{
+                    .task_id = null,
+                    .prompt = try testing.allocator.dupe(u8, "hello"),
+                },
+            },
+        },
+        .transport_context = null,
+    };
+    defer execution.deinit(testing.allocator);
+
+    var cloned = try fixture.host.cloneConversationRequestWithPrompt(&execution, "hello world");
+    defer cloned.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), cloned.execution_request.extra_skill_roots.len);
+    try testing.expectEqualStrings("/tmp/cloud-skill", cloned.execution_request.extra_skill_roots[0]);
 }
 
 test "DeviceRuntimeHost replies to capability.describe for a local skill with version metadata" {
