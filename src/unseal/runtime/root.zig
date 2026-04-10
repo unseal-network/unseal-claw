@@ -23,6 +23,7 @@ const chat_online_mod = @import("chat_online.zig");
 const chat_repl_mod = @import("chat_repl.zig");
 const message_tracker_mod = @import("message_tracker.zig");
 const cloud_skill_cache_mod = @import("cloud_skill_cache.zig");
+const cloud_skill_materializer_mod = @import("cloud_skill_materializer.zig");
 
 // When `zig test src/unseal/runtime/root.zig` is run directly, this file
 // becomes the root module. Export a local `tools` module so runtime-local test
@@ -88,6 +89,8 @@ pub const CloudSkillDownloadRequest = cloud_skill_storage_mod.DownloadRequest;
 pub const CloudSkillDownloadedObject = cloud_skill_storage_mod.DownloadedObject;
 pub const CloudSkillCache = cloud_skill_cache_mod.CloudSkillCache;
 pub const CloudSkillVersionIdentity = cloud_skill_cache_mod.VersionIdentity;
+pub const CloudSkillMaterializer = cloud_skill_materializer_mod.CloudSkillMaterializer;
+pub const CloudSkillMaterializeRequest = cloud_skill_materializer_mod.MaterializeRequest;
 pub const ReplyTarget = reply_bridge_mod.ReplyTarget;
 pub const ReplyBridge = reply_bridge_mod.ReplyBridge;
 pub const MessageTracker = message_tracker_mod.MessageTracker;
