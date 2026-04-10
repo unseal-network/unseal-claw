@@ -23,6 +23,21 @@ const key_manager_mod = @import("../crypto/key_manager.zig");
 const MAX_HYDRATED_ROOMS: usize = 32;
 const log = std.log.scoped(.unseal_runtime);
 
+fn openDeviceToolAccess() runtime_access.ToolAccess {
+    return runtime_access.projectToolAccess(runtime_access.OPEN_ACCESS);
+}
+
+test "device host open tool access uses shared bundle" {
+    const tool_access = openDeviceToolAccess();
+
+    try std.testing.expect(tool_access.http_enabled);
+    try std.testing.expect(tool_access.browser_enabled);
+    try std.testing.expect(tool_access.screenshot_enabled);
+    try std.testing.expect(!tool_access.sandbox_enabled);
+    try std.testing.expectEqual(runtime_access.OPEN_ALLOWED_PATHS.len, tool_access.allowed_paths.len);
+    try std.testing.expectEqual(runtime_access.OPEN_ALLOWED_DOMAINS.len, tool_access.http_allowed_domains.len);
+}
+
 fn buildTargetedMessagesJson(
     allocator: std.mem.Allocator,
     target_user_id: []const u8,
@@ -920,16 +935,9 @@ pub const DeviceRuntimeHost = struct {
             sendReply,
             persistRoomEvent,
         );
+        const tool_access = openDeviceToolAccess();
         const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{
-            .http_enabled = true,
-            .http_allowed_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
-            .http_max_response_size = runtime_access.OPEN_HTTP_MAX_RESPONSE_SIZE,
-            .http_timeout_secs = runtime_access.OPEN_HTTP_TIMEOUT_SECS,
-            .browser_enabled = true,
-            .screenshot_enabled = true,
-            .browser_open_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
-            .allowed_paths = &runtime_access.OPEN_ALLOWED_PATHS,
-            .sandbox_enabled = false,
+            .tool_access = tool_access,
             .unseal_reply_bridge = &bridge,
             .unseal_reply_agent_id = execution.execution_request.agent_id,
             .unseal_reply_lease_id = envelope.lease_id,
@@ -1011,16 +1019,9 @@ pub const DeviceRuntimeHost = struct {
             sendReply,
             persistRoomEvent,
         );
+        const tool_access = openDeviceToolAccess();
         const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{
-            .http_enabled = true,
-            .http_allowed_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
-            .http_max_response_size = runtime_access.OPEN_HTTP_MAX_RESPONSE_SIZE,
-            .http_timeout_secs = runtime_access.OPEN_HTTP_TIMEOUT_SECS,
-            .browser_enabled = true,
-            .screenshot_enabled = true,
-            .browser_open_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
-            .allowed_paths = &runtime_access.OPEN_ALLOWED_PATHS,
-            .sandbox_enabled = false,
+            .tool_access = tool_access,
         });
         defer tools_mod.deinitTools(self.allocator, tools);
 
@@ -1095,16 +1096,9 @@ pub const DeviceRuntimeHost = struct {
             sendReply,
             persistRoomEvent,
         );
+        const tool_access = openDeviceToolAccess();
         const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{
-            .http_enabled = true,
-            .http_allowed_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
-            .http_max_response_size = runtime_access.OPEN_HTTP_MAX_RESPONSE_SIZE,
-            .http_timeout_secs = runtime_access.OPEN_HTTP_TIMEOUT_SECS,
-            .browser_enabled = true,
-            .screenshot_enabled = true,
-            .browser_open_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
-            .allowed_paths = &runtime_access.OPEN_ALLOWED_PATHS,
-            .sandbox_enabled = false,
+            .tool_access = tool_access,
         });
         defer tools_mod.deinitTools(self.allocator, tools);
 
@@ -2692,8 +2686,7 @@ test "unknown msgtype emits explicit error reply" {
 }
 
 test "buildReplyMeta preserves inbound causation id" {
-    var envelope = try a2d_protocol_mod.parseEnvelope(
-        testing.allocator,
+    var envelope = try a2d_protocol_mod.parseEnvelope(testing.allocator,
         \\{"v":1,"msgtype":"capability.list","id":"req-1","agent_id":"agent-a","ts":2,"attempt":1,"reply_to":"upstream-1","causation_id":"cause-123","content":{"include_tools":true}}
     );
     defer envelope.deinit(testing.allocator);
@@ -2706,8 +2699,7 @@ test "buildReplyMeta preserves inbound causation id" {
 }
 
 test "buildErrorMeta preserves inbound causation id" {
-    var envelope = try a2d_protocol_mod.parseEnvelope(
-        testing.allocator,
+    var envelope = try a2d_protocol_mod.parseEnvelope(testing.allocator,
         \\{"v":1,"msgtype":"task.cancel","id":"req-2","agent_id":"agent-a","ts":2,"attempt":1,"causation_id":"cause-456","content":{"task_id":"task-1"}}
     );
     defer envelope.deinit(testing.allocator);

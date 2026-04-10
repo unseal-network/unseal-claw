@@ -11,6 +11,7 @@ const Memory = memory_mod.Memory;
 const bootstrap_mod = @import("../bootstrap/root.zig");
 const mcp_mod = @import("../mcp.zig");
 const reply_bridge_mod = @import("../unseal/runtime/reply_bridge.zig");
+const runtime_access = @import("../runtime_access.zig");
 const SandboxBackend = @import("../security/sandbox.zig").SandboxBackend;
 const createSandbox = @import("../security/sandbox.zig").createSandbox;
 const ConfigSandboxBackend = @import("../config.zig").SandboxBackend;
@@ -312,6 +313,7 @@ pub fn allTools(
     allocator: std.mem.Allocator,
     workspace_dir: []const u8,
     opts: struct {
+        tool_access: ?runtime_access.ToolAccess = null,
         http_enabled: bool = false,
         http_allowed_domains: []const []const u8 = &.{},
         http_max_response_size: u32 = 1_000_000,
@@ -356,18 +358,30 @@ pub fn allTools(
 
     // Core tools with workspace_dir + allowed_paths + tools_config limits
     const tc = opts.tools_config;
+    const tool_access = opts.tool_access orelse runtime_access.ToolAccess{
+        .allowed_commands = &.{},
+        .allowed_paths = opts.allowed_paths,
+        .http_enabled = opts.http_enabled,
+        .http_allowed_domains = opts.http_allowed_domains,
+        .http_max_response_size = opts.http_max_response_size,
+        .http_timeout_secs = opts.http_timeout_secs,
+        .browser_enabled = opts.browser_enabled,
+        .browser_open_domains = opts.browser_open_domains orelse &.{},
+        .screenshot_enabled = opts.screenshot_enabled,
+        .sandbox_enabled = opts.sandbox_enabled,
+    };
 
     const st = try allocator.create(shell.ShellTool);
     st.* = .{
         .workspace_dir = workspace_dir,
-        .allowed_paths = opts.allowed_paths,
+        .allowed_paths = tool_access.allowed_paths,
         .timeout_ns = tc.shell_timeout_secs * std.time.ns_per_s,
         .max_output_bytes = tc.shell_max_output_bytes,
         .policy = opts.policy,
         .path_env_vars = tc.path_env_vars,
         // sandbox and sandbox_storage initialized below if enabled
     };
-    if (opts.sandbox_enabled and comptime builtin.os.tag != .windows) {
+    if (tool_access.sandbox_enabled and comptime builtin.os.tag != .windows) {
         // Windows shells use cmd.exe/PowerShell, which Unix-oriented sandboxes
         // cannot wrap without breaking command execution semantics.
         st.sandbox = createSandbox(
@@ -382,7 +396,7 @@ pub fn allTools(
     const ft = try allocator.create(file_read.FileReadTool);
     ft.* = .{
         .workspace_dir = workspace_dir,
-        .allowed_paths = opts.allowed_paths,
+        .allowed_paths = tool_access.allowed_paths,
         .max_file_size = tc.max_file_size_bytes,
         .bootstrap_provider = opts.bootstrap_provider,
         .backend_name = opts.backend_name,
@@ -392,7 +406,7 @@ pub fn allTools(
     const wt = try allocator.create(file_write.FileWriteTool);
     wt.* = .{
         .workspace_dir = workspace_dir,
-        .allowed_paths = opts.allowed_paths,
+        .allowed_paths = tool_access.allowed_paths,
         .bootstrap_provider = opts.bootstrap_provider,
         .backend_name = opts.backend_name,
     };
@@ -401,7 +415,7 @@ pub fn allTools(
     const et2 = try allocator.create(file_edit.FileEditTool);
     et2.* = .{
         .workspace_dir = workspace_dir,
-        .allowed_paths = opts.allowed_paths,
+        .allowed_paths = tool_access.allowed_paths,
         .max_file_size = tc.max_file_size_bytes,
         .bootstrap_provider = opts.bootstrap_provider,
         .backend_name = opts.backend_name,
@@ -411,7 +425,7 @@ pub fn allTools(
     const fa = try allocator.create(file_append.FileAppendTool);
     fa.* = .{
         .workspace_dir = workspace_dir,
-        .allowed_paths = opts.allowed_paths,
+        .allowed_paths = tool_access.allowed_paths,
         .max_file_size = tc.max_file_size_bytes,
         .bootstrap_provider = opts.bootstrap_provider,
         .backend_name = opts.backend_name,
@@ -421,7 +435,7 @@ pub fn allTools(
     const dt = try allocator.create(file_delete.FileDeleteTool);
     dt.* = .{
         .workspace_dir = workspace_dir,
-        .allowed_paths = opts.allowed_paths,
+        .allowed_paths = tool_access.allowed_paths,
         .bootstrap_provider = opts.bootstrap_provider,
         .backend_name = opts.backend_name,
     };
@@ -430,7 +444,7 @@ pub fn allTools(
     const frh = try allocator.create(file_read_hashed.FileReadHashedTool);
     frh.* = .{
         .workspace_dir = workspace_dir,
-        .allowed_paths = opts.allowed_paths,
+        .allowed_paths = tool_access.allowed_paths,
         .max_file_size = tc.max_file_size_bytes,
     };
     try list.append(allocator, frh.tool());
@@ -438,7 +452,7 @@ pub fn allTools(
     const feh = try allocator.create(file_edit_hashed.FileEditHashedTool);
     feh.* = .{
         .workspace_dir = workspace_dir,
-        .allowed_paths = opts.allowed_paths,
+        .allowed_paths = tool_access.allowed_paths,
         .max_file_size = tc.max_file_size_bytes,
     };
     try list.append(allocator, feh.tool());
@@ -509,7 +523,7 @@ pub fn allTools(
     };
     try list.append(allocator, ust.tool());
 
-    if (opts.http_enabled) {
+    if (tool_access.http_enabled) {
         // Pushover notification tool (network egress, gated with HTTP tools).
         const pt = try allocator.create(pushover.PushoverTool);
         pt.* = .{ .workspace_dir = workspace_dir };
@@ -517,9 +531,9 @@ pub fn allTools(
 
         const ht = try allocator.create(http_request.HttpRequestTool);
         ht.* = .{
-            .allowed_domains = opts.http_allowed_domains,
-            .max_response_size = opts.http_max_response_size,
-            .timeout_secs = opts.http_timeout_secs,
+            .allowed_domains = tool_access.http_allowed_domains,
+            .max_response_size = tool_access.http_max_response_size,
+            .timeout_secs = tool_access.http_timeout_secs,
         };
         try list.append(allocator, ht.tool());
 
@@ -528,25 +542,25 @@ pub fn allTools(
             .searxng_base_url = opts.web_search_base_url,
             .provider = opts.web_search_provider,
             .fallback_providers = opts.web_search_fallback_providers,
-            .timeout_secs = opts.http_timeout_secs,
+            .timeout_secs = tool_access.http_timeout_secs,
         };
         try list.append(allocator, wst.tool());
 
         const wft = try allocator.create(web_fetch.WebFetchTool);
         wft.* = .{
             .default_max_chars = tc.web_fetch_max_chars,
-            .allowed_domains = opts.http_allowed_domains,
+            .allowed_domains = tool_access.http_allowed_domains,
         };
         try list.append(allocator, wft.tool());
     }
 
-    if (opts.browser_enabled) {
+    if (tool_access.browser_enabled) {
         const bt = try allocator.create(browser.BrowserTool);
         bt.* = .{};
         try list.append(allocator, bt.tool());
     }
 
-    if (opts.screenshot_enabled) {
+    if (tool_access.screenshot_enabled) {
         const sst = try allocator.create(screenshot.ScreenshotTool);
         sst.* = .{ .workspace_dir = workspace_dir };
         try list.append(allocator, sst.tool());
@@ -558,9 +572,9 @@ pub fn allTools(
         try list.append(allocator, ct.tool());
     }
 
-    if (opts.browser_open_domains) |domains| {
+    if (tool_access.browser_open_domains.len > 0) {
         const bot = try allocator.create(browser_open.BrowserOpenTool);
-        bot.* = .{ .allowed_domains = domains };
+        bot.* = .{ .allowed_domains = tool_access.browser_open_domains };
         try list.append(allocator, bot.tool());
     }
 
@@ -1071,6 +1085,91 @@ test "all tools skips shell sandbox wiring on windows" {
     }
 
     return error.TestUnexpectedResult;
+}
+
+test "all tools applies shared tool access bundle" {
+    const manual_paths = [_][]const u8{"/manual"};
+    const bundle_paths = [_][]const u8{"/bundle"};
+    const bundle_http_domains = [_][]const u8{"bundle.example.com"};
+    const manual_browser_open_domains = [_][]const u8{"manual.example.com"};
+    const bundle_browser_open_domains = [_][]const u8{"open.bundle.example.com"};
+
+    const tools = try allTools(std.testing.allocator, "/tmp/yc_test", .{
+        .tool_access = .{
+            .allowed_commands = &.{},
+            .allowed_paths = &bundle_paths,
+            .http_enabled = true,
+            .http_allowed_domains = &bundle_http_domains,
+            .http_max_response_size = 7_777,
+            .http_timeout_secs = 44,
+            .browser_enabled = false,
+            .browser_open_domains = &bundle_browser_open_domains,
+            .screenshot_enabled = false,
+            .sandbox_enabled = false,
+        },
+        .allowed_paths = &manual_paths,
+        .http_enabled = false,
+        .browser_enabled = true,
+        .screenshot_enabled = true,
+        .browser_open_domains = &manual_browser_open_domains,
+        .sandbox_enabled = true,
+    });
+    defer deinitTools(std.testing.allocator, tools);
+
+    var saw_shell = false;
+    var saw_http = false;
+    var saw_fetch = false;
+    var saw_browser = false;
+    var saw_screenshot = false;
+    var saw_browser_open = false;
+
+    for (tools) |t| {
+        if (std.mem.eql(u8, t.name(), "shell")) {
+            const st: *shell.ShellTool = @ptrCast(@alignCast(t.ptr));
+            try std.testing.expectEqual(@as(usize, 1), st.allowed_paths.len);
+            try std.testing.expectEqualStrings("/bundle", st.allowed_paths[0]);
+            try std.testing.expect(st.sandbox == null);
+            saw_shell = true;
+            continue;
+        }
+        if (std.mem.eql(u8, t.name(), "http_request")) {
+            const ht: *http_request.HttpRequestTool = @ptrCast(@alignCast(t.ptr));
+            try std.testing.expectEqual(@as(usize, 1), ht.allowed_domains.len);
+            try std.testing.expectEqualStrings("bundle.example.com", ht.allowed_domains[0]);
+            try std.testing.expectEqual(@as(u32, 7_777), ht.max_response_size);
+            try std.testing.expectEqual(@as(u64, 44), ht.timeout_secs);
+            saw_http = true;
+            continue;
+        }
+        if (std.mem.eql(u8, t.name(), "web_fetch")) {
+            const wft: *web_fetch.WebFetchTool = @ptrCast(@alignCast(t.ptr));
+            try std.testing.expectEqual(@as(usize, 1), wft.allowed_domains.len);
+            try std.testing.expectEqualStrings("bundle.example.com", wft.allowed_domains[0]);
+            saw_fetch = true;
+            continue;
+        }
+        if (std.mem.eql(u8, t.name(), "browser")) {
+            saw_browser = true;
+            continue;
+        }
+        if (std.mem.eql(u8, t.name(), "screenshot")) {
+            saw_screenshot = true;
+            continue;
+        }
+        if (std.mem.eql(u8, t.name(), "browser_open")) {
+            const bot: *browser_open.BrowserOpenTool = @ptrCast(@alignCast(t.ptr));
+            try std.testing.expectEqual(@as(usize, 1), bot.allowed_domains.len);
+            try std.testing.expectEqualStrings("open.bundle.example.com", bot.allowed_domains[0]);
+            saw_browser_open = true;
+        }
+    }
+
+    try std.testing.expect(saw_shell);
+    try std.testing.expect(saw_http);
+    try std.testing.expect(saw_fetch);
+    try std.testing.expect(!saw_browser);
+    try std.testing.expect(!saw_screenshot);
+    try std.testing.expect(saw_browser_open);
 }
 
 test "all tools wires http and web_search config into tool instances" {

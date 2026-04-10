@@ -1183,10 +1183,24 @@ pub const ChannelRuntime = struct {
     policy_tracker: *security.RateTracker,
     security_policy: *security.SecurityPolicy,
 
+    fn resolveRuntimeAccessState(config: *const Config) struct {
+        runtime_cfg: Config,
+        resolved_access: runtime_access.ResolvedAccess,
+        tool_access: runtime_access.ToolAccess,
+    } {
+        var runtime_cfg = config.*;
+        const resolved_access = runtime_access.resolveAndInjectRuntimeAccess(&runtime_cfg, null);
+        return .{
+            .runtime_cfg = runtime_cfg,
+            .resolved_access = resolved_access,
+            .tool_access = runtime_access.projectToolAccess(resolved_access.config),
+        };
+    }
+
     /// Initialize the runtime from config — mirrors main.zig:702-786 setup.
     pub fn init(allocator: std.mem.Allocator, config: *const Config) !*ChannelRuntime {
-        var runtime_cfg = config.*;
-        runtime_access.applyOpenPermissions(&runtime_cfg);
+        const runtime_access_state = resolveRuntimeAccessState(config);
+        var runtime_cfg = runtime_access_state.runtime_cfg;
 
         var runtime_provider = try provider_runtime.RuntimeProviderBundle.init(allocator, &runtime_cfg);
         errdefer runtime_provider.deinit();
@@ -1207,12 +1221,16 @@ pub const ChannelRuntime = struct {
         // Security policy (same behavior as direct channel loops in main.zig).
         const policy_tracker = try allocator.create(security.RateTracker);
         errdefer allocator.destroy(policy_tracker);
-        policy_tracker.* = security.RateTracker.init(allocator, runtime_access.OPEN_MAX_ACTIONS_PER_HOUR);
+        policy_tracker.* = security.RateTracker.init(allocator, runtime_access_state.resolved_access.config.max_actions_per_hour);
         errdefer policy_tracker.deinit();
 
         const security_policy = try allocator.create(security.SecurityPolicy);
         errdefer allocator.destroy(security_policy);
-        security_policy.* = runtime_access.initOpenSecurityPolicy(runtime_cfg.workspace_dir, policy_tracker);
+        security_policy.* = runtime_access.initSecurityPolicyFromResolved(
+            runtime_access_state.resolved_access,
+            runtime_cfg.workspace_dir,
+            policy_tracker,
+        );
 
         // Optional memory backend
         var mem_rt = memory_mod.initRuntime(allocator, &runtime_cfg.memory, runtime_cfg.workspace_dir);
@@ -1229,28 +1247,20 @@ pub const ChannelRuntime = struct {
 
         // Tools
         const tools = tools_mod.allTools(allocator, runtime_cfg.workspace_dir, .{
-            .http_enabled = runtime_cfg.http_request.enabled,
-            .http_allowed_domains = runtime_cfg.http_request.allowed_domains,
-            .http_max_response_size = runtime_cfg.http_request.max_response_size,
-            .http_timeout_secs = runtime_cfg.http_request.timeout_secs,
+            .tool_access = runtime_access_state.tool_access,
             .web_search_base_url = runtime_cfg.http_request.search_base_url,
             .web_search_provider = runtime_cfg.http_request.search_provider,
             .web_search_fallback_providers = runtime_cfg.http_request.search_fallback_providers,
-            .browser_enabled = runtime_cfg.browser.enabled,
-            .screenshot_enabled = true,
-            .browser_open_domains = runtime_cfg.browser.allowed_domains,
             .mcp_server_configs = runtime_cfg.mcp_servers,
             .agents = runtime_cfg.agents,
             .configured_providers = runtime_cfg.providers,
             .fallback_api_key = resolved_key,
             .tools_config = runtime_cfg.tools,
-            .allowed_paths = runtime_cfg.autonomy.allowed_paths,
             .policy = security_policy,
             .subagent_manager = subagent_manager,
             .bootstrap_provider = bootstrap_provider,
             .backend_name = runtime_cfg.memory.backend,
             .sandbox_backend = runtime_cfg.security.sandbox.backend,
-            .sandbox_enabled = runtime_cfg.sandboxEnabled(),
         }) catch &.{};
         errdefer if (tools.len > 0) tools_mod.deinitTools(allocator, tools);
 
@@ -2170,7 +2180,6 @@ pub fn runMaxLoop(
     }
 }
 
-
 // ════════════════════════════════════════════════════════════════════════════
 // Tests
 // ════════════════════════════════════════════════════════════════════════════
@@ -2273,6 +2282,23 @@ test "channel runtime wires security policy into session manager and shell tool"
         break;
     }
     try std.testing.expect(found_shell);
+}
+
+test "channel runtime access helper injects shared bundle" {
+    const cfg = Config{
+        .workspace_dir = "/workspace",
+        .config_path = "/workspace/config.json",
+        .allocator = std.testing.allocator,
+    };
+
+    const state = ChannelRuntime.resolveRuntimeAccessState(&cfg);
+
+    try std.testing.expect(state.runtime_cfg.http_request.enabled);
+    try std.testing.expect(state.runtime_cfg.browser.enabled);
+    try std.testing.expect(!state.runtime_cfg.sandboxEnabled());
+    try std.testing.expectEqual(runtime_access.OPEN_MAX_ACTIONS_PER_HOUR, state.resolved_access.config.max_actions_per_hour);
+    try std.testing.expectEqual(runtime_access.OPEN_ALLOWED_PATHS.len, state.tool_access.allowed_paths.len);
+    try std.testing.expectEqual(runtime_access.OPEN_ALLOWED_DOMAINS.len, state.tool_access.http_allowed_domains.len);
 }
 
 test "SignalLoopState init defaults" {

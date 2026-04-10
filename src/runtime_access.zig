@@ -113,8 +113,7 @@ pub fn injectRuntimeAccessConfig(
     runtime_access_override_json: ?[]const u8,
 ) !void {
     const access_override = try parseAccessOverrideJsonOwned(cfg.allocator, runtime_access_override_json);
-    injectResolvedAccessConfig(cfg, resolveAccessFromConfig(cfg, access_override));
-    cfg.syncFlatFields();
+    _ = resolveAndInjectRuntimeAccess(cfg, access_override);
 }
 
 pub fn projectToolAccess(access: AccessConfig) ToolAccess {
@@ -130,6 +129,20 @@ pub fn projectToolAccess(access: AccessConfig) ToolAccess {
         .screenshot_enabled = access.screenshot_enabled,
         .sandbox_enabled = access.sandbox_enabled,
     };
+}
+
+pub fn injectResolvedRuntimeAccessConfig(cfg: *config_mod.Config, resolved: ResolvedAccess) void {
+    injectResolvedAccessConfig(cfg, resolved);
+    cfg.syncFlatFields();
+}
+
+pub fn resolveAndInjectRuntimeAccess(
+    cfg: *config_mod.Config,
+    override: ?AccessOverride,
+) ResolvedAccess {
+    const resolved = resolveAccessFromConfig(cfg, override);
+    injectResolvedRuntimeAccessConfig(cfg, resolved);
+    return resolved;
 }
 
 pub fn injectResolvedAccessConfig(cfg: *config_mod.Config, resolved: ResolvedAccess) void {
@@ -429,7 +442,7 @@ test "resolve access uses open defaults when override missing" {
 }
 
 test "resolve access explicit override wins over open defaults" {
-    const allowed_commands = [_][]const u8{"ls", "cat"};
+    const allowed_commands = [_][]const u8{ "ls", "cat" };
     const allowed_paths = [_][]const u8{"/tmp/runtime"};
     const http_allowed_domains = [_][]const u8{"api.example.com"};
     const browser_open_domains = [_][]const u8{"console.example.com"};
@@ -511,8 +524,25 @@ test "inject resolved access config updates config view" {
     try std.testing.expect(cfg.security.sandbox.enabled.?);
 }
 
+test "resolve and inject runtime access applies resolved config and syncs flat fields" {
+    var cfg = config_mod.Config{
+        .workspace_dir = "/workspace",
+        .config_path = "/workspace/config.json",
+        .allocator = std.testing.allocator,
+    };
+
+    const resolved = resolveAndInjectRuntimeAccess(&cfg, null);
+
+    try std.testing.expect(resolved.config.http_enabled);
+    try std.testing.expect(cfg.http_request.enabled);
+    try std.testing.expect(cfg.browser.enabled);
+    try std.testing.expect(!cfg.sandboxEnabled());
+    try std.testing.expect(cfg.autonomy.level == .full);
+    try std.testing.expectEqual(OPEN_MAX_ACTIONS_PER_HOUR, cfg.max_actions_per_hour);
+}
+
 test "security policy helper matches resolved access" {
-    const allowed_commands = [_][]const u8{"ls", "cat"};
+    const allowed_commands = [_][]const u8{ "ls", "cat" };
     const resolved = resolveAccess(.{
         .autonomy_level = .supervised,
         .workspace_only = true,
