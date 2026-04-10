@@ -6,4 +6,4 @@
 - [x] 1.4 Add regression tests covering both modes, fallback behavior, and the reserved placeholder step
 - [x] 1.5 Update `docs/unseal/mas-setup.md`
 - [x] 1.6 Run `openspec validate update-unseal-mas-login-entry --strict`
-- [ ] 1.7 Run `zig build test --summary all`
+- [x] 1.7 Run `zig build test --summary all`
