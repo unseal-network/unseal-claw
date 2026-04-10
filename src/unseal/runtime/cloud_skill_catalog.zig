@@ -50,17 +50,16 @@ pub const CloudSkillEntry = struct {
     }
 };
 
-fn parseOptionalStringField(
+fn parseOptionalStringFieldBestEffort(
     allocator: std.mem.Allocator,
     map: std.json.ObjectMap,
     snake_key: []const u8,
     camel_key: []const u8,
-) !?[]u8 {
+) ?[]u8 {
     const value = map.get(snake_key) orelse map.get(camel_key) orelse return null;
     return switch (value) {
-        .null => null,
-        .string => |s| try allocator.dupe(u8, s),
-        else => return error.InvalidSkillResponse,
+        .string => |s| allocator.dupe(u8, s) catch null,
+        else => null,
     };
 }
 
@@ -83,7 +82,7 @@ fn cloneStringList(allocator: std.mem.Allocator, values: [][]u8) ![][]u8 {
 fn parseMetadataFields(
     allocator: std.mem.Allocator,
     metadata_json: ?[]const u8,
-) !struct { manifest_version: ?[]u8, files_manifest_version: ?[]u8 } {
+) struct { manifest_version: ?[]u8, files_manifest_version: ?[]u8 } {
     if (metadata_json == null) {
         return .{
             .manifest_version = null,
@@ -91,23 +90,25 @@ fn parseMetadataFields(
         };
     }
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, metadata_json.?, .{});
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, metadata_json.?, .{}) catch {
+        return .{
+            .manifest_version = null,
+            .files_manifest_version = null,
+        };
+    };
     defer parsed.deinit();
 
     const obj = switch (parsed.value) {
         .object => |value| value,
-        else => return error.InvalidSkillResponse,
+        else => return .{
+            .manifest_version = null,
+            .files_manifest_version = null,
+        },
     };
 
-    const manifest_version = try parseOptionalStringField(allocator, obj, "manifest_version", "manifestVersion");
-    errdefer if (manifest_version) |value| allocator.free(value);
-
-    const files_manifest_version = try parseOptionalStringField(allocator, obj, "files_manifest_version", "filesManifestVersion");
-    errdefer if (files_manifest_version) |value| allocator.free(value);
-
     return .{
-        .manifest_version = manifest_version,
-        .files_manifest_version = files_manifest_version,
+        .manifest_version = parseOptionalStringFieldBestEffort(allocator, obj, "manifest_version", "manifestVersion"),
+        .files_manifest_version = parseOptionalStringFieldBestEffort(allocator, obj, "files_manifest_version", "filesManifestVersion"),
     };
 }
 
@@ -125,9 +126,7 @@ fn cloneSkillEntry(
     const description = if (record.description) |value| try allocator.dupe(u8, value) else null;
     errdefer if (description) |value| allocator.free(value);
 
-    const metadata = try parseMetadataFields(allocator, record.metadata_json);
-    errdefer if (metadata.manifest_version) |value| allocator.free(value);
-    errdefer if (metadata.files_manifest_version) |value| allocator.free(value);
+    const metadata = parseMetadataFields(allocator, record.metadata_json);
 
     const s3_keys = if (record.s3_keys) |values|
         try cloneStringList(allocator, values)
@@ -205,6 +204,57 @@ test "CloudSkillCatalog normalizes visible skills for an agent" {
     try testing.expectEqualStrings("skill_01J", catalog.entries[0].manifest_version.?);
     try testing.expectEqualStrings("files_01J", catalog.entries[0].files_manifest_version.?);
     try testing.expectEqualStrings("skills/cloud-docs/SKILL.md", catalog.entries[0].s3_keys[0]);
+}
+
+test "CloudSkillCatalog prefers original skill id and camelCase metadata keys" {
+    const testing = std.testing;
+
+    const body =
+        \\{"skills":[{"id":"cloud-docs-instance","originalSkillId":"cloud-docs","name":"Cloud Docs","description":"Cloud docs","visibility":"shared","metadata":{"manifestVersion":"skill_01J","filesManifestVersion":"files_01J"},"createdAt":"2026-04-07T12:00:00Z","updatedAt":"2026-04-07T12:05:00Z","s3Keys":["skills/cloud-docs/SKILL.md"]}]}
+    ;
+
+    var state = CaptureState{
+        .allocator = testing.allocator,
+        .body = body,
+    };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var client = skill_client_mod.SkillClient.init(testing.allocator, undefined, captureTransport);
+    var catalog = try CloudSkillCatalog.load(testing.allocator, &client, "@agent:hs");
+    defer catalog.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), catalog.entries.len);
+    try testing.expectEqualStrings("cloud-docs", catalog.entries[0].skill_id);
+    try testing.expectEqualStrings("skill_01J", catalog.entries[0].manifest_version.?);
+    try testing.expectEqualStrings("files_01J", catalog.entries[0].files_manifest_version.?);
+}
+
+test "CloudSkillCatalog ignores malformed metadata when normalizing visible skills" {
+    const testing = std.testing;
+
+    // Regression: malformed metadata must not abort the entire cloud skill catalog load.
+    const body =
+        \\{"skills":[{"id":"cloud-docs","originalSkillId":"cloud-docs","name":"Cloud Docs","description":"Cloud docs","visibility":"shared","metadata":"bad-metadata","createdAt":"2026-04-07T12:00:00Z","updatedAt":"2026-04-07T12:05:00Z","s3Keys":["skills/cloud-docs/SKILL.md"]}]}
+    ;
+
+    var state = CaptureState{
+        .allocator = testing.allocator,
+        .body = body,
+    };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var client = skill_client_mod.SkillClient.init(testing.allocator, undefined, captureTransport);
+    var catalog = try CloudSkillCatalog.load(testing.allocator, &client, "@agent:hs");
+    defer catalog.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), catalog.entries.len);
+    try testing.expectEqualStrings("cloud-docs", catalog.entries[0].skill_id);
+    try testing.expect(catalog.entries[0].manifest_version == null);
+    try testing.expect(catalog.entries[0].files_manifest_version == null);
 }
 
 test "CloudSkillCatalog treats cloud catalog fetch failure as an explicit error" {
