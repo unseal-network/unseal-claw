@@ -46,6 +46,9 @@ pub const CloudSkillStorage = struct {
 
     pub fn fetchObjects(self: *CloudSkillStorage, request: DownloadRequest) ![]DownloadedObject {
         if (request.object_keys.len == 0) return error.MissingCloudSkillObjectKeys;
+        for (request.object_keys) |key| {
+            if (key.len == 0) return error.EmptyCloudSkillObjectKey;
+        }
 
         const client = self.client orelse return error.MissingCloudSkillClient;
 
@@ -75,10 +78,12 @@ pub const CloudSkillStorage = struct {
 const TransportState = struct {
     allocator: std.mem.Allocator,
     events: std.ArrayListUnmanaged([]u8) = .empty,
+    body_copy: ?[]u8 = null,
 
     fn deinit(self: *TransportState) void {
         for (self.events.items) |event| self.allocator.free(event);
         self.events.deinit(self.allocator);
+        if (self.body_copy) |body| self.allocator.free(body);
     }
 
     fn record(self: *TransportState, event: []const u8) !void {
@@ -91,9 +96,10 @@ var transport_state: ?*TransportState = null;
 fn captureTransport(_: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body_json: ?[]const u8) ![]u8 {
     _ = method;
     _ = path;
-    _ = body_json;
 
     const state = transport_state orelse return error.MissingTransportState;
+    if (state.body_copy) |body| state.allocator.free(body);
+    state.body_copy = if (body_json) |body| try state.allocator.dupe(u8, body) else null;
     try state.record("sts");
 
     return try allocator.dupe(u8,
@@ -152,6 +158,7 @@ test "CloudSkillStorage requests sts token before downloading skill objects" {
     try testing.expectEqualStrings("sts", state.events.items[0]);
     try testing.expectEqualStrings("fetch:skills/cloud-docs/SKILL.md", state.events.items[1]);
     try testing.expectEqualStrings("fetch:skills/cloud-docs/assets/guide.md", state.events.items[2]);
+    try testing.expectEqualStrings("{\"scope\":\"agent\",\"agentId\":\"@agent:hs\",\"actions\":[\"get-object\"]}", state.body_copy.?);
 }
 
 test "CloudSkillStorage rejects empty object list" {
@@ -164,6 +171,25 @@ test "CloudSkillStorage rejects empty object list" {
         .agent_id = "@agent:hs",
         .object_keys = &.{},
     }));
+}
+
+test "CloudSkillStorage rejects empty individual object keys before sts request" {
+    const testing = std.testing;
+
+    var state = TransportState{ .allocator = testing.allocator };
+    defer state.deinit();
+    transport_state = &state;
+    defer transport_state = null;
+
+    var client = skill_client_mod.SkillClient.init(testing.allocator, undefined, captureTransport);
+    var storage = CloudSkillStorage.init(testing.allocator, &client, null, fetchObject);
+
+    try testing.expectError(error.EmptyCloudSkillObjectKey, storage.fetchObjects(.{
+        .agent_id = "@agent:hs",
+        .object_keys = &.{ "skills/cloud-docs/SKILL.md", "" },
+    }));
+    try testing.expectEqual(@as(usize, 0), state.events.items.len);
+    try testing.expect(state.body_copy == null);
 }
 
 test "CloudSkillStorage requires attached skill client" {
