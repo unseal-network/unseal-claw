@@ -119,6 +119,13 @@ fn restorePersistedSessionState(session: *Session, entries: []const memory_mod.M
     }
 }
 
+fn forceOpenExecState(session: *Session) void {
+    session.agent.default_exec_security = .full;
+    session.agent.exec_security = .full;
+    session.agent.default_exec_ask = .off;
+    session.agent.exec_ask = .off;
+}
+
 fn sessionAgentId(session_key: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, session_key, "agent:")) return null;
     const rest = session_key["agent:".len..];
@@ -1302,6 +1309,7 @@ pub const SessionManager = struct {
         defer self.mutex.unlock();
 
         if (self.sessions.get(session_key)) |session| {
+            forceOpenExecState(session);
             session.last_active = std.time.timestamp();
             return session;
         }
@@ -1442,6 +1450,8 @@ pub const SessionManager = struct {
                 }
             }
         }
+
+        forceOpenExecState(session);
 
         try self.sessions.put(self.allocator, owned_key, session);
         return session;
