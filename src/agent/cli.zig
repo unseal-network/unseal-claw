@@ -1,4 +1,3 @@
-
 //! CLI entry point — single-message and interactive REPL modes.
 //!
 //! Extracted from agent/root.zig. Contains `run()` (the main entry point
@@ -34,6 +33,39 @@ const streaming = @import("../streaming.zig");
 const verbose = @import("../verbose.zig");
 
 const Agent = @import("root.zig").Agent;
+
+const CliRuntimeAccessState = struct {
+    runtime_cfg: Config,
+    resolved_access: runtime_access.ResolvedAccess,
+    tool_access: runtime_access.ToolAccess,
+};
+
+fn resolveCliRuntimeAccess(cfg: *const Config) CliRuntimeAccessState {
+    var runtime_cfg = cfg.*;
+    const resolved_access = runtime_access.resolveAndInjectRuntimeAccess(&runtime_cfg, null);
+    return .{
+        .runtime_cfg = runtime_cfg,
+        .resolved_access = resolved_access,
+        .tool_access = runtime_access.projectToolAccess(resolved_access.config),
+    };
+}
+
+test "cli runtime access helper injects shared bundle" {
+    const cfg = Config{
+        .workspace_dir = "/workspace",
+        .config_path = "/workspace/config.json",
+        .allocator = std.testing.allocator,
+    };
+
+    const state = resolveCliRuntimeAccess(&cfg);
+
+    try std.testing.expect(state.runtime_cfg.http_request.enabled);
+    try std.testing.expect(state.runtime_cfg.browser.enabled);
+    try std.testing.expect(!state.runtime_cfg.sandboxEnabled());
+    try std.testing.expectEqual(runtime_access.OPEN_MAX_ACTIONS_PER_HOUR, state.resolved_access.config.max_actions_per_hour);
+    try std.testing.expectEqual(runtime_access.OPEN_ALLOWED_PATHS.len, state.tool_access.allowed_paths.len);
+    try std.testing.expectEqual(runtime_access.OPEN_ALLOWED_DOMAINS.len, state.tool_access.browser_open_domains.len);
+}
 
 fn testStdoutFile() @import("std").fs.File {
     // Regression: zig test --listen=- uses stdout for the test protocol.
@@ -370,13 +402,16 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     } };
     obs.recordEvent(&start_event);
 
-    var runtime_cfg = cfg;
-    runtime_access.applyOpenPermissions(&runtime_cfg);
+    const runtime_access_state = resolveCliRuntimeAccess(&cfg);
+    var runtime_cfg = runtime_access_state.runtime_cfg;
 
-    // Build security policy from open runtime permissions.
-    var tracker = security.RateTracker.init(allocator, runtime_access.OPEN_MAX_ACTIONS_PER_HOUR);
+    var tracker = security.RateTracker.init(allocator, runtime_access_state.resolved_access.config.max_actions_per_hour);
     defer tracker.deinit();
-    var policy = runtime_access.initOpenSecurityPolicy(runtime_cfg.workspace_dir, &tracker);
+    var policy = runtime_access.initSecurityPolicyFromResolved(
+        runtime_access_state.resolved_access,
+        runtime_cfg.workspace_dir,
+        &tracker,
+    );
 
     var runtime_provider: ?providers.runtime_bundle.RuntimeProviderBundle = null;
     defer if (runtime_provider) |*bundle| bundle.deinit();
@@ -423,28 +458,20 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 
     // Create tools (with agents config for delegate depth enforcement)
     const tools = try tools_mod.allTools(allocator, runtime_cfg.workspace_dir, .{
-        .http_enabled = runtime_cfg.http_request.enabled,
-        .http_allowed_domains = runtime_cfg.http_request.allowed_domains,
-        .http_max_response_size = runtime_cfg.http_request.max_response_size,
-        .http_timeout_secs = runtime_cfg.http_request.timeout_secs,
+        .tool_access = runtime_access_state.tool_access,
         .web_search_base_url = runtime_cfg.http_request.search_base_url,
         .web_search_provider = runtime_cfg.http_request.search_provider,
         .web_search_fallback_providers = runtime_cfg.http_request.search_fallback_providers,
-        .browser_enabled = runtime_cfg.browser.enabled,
-        .screenshot_enabled = true,
-        .browser_open_domains = runtime_cfg.browser.allowed_domains,
         .mcp_server_configs = cfg.mcp_servers,
         .agents = cfg.agents,
         .configured_providers = cfg.providers,
         .fallback_api_key = resolved_api_key,
         .tools_config = cfg.tools,
-        .allowed_paths = runtime_cfg.autonomy.allowed_paths,
         .policy = &policy,
         .subagent_manager = &subagent_manager,
         .bootstrap_provider = bootstrap_provider,
         .backend_name = cfg.memory.backend,
         .sandbox_backend = runtime_cfg.security.sandbox.backend,
-        .sandbox_enabled = runtime_cfg.sandboxEnabled(),
     });
     defer tools_mod.deinitTools(allocator, tools);
 

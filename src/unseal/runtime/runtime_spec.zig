@@ -1,5 +1,6 @@
 const std = @import("std");
 const lease_mod = @import("lease.zig");
+const runtime_access = @import("../../runtime_access.zig");
 
 fn dupeOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]const u8 {
     if (value) |slice| return try allocator.dupe(u8, slice);
@@ -80,6 +81,7 @@ fn emptyRuntimeSpec() RuntimeSpec {
         .api_key = &.{},
         .base_url = null,
         .soul = null,
+        .runtime_access_override_json = null,
     };
 }
 
@@ -89,6 +91,7 @@ pub const RuntimeSpec = struct {
     api_key: []const u8,
     base_url: ?[]const u8,
     soul: ?[]const u8,
+    runtime_access_override_json: ?[]const u8 = null,
 
     pub fn deinit(self: *RuntimeSpec, allocator: std.mem.Allocator) void {
         allocator.free(@constCast(self.provider));
@@ -96,6 +99,7 @@ pub const RuntimeSpec = struct {
         allocator.free(@constCast(self.api_key));
         freeOptional(allocator, self.base_url);
         freeOptional(allocator, self.soul);
+        freeOptional(allocator, self.runtime_access_override_json);
         self.* = undefined;
     }
 
@@ -105,6 +109,7 @@ pub const RuntimeSpec = struct {
         try validateNonEmpty(self.api_key);
         try validateOptionalBaseUrl(self.base_url);
         try validateOptionalNonEmpty(self.soul);
+        try validateOptionalNonEmpty(self.runtime_access_override_json);
     }
 
     pub fn fromLease(allocator: std.mem.Allocator, lease: lease_mod.RuntimeLease) !RuntimeSpec {
@@ -116,6 +121,10 @@ pub const RuntimeSpec = struct {
         spec.api_key = try allocator.dupe(u8, lease.api_key);
         spec.base_url = if (lease.base_url) |value| try canonicalizeBaseUrl(allocator, value) else null;
         spec.soul = try dupeOptional(allocator, lease.soul);
+        spec.runtime_access_override_json = try runtime_access.canonicalizeAccessOverrideJson(
+            allocator,
+            lease.runtime_access_override_json,
+        );
         try spec.validate();
         return spec;
     }
@@ -129,6 +138,10 @@ pub const RuntimeSpec = struct {
         spec.api_key = try allocator.dupe(u8, self.api_key);
         spec.base_url = if (self.base_url) |value| try canonicalizeBaseUrl(allocator, value) else null;
         spec.soul = try dupeOptional(allocator, self.soul);
+        spec.runtime_access_override_json = try runtime_access.canonicalizeAccessOverrideJson(
+            allocator,
+            self.runtime_access_override_json,
+        );
         try spec.validate();
         return spec;
     }
@@ -142,6 +155,12 @@ pub const RuntimeSpec = struct {
         updateBytes(&hasher, self.api_key);
         updateOptionalBytes(&hasher, self.base_url);
         updateOptionalBytes(&hasher, self.soul);
+        if (self.runtime_access_override_json) |value| {
+            const canonical = try runtime_access.canonicalizeAccessOverrideJson(allocator, value);
+            defer allocator.free(canonical.?);
+            hasher.update("runtime_access_override_json");
+            updateBytes(&hasher, canonical.?);
+        }
 
         var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
         hasher.final(&digest);
@@ -154,7 +173,8 @@ pub const RuntimeSpec = struct {
             std.mem.eql(u8, self.model, other.model) and
             std.mem.eql(u8, self.api_key, other.api_key) and
             eqlOptionalBytes(self.base_url, other.base_url) and
-            eqlOptionalBytes(self.soul, other.soul);
+            eqlOptionalBytes(self.soul, other.soul) and
+            eqlOptionalBytes(self.runtime_access_override_json, other.runtime_access_override_json);
     }
 };
 
@@ -174,6 +194,7 @@ fn makeLease(
         .api_key = try allocator.dupe(u8, "test-key"),
         .base_url = try allocator.dupe(u8, "https://api.example.com"),
         .soul = try allocator.dupe(u8, soul),
+        .runtime_access_override_json = null,
         .sts = try allocator.dupe(u8, sts),
         .assigned_at_ms = assigned_at_ms,
         .expires_at_ms = expires_at_ms,
@@ -294,6 +315,7 @@ test "RuntimeSpec validate rejects empty optional fields while null remains vali
         .api_key = try testing.allocator.dupe(u8, "test-key"),
         .base_url = null,
         .soul = null,
+        .runtime_access_override_json = null,
     };
     defer valid_null_optional.deinit(testing.allocator);
     try valid_null_optional.validate();
@@ -384,6 +406,63 @@ test "RuntimeSpec canonicalizes trailing slash base_url forms" {
     try testing.expectEqualStrings(hash_a, hash_b);
 }
 
+test "RuntimeSpec fromLease canonicalizes equivalent runtime access overrides" {
+    const testing = std.testing;
+
+    var lease_a = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
+    defer lease_a.deinit(testing.allocator);
+    lease_a.runtime_access_override_json = try testing.allocator.dupe(
+        u8,
+        "{ \"workspace_only\": true, \"autonomy_level\": \"read_only\" }",
+    );
+
+    var lease_b = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
+    defer lease_b.deinit(testing.allocator);
+    lease_b.runtime_access_override_json = try testing.allocator.dupe(
+        u8,
+        "{\"autonomy_level\":\"read_only\",\"workspace_only\":true}",
+    );
+
+    var spec_a = try RuntimeSpec.fromLease(testing.allocator, lease_a);
+    defer spec_a.deinit(testing.allocator);
+    var spec_b = try RuntimeSpec.fromLease(testing.allocator, lease_b);
+    defer spec_b.deinit(testing.allocator);
+
+    try testing.expectEqualStrings(spec_a.runtime_access_override_json.?, spec_b.runtime_access_override_json.?);
+    try testing.expect(spec_a.eql(spec_b));
+
+    const hash_a = try spec_a.computeIdentityHash(testing.allocator);
+    defer testing.allocator.free(hash_a);
+    const hash_b = try spec_b.computeIdentityHash(testing.allocator);
+    defer testing.allocator.free(hash_b);
+    try testing.expectEqualStrings(hash_a, hash_b);
+}
+
+test "RuntimeSpec identity changes when runtime access override semantics change" {
+    const testing = std.testing;
+
+    var lease_a = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
+    defer lease_a.deinit(testing.allocator);
+    lease_a.runtime_access_override_json = try testing.allocator.dupe(u8, "{\"autonomy_level\":\"read_only\"}");
+
+    var lease_b = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
+    defer lease_b.deinit(testing.allocator);
+    lease_b.runtime_access_override_json = try testing.allocator.dupe(u8, "{\"autonomy_level\":\"full\"}");
+
+    var spec_a = try RuntimeSpec.fromLease(testing.allocator, lease_a);
+    defer spec_a.deinit(testing.allocator);
+    var spec_b = try RuntimeSpec.fromLease(testing.allocator, lease_b);
+    defer spec_b.deinit(testing.allocator);
+
+    try testing.expect(!spec_a.eql(spec_b));
+
+    const hash_a = try spec_a.computeIdentityHash(testing.allocator);
+    defer testing.allocator.free(hash_a);
+    const hash_b = try spec_b.computeIdentityHash(testing.allocator);
+    defer testing.allocator.free(hash_b);
+    try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
+}
+
 test "RuntimeSpec validate rejects empty required and optional fields" {
     const testing = std.testing;
 
@@ -393,6 +472,7 @@ test "RuntimeSpec validate rejects empty required and optional fields" {
         .api_key = try testing.allocator.dupe(u8, "test-key"),
         .base_url = null,
         .soul = null,
+        .runtime_access_override_json = null,
     };
     defer invalid_provider.deinit(testing.allocator);
     try testing.expectError(error.InvalidRuntimeSpec, invalid_provider.validate());
@@ -403,6 +483,7 @@ test "RuntimeSpec validate rejects empty required and optional fields" {
         .api_key = try testing.allocator.dupe(u8, "test-key"),
         .base_url = null,
         .soul = null,
+        .runtime_access_override_json = null,
     };
     defer invalid_model.deinit(testing.allocator);
     try testing.expectError(error.InvalidRuntimeSpec, invalid_model.validate());
@@ -423,6 +504,7 @@ test "RuntimeSpec validate rejects empty required and optional fields" {
         .api_key = try testing.allocator.dupe(u8, "test-key"),
         .base_url = try testing.allocator.dupe(u8, ""),
         .soul = null,
+        .runtime_access_override_json = null,
     };
     defer invalid_base_url.deinit(testing.allocator);
     try testing.expectError(error.InvalidRuntimeSpec, invalid_base_url.validate());
@@ -433,6 +515,7 @@ test "RuntimeSpec validate rejects empty required and optional fields" {
         .api_key = try testing.allocator.dupe(u8, "test-key"),
         .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
         .soul = try testing.allocator.dupe(u8, ""),
+        .runtime_access_override_json = null,
     };
     defer invalid_soul.deinit(testing.allocator);
     try testing.expectError(error.InvalidRuntimeSpec, invalid_soul.validate());
