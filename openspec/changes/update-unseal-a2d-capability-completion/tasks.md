@@ -118,3 +118,29 @@
       - skill.entry.read
       - replay without duplicate side effects
       - explicit failures for invalid paths
+
+## 12. Unified Acceptance Gate
+
+- [ ] 12.1 `context.request -> context.assign` end-to-end passes
+- [ ] 12.2 `capability.list` end-to-end passes
+- [ ] 12.3 `capability.describe` end-to-end passes
+- [ ] 12.4 `tool.execute -> tool.accepted -> tool.progress -> tool.output -> tool.result` end-to-end passes
+- [ ] 12.5 `task.execute -> task.accepted -> task.progress -> task.result` end-to-end passes
+- [ ] 12.6 `task.cancel` end-to-end passes
+- [ ] 12.7 `tool.cancel` end-to-end passes
+- [ ] 12.8 duplicate same payload replay passes
+- [ ] 12.9 duplicate conflicting payload returns `error.idempotency_conflict`
+- [ ] 12.10 `skill.catalog` end-to-end passes
+- [ ] 12.11 `skill.entries` end-to-end passes
+- [ ] 12.12 `skill.entry.stat` end-to-end passes
+- [ ] 12.13 `skill.entry.read` end-to-end passes
+- [ ] 12.14 direct-callable skill discover/describe/execute/result end-to-end passes
+- [ ] 12.15 all normal-path control messages use encrypted transport
+- [ ] 12.16 every A2D message emitted by `nullclaw` is parseable by `unseal-agents`
+- [ ] 12.17 every A2D message emitted by `unseal-agents` is parseable and handleable by `nullclaw`
+
+## 13. Incident Definition
+
+- [ ] 13.1 Any unchecked item in Section 12 is treated as a major incident
+- [ ] 13.2 Failure of the unified acceptance gate is treated as a major incident
+- [ ] 13.3 Scope may not be reduced: no item deletion, no downgrade, no “follow-up later”, no unilateral narrowing

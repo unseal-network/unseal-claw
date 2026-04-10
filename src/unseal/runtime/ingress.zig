@@ -137,6 +137,32 @@ pub const IngressRuntime = struct {
         }
     }
 
+    pub fn recoverCloudAgents(self: *IngressRuntime) !void {
+        var api = api_unseal_mod.UnsealApiClient.init(self.allocator, self.session.client());
+        const agents_json = api.listAgents() catch |err| {
+            log.warn("recoverCloudAgents listAgents failed: {s}", .{@errorName(err)});
+            return;
+        };
+        defer self.allocator.free(agents_json);
+
+        const agent_user_ids = api_unseal_mod.listAgentUserIds(self.allocator, agents_json) catch |err| {
+            log.warn("recoverCloudAgents parse failed: {s}", .{@errorName(err)});
+            return;
+        };
+        defer {
+            for (agent_user_ids) |user_id| self.allocator.free(user_id);
+            self.allocator.free(agent_user_ids);
+        }
+
+        log.info("recoverCloudAgents discovered {d} agent(s)", .{agent_user_ids.len});
+        for (agent_user_ids) |agent_user_id| {
+            log.info("recoverCloudAgents requesting context for {s}", .{agent_user_id});
+            self.channel.sendContextRequest(agent_user_id, "recovery") catch |err| {
+                log.warn("recoverCloudAgents request failed for {s}: {s}", .{ agent_user_id, @errorName(err) });
+            };
+        }
+    }
+
     pub fn requestContextFromSelectedAgent(self: *IngressRuntime, selector: []const u8, reason: ?[]const u8) !void {
         var api = api_unseal_mod.UnsealApiClient.init(self.allocator, self.session.client());
         try self.channel.requestContextFromSelectedAgent(&api, selector, reason);
@@ -237,6 +263,15 @@ fn testTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !cli
 fn testTransportNoContextAssign(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !client_mod.HttpResponse {
     const state = test_transport_state orelse return error.TestUnexpectedResult;
     try captureRequest(state, req);
+
+    if (std.mem.indexOf(u8, req.url, "/chatbot/v1/agents") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8,
+                \\[{"id":1,"bot_name":"cloud-bot","localpart":"agent","server_name":"hs.example","display_name":"Cloud Agent"}]
+            ),
+        };
+    }
 
     if (std.mem.indexOf(u8, req.url, "/sync") != null) {
         return .{
@@ -413,6 +448,67 @@ test "IngressRuntime uses the live Matrix client for context requests" {
     try std.testing.expect(state.sawRequest("PUT", "/sendToDevice/io.unseal.a2d/"));
     try std.testing.expect(state.sawRequestBodySubstring("/sendToDevice/io.unseal.a2d/", "@agent:hs.example"));
     try std.testing.expect(state.sawRequestBodySubstring("/sendToDevice/io.unseal.a2d/", "\"AGENTDEV\""));
+}
+
+test "IngressRuntime recovery path sends recovery context request" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const creds_path = try makeIngressCredentialsPath(allocator, &tmp);
+    defer allocator.free(creds_path);
+
+    var state = TestTransportState{ .allocator = allocator };
+    test_transport_state = &state;
+    defer {
+        state.deinit();
+        test_transport_state = null;
+    }
+
+    const config = config_mod.Config{
+        .workspace_dir = "/tmp/nullclaw-unseal-runtime",
+        .config_path = "/tmp/nullclaw-unseal-runtime/config.json",
+        .allocator = allocator,
+        .default_provider = "openrouter",
+        .default_model = null,
+        .default_temperature = 0.7,
+        .providers = &.{},
+        .channels = .{
+            .unseal = &.{
+                .{
+                    .account_id = "default",
+                    .homeserver = "https://hs.example",
+                    .device_id = "DEV",
+                    .user_id = "@me:hs.example",
+                    .credentials_path = creds_path,
+                    .approval_mode = "off",
+                    .approval_timeout_s = 300,
+                    .context_request_timeout_s = 60,
+                    .poll_interval_ms = 1000,
+                },
+            },
+        },
+    };
+
+    var session = try setup_mod.startMatrixRuntimeSession(
+        allocator,
+        testTransportNoContextAssign,
+        "https://hs.example",
+        "tok",
+        "DEV",
+        "@me:hs.example",
+        creds_path,
+    );
+
+    try seedAgentDeviceKey(&session);
+    var runtime = try IngressRuntime.attach(allocator, config, session);
+    defer runtime.deinit();
+    runtime.channel.key_manager = null;
+
+    try runtime.recoverCloudAgents();
+
+    try std.testing.expect(state.sawRequest("PUT", "/sendToDevice/io.unseal.a2d/"));
+    try std.testing.expect(state.sawRequestBodySubstring("/sendToDevice/io.unseal.a2d/", "\"msgtype\":\"context.request\""));
+    try std.testing.expect(state.sawRequestBodySubstring("/sendToDevice/io.unseal.a2d/", "\"reason\":\"recovery\""));
 }
 
 test "IngressRuntime.initFromLogin overlays live identity for first-task approval compatibility" {

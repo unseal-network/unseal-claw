@@ -68,6 +68,18 @@ pub const ReplyBridge = struct {
         try self.send_reply(self.callback_ctx, self.allocator, target, message_json);
     }
 
+    pub fn sendToolProgress(self: *ReplyBridge, target: ReplyTarget, content: a2d_protocol_mod.ToolProgressContent) !void {
+        const message_json = try a2d_protocol_mod.serializeToolProgress(self.allocator, content);
+        defer self.allocator.free(message_json);
+        try self.send_reply(self.callback_ctx, self.allocator, target, message_json);
+    }
+
+    pub fn sendToolOutput(self: *ReplyBridge, target: ReplyTarget, content: a2d_protocol_mod.ToolOutputContent) !void {
+        const message_json = try a2d_protocol_mod.serializeToolOutput(self.allocator, content);
+        defer self.allocator.free(message_json);
+        try self.send_reply(self.callback_ctx, self.allocator, target, message_json);
+    }
+
     pub fn sendToolResult(self: *ReplyBridge, target: ReplyTarget, content: a2d_protocol_mod.ToolResultContent) !void {
         const message_json = try a2d_protocol_mod.serializeToolResult(self.allocator, content);
         defer self.allocator.free(message_json);
@@ -145,7 +157,7 @@ fn makeMessageMetaView(id: []const u8, reply_to: []const u8) a2d_protocol_mod.Me
     return .{
         .id = id,
         .agent_id = "@agent:example.com",
-        .lease_id = "lease-1",
+        .lease_id = null,
         .reply_to = reply_to,
         .causation_id = reply_to,
         .ts = 1,
@@ -185,6 +197,7 @@ test "ReplyBridge serializes task.result to explicit recipient" {
     try testing.expectEqualStrings("task-1", content.get("task_id").?.string);
     try testing.expectEqualStrings("completed", content.get("status").?.string);
     try testing.expectEqualStrings("all done", content.get("output_text").?.string);
+    try testing.expect(obj.get("lease_id") == null);
 }
 
 test "ReplyBridge serializes task.progress to explicit recipient" {
@@ -309,6 +322,63 @@ test "ReplyBridge serializes tool.result to explicit recipient" {
     try testing.expectEqualStrings("pwd output", content.get("output_text").?.string);
 }
 
+test "ReplyBridge serializes tool.progress to explicit recipient" {
+    const testing = std.testing;
+    var state = CaptureState{ .allocator = testing.allocator };
+    defer state.deinit();
+    send_capture_state = &state;
+    defer send_capture_state = null;
+
+    var bridge = ReplyBridge.init(testing.allocator, undefined, captureSendReply, null);
+    try bridge.sendToolProgress(.{
+        .user_id = "@alice:example.com",
+        .device_id = "DEVICE",
+    }, .{
+        .meta = makeMessageMetaView("reply-tool-progress", "req-tool-progress"),
+        .call_id = "call-3",
+        .state = "running",
+        .percent = 10,
+        .message = "warming up",
+    });
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, state.message_json.?, .{});
+    defer parsed.deinit();
+    const content = parsed.value.object.get("content").?.object;
+    try testing.expectEqualStrings("tool.progress", parsed.value.object.get("msgtype").?.string);
+    try testing.expectEqualStrings("call-3", content.get("call_id").?.string);
+    try testing.expectEqualStrings("running", content.get("state").?.string);
+    try testing.expectEqual(@as(i64, 10), content.get("percent").?.integer);
+    try testing.expectEqualStrings("warming up", content.get("message").?.string);
+}
+
+test "ReplyBridge serializes tool.output to explicit recipient" {
+    const testing = std.testing;
+    var state = CaptureState{ .allocator = testing.allocator };
+    defer state.deinit();
+    send_capture_state = &state;
+    defer send_capture_state = null;
+
+    var bridge = ReplyBridge.init(testing.allocator, undefined, captureSendReply, null);
+    try bridge.sendToolOutput(.{
+        .user_id = "@alice:example.com",
+        .device_id = "DEVICE",
+    }, .{
+        .meta = makeMessageMetaView("reply-tool-output", "req-tool-output"),
+        .call_id = "call-4",
+        .seq = 1,
+        .data = .{ .json = "{\"line\":\"pwd=/tmp\"}" },
+    });
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, state.message_json.?, .{});
+    defer parsed.deinit();
+    const content = parsed.value.object.get("content").?.object;
+    try testing.expectEqualStrings("tool.output", parsed.value.object.get("msgtype").?.string);
+    try testing.expectEqualStrings("call-4", content.get("call_id").?.string);
+    try testing.expectEqual(@as(i64, 1), content.get("seq").?.integer);
+    try testing.expectEqualStrings("json", content.get("kind").?.string);
+    try testing.expectEqualStrings("pwd=/tmp", content.get("data").?.object.get("line").?.string);
+}
+
 test "ReplyBridge serializes error to explicit recipient" {
     const testing = std.testing;
     var state = CaptureState{ .allocator = testing.allocator };
@@ -326,7 +396,7 @@ test "ReplyBridge serializes error to explicit recipient" {
         .message = "tool execution failed",
         .retryable = false,
         .related_id = "call-3",
-        .details_json = "{\"stderr\":\"denied\"}",
+        .details = "{\"stderr\":\"denied\"}",
     });
 
     try testing.expectEqualStrings("@alice:example.com", state.target.?.user_id);
@@ -340,7 +410,9 @@ test "ReplyBridge serializes error to explicit recipient" {
     try testing.expectEqualStrings("tool execution failed", content.get("message").?.string);
     try testing.expect(!content.get("retryable").?.bool);
     try testing.expectEqualStrings("call-3", content.get("related_id").?.string);
-    try testing.expectEqualStrings("{\"stderr\":\"denied\"}", content.get("details_json").?.string);
+    try testing.expect(content.get("details") != null);
+    try testing.expect(content.get("details_json") == null);
+    try testing.expectEqualStrings("denied", content.get("details").?.object.get("stderr").?.string);
 }
 
 test "ReplyBridge serializes capability.list.result to explicit recipient" {

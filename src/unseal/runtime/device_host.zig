@@ -7,6 +7,7 @@ const skills_mod = @import("../../skills.zig");
 const tools_mod = @import("../../tools/root.zig");
 const a2d_entry_mod = @import("a2d_entry.zig");
 const a2d_protocol_mod = @import("a2d_protocol.zig");
+const execution_request_mod = @import("execution_request.zig");
 const executor_mod = @import("executor.zig");
 const lease_mod = @import("lease.zig");
 const lease_store_mod = @import("lease_store.zig");
@@ -225,6 +226,13 @@ fn makeResponseId(allocator: std.mem.Allocator, prefix: []const u8, request_id: 
     return std.fmt.allocPrint(allocator, "{s}-{s}", .{ prefix, request_id });
 }
 
+fn hashPayloadJson(allocator: std.mem.Allocator, payload_json: []const u8) ![]u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload_json, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return try allocator.dupe(u8, hex[0..]);
+}
+
 fn buildErrorMeta(
     allocator: std.mem.Allocator,
     envelope: *const a2d_protocol_mod.ParsedEnvelope,
@@ -235,8 +243,6 @@ fn buildErrorMeta(
     errdefer allocator.free(response_id);
     const agent_id = try allocator.dupe(u8, envelope.agent_id orelse fallback_agent_id);
     errdefer allocator.free(agent_id);
-    const lease_id = try dupeOptional(allocator, envelope.lease_id);
-    errdefer if (lease_id) |value| allocator.free(value);
     const reply_to = try allocator.dupe(u8, request_id);
     errdefer allocator.free(reply_to);
     const causation_id = try allocator.dupe(u8, envelope.causation_id orelse request_id);
@@ -244,7 +250,7 @@ fn buildErrorMeta(
     return .{
         .id = response_id,
         .agent_id = agent_id,
-        .lease_id = lease_id,
+        .lease_id = null,
         .ts = std.time.milliTimestamp(),
         .attempt = envelope.attempt,
         .deadline_ms = null,
@@ -261,7 +267,7 @@ fn buildLeaseMismatchError(
 ) !a2d_protocol_mod.ErrorContent {
     var meta = try buildErrorMeta(allocator, envelope, fallback_agent_id);
     errdefer meta.deinit(allocator);
-    const details_json = try std.fmt.allocPrint(
+    const details = try std.fmt.allocPrint(
         allocator,
         "{{\"expected_lease_id\":{f},\"received_lease_id\":{f}}}",
         .{
@@ -269,7 +275,7 @@ fn buildLeaseMismatchError(
             std.json.fmt(envelope.lease_id orelse "", .{}),
         },
     );
-    errdefer allocator.free(details_json);
+    errdefer allocator.free(details);
     return .{
         .meta = .{
             .id = meta.id,
@@ -282,11 +288,105 @@ fn buildLeaseMismatchError(
             .deadline_ms = meta.deadline_ms,
         },
         .code = "lease_mismatch",
-        .message = "execution lease does not match active runtime lease",
+        .message = "request lease does not match active runtime lease",
         .retryable = true,
         .related_id = envelope.id,
-        .details_json = details_json,
+        .details = details,
     };
+}
+
+fn buildLeaseMissingError(
+    allocator: std.mem.Allocator,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    fallback_agent_id: []const u8,
+) !a2d_protocol_mod.ErrorContent {
+    var meta = try buildErrorMeta(allocator, envelope, fallback_agent_id);
+    errdefer meta.deinit(allocator);
+    const details = try std.fmt.allocPrint(
+        allocator,
+        "{{\"received_lease_id\":{f}}}",
+        .{std.json.fmt(envelope.lease_id orelse "", .{})},
+    );
+    errdefer allocator.free(details);
+    return .{
+        .meta = .{
+            .id = meta.id,
+            .agent_id = meta.agent_id,
+            .lease_id = meta.lease_id,
+            .reply_to = meta.reply_to,
+            .causation_id = meta.causation_id,
+            .ts = meta.ts,
+            .attempt = meta.attempt,
+            .deadline_ms = meta.deadline_ms,
+        },
+        .code = "lease_missing",
+        .message = "request lease cannot be validated because no active runtime lease is installed",
+        .retryable = true,
+        .related_id = envelope.id,
+        .details = details,
+    };
+}
+
+fn buildIdempotencyConflictError(
+    allocator: std.mem.Allocator,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    fallback_agent_id: []const u8,
+    stored_payload_hash: []const u8,
+    incoming_payload_json: []const u8,
+) !a2d_protocol_mod.ErrorContent {
+    var meta = try buildErrorMeta(allocator, envelope, fallback_agent_id);
+    errdefer meta.deinit(allocator);
+    const incoming_payload_hash = try hashPayloadJson(allocator, incoming_payload_json);
+    defer allocator.free(incoming_payload_hash);
+    const details = try std.fmt.allocPrint(
+        allocator,
+        "{{\"stored_payload_hash\":{f},\"incoming_payload_hash\":{f}}}",
+        .{
+            std.json.fmt(stored_payload_hash, .{}),
+            std.json.fmt(incoming_payload_hash, .{}),
+        },
+    );
+    errdefer allocator.free(details);
+    return .{
+        .meta = .{
+            .id = meta.id,
+            .agent_id = meta.agent_id,
+            .lease_id = meta.lease_id,
+            .reply_to = meta.reply_to,
+            .causation_id = meta.causation_id,
+            .ts = meta.ts,
+            .attempt = meta.attempt,
+            .deadline_ms = meta.deadline_ms,
+        },
+        .code = "idempotency_conflict",
+        .message = "duplicate request id reused with different payload",
+        .retryable = false,
+        .related_id = envelope.id,
+        .details = details,
+    };
+}
+
+fn buildIdempotencyConflictErrorJson(
+    allocator: std.mem.Allocator,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    fallback_agent_id: []const u8,
+    stored_payload_hash: []const u8,
+    incoming_payload_json: []const u8,
+) ![]u8 {
+    const error_content = try buildIdempotencyConflictError(
+        allocator,
+        envelope,
+        fallback_agent_id,
+        stored_payload_hash,
+        incoming_payload_json,
+    );
+    defer allocator.free(error_content.meta.id);
+    defer allocator.free(error_content.meta.agent_id);
+    defer if (error_content.meta.lease_id) |value| allocator.free(value);
+    defer if (error_content.meta.reply_to) |value| allocator.free(value);
+    defer if (error_content.meta.causation_id) |value| allocator.free(value);
+    defer if (error_content.details) |value| allocator.free(value);
+    return try a2d_protocol_mod.serializeError(allocator, error_content);
 }
 
 fn buildUnsupportedControlMessageError(
@@ -318,8 +418,227 @@ fn buildUnsupportedControlMessageError(
         .message = message,
         .retryable = false,
         .related_id = envelope.id,
-        .details_json = null,
+        .details = null,
     };
+}
+
+fn a2dMsgtypeName(msgtype: a2d_protocol_mod.A2DMsgtype) []const u8 {
+    return switch (msgtype) {
+        .context_request => "context.request",
+        .context_assign => "context.assign",
+        .context_invalidate => "context.invalidate",
+        .task_execute => "task.execute",
+        .task_cancel => "task.cancel",
+        .task_accepted => "task.accepted",
+        .task_progress => "task.progress",
+        .task_result => "task.result",
+        .task_forward => "task.forward",
+        .tool_execute => "tool.execute",
+        .tool_cancel => "tool.cancel",
+        .tool_accepted => "tool.accepted",
+        .tool_progress => "tool.progress",
+        .tool_output => "tool.output",
+        .tool_result => "tool.result",
+        .capability_list => "capability.list",
+        .capability_list_result => "capability.list.result",
+        .capability_describe => "capability.describe",
+        .capability_describe_result => "capability.describe.result",
+        .skill_catalog => "skill.catalog",
+        .skill_catalog_result => "skill.catalog.result",
+        .skill_entries => "skill.entries",
+        .skill_entries_result => "skill.entries.result",
+        .skill_entry_stat => "skill.entry.stat",
+        .skill_entry_stat_result => "skill.entry.stat.result",
+        .skill_entry_read => "skill.entry.read",
+        .skill_entry_read_result => "skill.entry.read.result",
+        .@"error" => "error",
+        .unknown => "unknown",
+    };
+}
+
+fn isInvalidPayloadError(err: anyerror) bool {
+    return switch (err) {
+        error.InvalidA2DEnvelope,
+        error.InvalidA2DEnvelopeVersion,
+        error.InvalidAgentShape,
+        error.InvalidBoolField,
+        error.InvalidCapabilityDescribeContent,
+        error.InvalidCapabilityListContent,
+        error.InvalidContextAssignAgentId,
+        error.InvalidContextAssignApiKey,
+        error.InvalidContextAssignContent,
+        error.InvalidContextAssignExpiresAt,
+        error.InvalidContextAssignModel,
+        error.InvalidContextAssignProvider,
+        error.InvalidContextAssignStsCredentials,
+        error.InvalidContextAssignStsS3Config,
+        error.InvalidContextInvalidateContent,
+        error.InvalidD2DPayload,
+        error.InvalidIso8601,
+        error.InvalidSkillCatalogContent,
+        error.InvalidSkillEntriesContent,
+        error.InvalidSoulShape,
+        error.InvalidStsPayload,
+        error.InvalidTaskCancelContent,
+        error.InvalidTaskExecuteContent,
+        error.InvalidTaskExecuteDelegation,
+        error.InvalidTaskExecuteDelegationMode,
+        error.InvalidTaskExecuteRoomContext,
+        error.InvalidToolCancelContent,
+        error.InvalidToolExecuteContent,
+        error.MissingAgentId,
+        error.MissingCallId,
+        error.MissingCapabilityName,
+        error.MissingModel,
+        error.MissingPrompt,
+        error.MissingProvider,
+        error.MissingSkillId,
+        error.MissingTaskExecuteDelegationMode,
+        error.MissingTaskExecuteRoomId,
+        error.MissingTaskId,
+        error.MissingToolArguments,
+        error.MissingToolName,
+        => true,
+        else => false,
+    };
+}
+
+fn buildInvalidPayloadError(
+    allocator: std.mem.Allocator,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    fallback_agent_id: []const u8,
+    cause: anyerror,
+) !a2d_protocol_mod.ErrorContent {
+    var meta = try buildErrorMeta(allocator, envelope, fallback_agent_id);
+    errdefer meta.deinit(allocator);
+    const message = try std.fmt.allocPrint(
+        allocator,
+        "{s} payload is invalid",
+        .{a2dMsgtypeName(envelope.msgtype)},
+    );
+    errdefer allocator.free(message);
+    const details = try std.fmt.allocPrint(
+        allocator,
+        "{{\"msgtype\":{f},\"cause\":{f}}}",
+        .{
+            std.json.fmt(a2dMsgtypeName(envelope.msgtype), .{}),
+            std.json.fmt(@errorName(cause), .{}),
+        },
+    );
+    errdefer allocator.free(details);
+    return .{
+        .meta = .{
+            .id = meta.id,
+            .agent_id = meta.agent_id,
+            .lease_id = meta.lease_id,
+            .reply_to = meta.reply_to,
+            .causation_id = meta.causation_id,
+            .ts = meta.ts,
+            .attempt = meta.attempt,
+            .deadline_ms = meta.deadline_ms,
+        },
+        .code = "invalid_payload",
+        .message = message,
+        .retryable = false,
+        .related_id = envelope.id,
+        .details = details,
+    };
+}
+
+fn sendContextRefreshAfterLeaseError(
+    self: *DeviceRuntimeHost,
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+) void {
+    self.sendContextRequest(sender_user_id, sender_device_id, "lease-mismatch-refresh") catch |err| {
+        log.warn("unseal_runtime: failed to refresh context after lease error for {s}/{s}: {}", .{
+            sender_user_id,
+            sender_device_id,
+            err,
+        });
+    };
+}
+
+fn handleLeaseBoundCapabilityRequest(
+    self: *DeviceRuntimeHost,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+    now_ms: i64,
+) !bool {
+    if (envelope.lease_id == null) {
+        var bridge = reply_bridge_mod.ReplyBridge.init(
+            self.allocator,
+            @ptrCast(self),
+            DeviceRuntimeHost.sendReply,
+            DeviceRuntimeHost.persistRoomEvent,
+        );
+        const error_content = try buildInvalidPayloadError(self.allocator, envelope, sender_user_id, error.MissingLeaseId);
+        defer self.allocator.free(error_content.meta.id);
+        defer self.allocator.free(error_content.meta.agent_id);
+        defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+        defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
+        defer self.allocator.free(error_content.message);
+        defer if (error_content.details) |value| self.allocator.free(value);
+        try bridge.sendError(.{
+            .user_id = sender_user_id,
+            .device_id = sender_device_id,
+        }, error_content);
+        return true;
+    }
+
+    var active_lease = try self.lease_store.loadActiveForSender(
+        self.allocator,
+        sender_user_id,
+        sender_device_id,
+        now_ms,
+    );
+    defer if (active_lease) |*value| value.deinit(self.allocator);
+
+    if (active_lease == null) {
+        var bridge = reply_bridge_mod.ReplyBridge.init(
+            self.allocator,
+            @ptrCast(self),
+            DeviceRuntimeHost.sendReply,
+            DeviceRuntimeHost.persistRoomEvent,
+        );
+        const error_content = try buildLeaseMissingError(self.allocator, envelope, sender_user_id);
+        defer self.allocator.free(error_content.meta.id);
+        defer self.allocator.free(error_content.meta.agent_id);
+        defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+        defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
+        defer if (error_content.details) |value| self.allocator.free(value);
+        try bridge.sendError(.{
+            .user_id = sender_user_id,
+            .device_id = sender_device_id,
+        }, error_content);
+        sendContextRefreshAfterLeaseError(self, sender_user_id, sender_device_id);
+        return true;
+    }
+
+    const current_lease = active_lease.?;
+    if (!std.mem.eql(u8, current_lease.lease_id, envelope.lease_id.?)) {
+        var bridge = reply_bridge_mod.ReplyBridge.init(
+            self.allocator,
+            @ptrCast(self),
+            DeviceRuntimeHost.sendReply,
+            DeviceRuntimeHost.persistRoomEvent,
+        );
+        const error_content = try buildLeaseMismatchError(self.allocator, envelope, sender_user_id, current_lease.lease_id);
+        defer self.allocator.free(error_content.meta.id);
+        defer self.allocator.free(error_content.meta.agent_id);
+        defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+        defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
+        defer if (error_content.details) |value| self.allocator.free(value);
+        try bridge.sendError(.{
+            .user_id = sender_user_id,
+            .device_id = sender_device_id,
+        }, error_content);
+        sendContextRefreshAfterLeaseError(self, sender_user_id, sender_device_id);
+        return true;
+    }
+
+    return false;
 }
 
 fn buildErrorMetaFromHeader(
@@ -332,8 +651,6 @@ fn buildErrorMetaFromHeader(
     errdefer allocator.free(response_id);
     const agent_id = try allocator.dupe(u8, header.agent_id orelse fallback_agent_id);
     errdefer allocator.free(agent_id);
-    const lease_id = try dupeOptional(allocator, header.lease_id);
-    errdefer if (lease_id) |value| allocator.free(value);
     const reply_to = try allocator.dupe(u8, request_id);
     errdefer allocator.free(reply_to);
     const causation_id = try allocator.dupe(u8, header.causation_id orelse request_id);
@@ -341,7 +658,7 @@ fn buildErrorMetaFromHeader(
     return .{
         .id = response_id,
         .agent_id = agent_id,
-        .lease_id = lease_id,
+        .lease_id = null,
         .ts = std.time.milliTimestamp(),
         .attempt = header.attempt,
         .deadline_ms = null,
@@ -379,7 +696,7 @@ fn buildUnsupportedInboundMessageError(
         .message = message,
         .retryable = false,
         .related_id = envelope.id,
-        .details_json = null,
+        .details = null,
     };
 }
 
@@ -411,7 +728,7 @@ fn buildUnsupportedInboundMessageErrorFromHeader(
         .message = message,
         .retryable = false,
         .related_id = header.id,
-        .details_json = null,
+        .details = null,
     };
 }
 
@@ -426,8 +743,6 @@ fn buildReplyMeta(
     errdefer allocator.free(response_id);
     const agent_id = try allocator.dupe(u8, envelope.agent_id orelse fallback_agent_id);
     errdefer allocator.free(agent_id);
-    const lease_id = try dupeOptional(allocator, envelope.lease_id);
-    errdefer if (lease_id) |value| allocator.free(value);
     const reply_to = try allocator.dupe(u8, request_id);
     errdefer allocator.free(reply_to);
     const causation_id = try allocator.dupe(u8, envelope.causation_id orelse request_id);
@@ -435,13 +750,189 @@ fn buildReplyMeta(
     return .{
         .id = response_id,
         .agent_id = agent_id,
-        .lease_id = lease_id,
+        .lease_id = null,
         .ts = std.time.milliTimestamp(),
         .attempt = envelope.attempt,
         .deadline_ms = null,
         .reply_to = reply_to,
         .causation_id = causation_id,
     };
+}
+
+fn sendTaskTerminalResult(
+    self: *DeviceRuntimeHost,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+    tracker_agent_id: ?[]const u8,
+    tracker_message_id: ?[]const u8,
+    request_json: []const u8,
+    task_id: []const u8,
+    status: a2d_protocol_mod.TaskResultStatus,
+    output_text: ?[]const u8,
+    error_code: ?[]const u8,
+    error_message: ?[]const u8,
+) !void {
+    var meta = try buildReplyMeta(self.allocator, "task-result", envelope, sender_user_id);
+    defer meta.deinit(self.allocator);
+
+    const target: reply_bridge_mod.ReplyTarget = .{
+        .user_id = sender_user_id,
+        .device_id = sender_device_id,
+    };
+    var bridge = reply_bridge_mod.ReplyBridge.init(
+        self.allocator,
+        @ptrCast(self),
+        DeviceRuntimeHost.sendReply,
+        DeviceRuntimeHost.persistRoomEvent,
+    );
+    const content: a2d_protocol_mod.TaskResultContent = .{
+        .meta = .{
+            .id = meta.id,
+            .agent_id = meta.agent_id,
+            .lease_id = meta.lease_id,
+            .reply_to = meta.reply_to,
+            .causation_id = meta.causation_id,
+            .ts = meta.ts,
+            .attempt = meta.attempt,
+            .deadline_ms = meta.deadline_ms,
+        },
+        .task_id = task_id,
+        .status = status,
+        .output_text = output_text,
+        .structured_output = null,
+        .error_code = error_code,
+        .error_message = error_message,
+    };
+    try bridge.sendTaskResult(target, content);
+
+    if (tracker_agent_id) |agent_id| {
+        if (tracker_message_id) |message_id| {
+            const reply_json = try a2d_protocol_mod.serializeTaskResult(self.allocator, content);
+            defer self.allocator.free(reply_json);
+            try self.message_tracker.recordTerminalReply(
+                sender_user_id,
+                sender_device_id,
+                agent_id,
+                message_id,
+                request_json,
+                reply_json,
+            );
+        }
+    }
+}
+
+fn sendToolTerminalResult(
+    self: *DeviceRuntimeHost,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+    tracker_agent_id: ?[]const u8,
+    tracker_message_id: ?[]const u8,
+    request_json: []const u8,
+    call_id: []const u8,
+    status: a2d_protocol_mod.ToolResultStatus,
+    output_text: ?[]const u8,
+    error_code: ?[]const u8,
+    error_message: ?[]const u8,
+) !void {
+    var meta = try buildReplyMeta(self.allocator, "tool-result", envelope, sender_user_id);
+    defer meta.deinit(self.allocator);
+
+    const target: reply_bridge_mod.ReplyTarget = .{
+        .user_id = sender_user_id,
+        .device_id = sender_device_id,
+    };
+    var bridge = reply_bridge_mod.ReplyBridge.init(
+        self.allocator,
+        @ptrCast(self),
+        DeviceRuntimeHost.sendReply,
+        DeviceRuntimeHost.persistRoomEvent,
+    );
+    const content: a2d_protocol_mod.ToolResultContent = .{
+        .meta = .{
+            .id = meta.id,
+            .agent_id = meta.agent_id,
+            .lease_id = meta.lease_id,
+            .reply_to = meta.reply_to,
+            .causation_id = meta.causation_id,
+            .ts = meta.ts,
+            .attempt = meta.attempt,
+            .deadline_ms = meta.deadline_ms,
+        },
+        .call_id = call_id,
+        .status = status,
+        .output_text = output_text,
+        .structured_output = null,
+        .error_code = error_code,
+        .error_message = error_message,
+    };
+    try bridge.sendToolResult(target, content);
+
+    if (tracker_agent_id) |agent_id| {
+        if (tracker_message_id) |message_id| {
+            const reply_json = try a2d_protocol_mod.serializeToolResult(self.allocator, content);
+            defer self.allocator.free(reply_json);
+            try self.message_tracker.recordTerminalReply(
+                sender_user_id,
+                sender_device_id,
+                agent_id,
+                message_id,
+                request_json,
+                reply_json,
+            );
+        }
+    }
+}
+
+fn sendTaskCancelReply(
+    self: *DeviceRuntimeHost,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+    request_json: []const u8,
+) !void {
+    var cancel = try a2d_protocol_mod.parseTaskCancelContent(self.allocator, envelope.inner_content_json);
+    defer cancel.deinit(self.allocator);
+    try sendTaskTerminalResult(
+        self,
+        envelope,
+        sender_user_id,
+        sender_device_id,
+        envelope.agent_id orelse sender_user_id,
+        envelope.id,
+        request_json,
+        cancel.task_id,
+        .failed,
+        null,
+        "task_cancel_not_supported",
+        "device runtime cannot cancel a task after dispatch",
+    );
+}
+
+fn sendToolCancelReply(
+    self: *DeviceRuntimeHost,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+    request_json: []const u8,
+) !void {
+    var cancel = try a2d_protocol_mod.parseToolCancelContent(self.allocator, envelope.inner_content_json);
+    defer cancel.deinit(self.allocator);
+    try sendToolTerminalResult(
+        self,
+        envelope,
+        sender_user_id,
+        sender_device_id,
+        envelope.agent_id orelse sender_user_id,
+        envelope.id,
+        request_json,
+        cancel.call_id,
+        .failed,
+        null,
+        "tool_cancel_not_supported",
+        "device runtime cannot cancel a tool call after dispatch",
+    );
 }
 
 fn buildMemoryAwarePrompt(
@@ -542,6 +1033,306 @@ fn freeSkillEntriesPrefix(
     freeSkillEntries(allocator, entries[0..len]);
 }
 
+const SkillTreeEntry = struct {
+    name: []u8,
+    kind: std.fs.Dir.Entry.Kind,
+};
+
+fn deinitSkillTreeEntries(allocator: std.mem.Allocator, entries: []SkillTreeEntry) void {
+    for (entries) |entry| allocator.free(entry.name);
+    allocator.free(entries);
+}
+
+fn skillTreeEntryLessThan(_: void, lhs: SkillTreeEntry, rhs: SkillTreeEntry) bool {
+    return std.mem.lessThan(u8, lhs.name, rhs.name);
+}
+
+fn listSortedDirectoryEntries(allocator: std.mem.Allocator, dir_path: []const u8) ![]SkillTreeEntry {
+    var dir = try std.fs.openDirAbsolute(dir_path, .{ .iterate = true });
+    defer dir.close();
+
+    var collected: std.ArrayListUnmanaged(SkillTreeEntry) = .empty;
+    errdefer {
+        for (collected.items) |entry| allocator.free(entry.name);
+        collected.deinit(allocator);
+    }
+
+    var iterator = dir.iterate();
+    while (try iterator.next()) |entry| {
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+        try collected.append(allocator, .{
+            .name = try allocator.dupe(u8, entry.name),
+            .kind = entry.kind,
+        });
+    }
+
+    std.sort.pdq(SkillTreeEntry, collected.items, {}, skillTreeEntryLessThan);
+    return collected.toOwnedSlice(allocator);
+}
+
+fn pathWithinRoot(candidate: []const u8, root: []const u8) bool {
+    if (!std.mem.startsWith(u8, candidate, root)) return false;
+    if (candidate.len == root.len) return true;
+    const separator = candidate[root.len];
+    return separator == '/' or separator == '\\';
+}
+
+fn buildDirectSkillInvokeName(allocator: std.mem.Allocator, skill_id: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "skill:{s}", .{skill_id});
+}
+
+fn appendHashBytes(hasher: *std.crypto.hash.sha2.Sha256, value: []const u8) void {
+    hasher.update(value);
+    hasher.update("\x00");
+}
+
+fn hashBytesHex(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(value);
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return try allocator.dupe(u8, hex[0..]);
+}
+
+fn appendSkillTreeHash(allocator: std.mem.Allocator, hasher: *std.crypto.hash.sha2.Sha256, root_path: []const u8, dir_path: []const u8) !void {
+    const entries = try listSortedDirectoryEntries(allocator, dir_path);
+    defer deinitSkillTreeEntries(allocator, entries);
+
+    for (entries) |entry| {
+        const absolute_path = try std.fs.path.join(allocator, &.{ dir_path, entry.name });
+        defer allocator.free(absolute_path);
+
+        const relative_path = try std.fs.path.relative(allocator, root_path, absolute_path);
+        defer allocator.free(relative_path);
+
+        appendHashBytes(hasher, relative_path);
+        appendHashBytes(hasher, @tagName(entry.kind));
+
+        switch (entry.kind) {
+            .directory => try appendSkillTreeHash(allocator, hasher, root_path, absolute_path),
+            .file => {
+                const contents = try std.fs.cwd().readFileAlloc(allocator, absolute_path, 1024 * 1024);
+                defer allocator.free(contents);
+                appendHashBytes(hasher, contents);
+            },
+            else => {},
+        }
+    }
+}
+
+fn computeSkillFilesManifestVersion(allocator: std.mem.Allocator, root_path: []const u8) ![]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    try appendSkillTreeHash(allocator, &hasher, root_path, root_path);
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return try allocator.dupe(u8, hex[0..]);
+}
+
+fn guessSkillContentType(entry_path: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, entry_path, ".md")) return "text/markdown";
+    if (std.mem.endsWith(u8, entry_path, ".json")) return "application/json";
+    if (std.mem.endsWith(u8, entry_path, ".toml")) return "application/toml";
+    if (std.mem.endsWith(u8, entry_path, ".sh")) return "text/x-shellscript";
+    return "text/plain";
+}
+
+fn readSkillRootEntryNames(allocator: std.mem.Allocator, root_path: []const u8, names: []const []const u8) ![]const []const u8 {
+    var list: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer {
+        for (list.items) |value| allocator.free(value);
+        list.deinit(allocator);
+    }
+
+    for (names) |name| {
+        const absolute_path = try std.fs.path.join(allocator, &.{ root_path, name });
+        defer allocator.free(absolute_path);
+        std.fs.accessAbsolute(absolute_path, .{}) catch continue;
+        try list.append(allocator, try allocator.dupe(u8, name));
+    }
+
+    return list.toOwnedSlice(allocator);
+}
+
+fn readSkillRootDirectories(allocator: std.mem.Allocator, root_path: []const u8) ![]const []const u8 {
+    const entries = try listSortedDirectoryEntries(allocator, root_path);
+    defer deinitSkillTreeEntries(allocator, entries);
+
+    var directories: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer {
+        for (directories.items) |value| allocator.free(value);
+        directories.deinit(allocator);
+    }
+
+    for (entries) |entry| {
+        if (entry.kind != .directory) continue;
+        try directories.append(allocator, try allocator.dupe(u8, entry.name));
+    }
+    return directories.toOwnedSlice(allocator);
+}
+
+fn freeStringSliceOwned(allocator: std.mem.Allocator, values: []const []const u8) void {
+    for (values) |value| allocator.free(value);
+    allocator.free(values);
+}
+
+fn resolveSkillEntryPath(allocator: std.mem.Allocator, root_path: []const u8, entry_path: []const u8) ![]u8 {
+    if (entry_path.len == 0) return allocator.dupe(u8, root_path);
+    if (!tools_mod.path_security.isPathSafe(entry_path)) return error.SkillEntryNotFound;
+
+    const joined = try std.fs.path.join(allocator, &.{ root_path, entry_path });
+    defer allocator.free(joined);
+
+    const resolved = std.fs.cwd().realpathAlloc(allocator, joined) catch |err| switch (err) {
+        error.FileNotFound => return error.SkillEntryNotFound,
+        else => return err,
+    };
+    errdefer allocator.free(resolved);
+    if (!pathWithinRoot(resolved, root_path)) return error.SkillEntryNotFound;
+    return resolved;
+}
+
+fn loadVisibleLocalSkills(allocator: std.mem.Allocator, workspace_dir: []const u8) ![]skills_mod.Skill {
+    const community_base: ?[]u8 = config_paths_mod.defaultConfigDir(allocator) catch null;
+    defer if (community_base) |value| allocator.free(value);
+
+    return if (community_base) |base|
+        skills_mod.listSkillsMerged(allocator, base, workspace_dir, null) catch try allocator.alloc(skills_mod.Skill, 0)
+    else
+        skills_mod.listSkills(allocator, workspace_dir, null) catch try allocator.alloc(skills_mod.Skill, 0);
+}
+
+fn findVisibleLocalSkillIndex(skills: []skills_mod.Skill, skill_id: []const u8) ?usize {
+    for (skills, 0..) |skill, index| {
+        if (std.mem.eql(u8, skill.name, skill_id)) return index;
+    }
+    return null;
+}
+
+fn buildSkillErrorDetails(
+    allocator: std.mem.Allocator,
+    skill_id: []const u8,
+    entry_path: ?[]const u8,
+) ![]u8 {
+    var buffer: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buffer.deinit(allocator);
+    const writer = buffer.writer(allocator);
+
+    try writer.print("{{\"skill_id\":{f}", .{std.json.fmt(skill_id, .{})});
+    if (entry_path) |value| {
+        try writer.print(",\"entry_path\":{f}", .{std.json.fmt(value, .{})});
+    }
+    try writer.writeAll("}");
+    return buffer.toOwnedSlice(allocator);
+}
+
+fn buildSkillProtocolError(
+    allocator: std.mem.Allocator,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    fallback_agent_id: []const u8,
+    code: []const u8,
+    message: []const u8,
+    skill_id: []const u8,
+    entry_path: ?[]const u8,
+) !a2d_protocol_mod.ErrorContent {
+    var meta = try buildErrorMeta(allocator, envelope, fallback_agent_id);
+    errdefer meta.deinit(allocator);
+    const details = try buildSkillErrorDetails(allocator, skill_id, entry_path);
+    errdefer allocator.free(details);
+
+    return .{
+        .meta = .{
+            .id = meta.id,
+            .agent_id = meta.agent_id,
+            .lease_id = meta.lease_id,
+            .reply_to = meta.reply_to,
+            .causation_id = meta.causation_id,
+            .ts = meta.ts,
+            .attempt = meta.attempt,
+            .deadline_ms = meta.deadline_ms,
+        },
+        .code = code,
+        .message = message,
+        .retryable = false,
+        .related_id = envelope.id,
+        .details = details,
+    };
+}
+
+fn deinitSkillCatalogSkills(
+    allocator: std.mem.Allocator,
+    skills: []const a2d_protocol_mod.SkillCatalogSkill,
+) void {
+    for (skills) |skill| {
+        if (skill.invoke_name) |value| allocator.free(value);
+        freeStringSliceOwned(allocator, skill.guaranteed_entries);
+        freeStringSliceOwned(allocator, skill.optional_entry_roots);
+        if (skill.files_manifest_version) |value| allocator.free(value);
+    }
+    allocator.free(skills);
+}
+
+fn deinitSkillEntriesResultEntries(
+    allocator: std.mem.Allocator,
+    entries: []const a2d_protocol_mod.SkillEntriesResultEntry,
+) void {
+    for (entries) |entry| allocator.free(entry.entry_path);
+    allocator.free(entries);
+}
+
+fn extractDirectSkillInput(allocator: std.mem.Allocator, arguments_json: []const u8) ![]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments_json, .{}) catch {
+        return allocator.dupe(u8, arguments_json);
+    };
+    defer parsed.deinit();
+
+    const obj = switch (parsed.value) {
+        .object => |value| value,
+        else => return allocator.dupe(u8, arguments_json),
+    };
+    if (obj.get("input")) |value| {
+        if (value == .string) return allocator.dupe(u8, value.string);
+    }
+    if (obj.get("prompt")) |value| {
+        if (value == .string) return allocator.dupe(u8, value.string);
+    }
+    return allocator.dupe(u8, arguments_json);
+}
+
+fn buildDirectSkillPrompt(
+    allocator: std.mem.Allocator,
+    skill: skills_mod.Skill,
+    input: []const u8,
+) ![]u8 {
+    var buffer: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buffer.deinit(allocator);
+    const writer = buffer.writer(allocator);
+
+    try writer.print("[skill_name]\n{s}\n\n", .{skill.name});
+    if (skill.description.len > 0) {
+        try writer.print("[skill_summary]\n{s}\n\n", .{skill.description});
+    }
+    try writer.print("[skill_instructions]\n{s}\n\n", .{skill.instructions});
+    try writer.print("[skill_input]\n{s}", .{input});
+    return buffer.toOwnedSlice(allocator);
+}
+
+fn buildDirectSkillSessionRoomId(
+    allocator: std.mem.Allocator,
+    execution: *const a2d_entry_mod.ExecutionOutcome,
+    skill_id: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "skill-session:{s}:{s}",
+        .{
+            execution.execution_request.agent_id,
+            skill_id,
+        },
+    );
+}
+
 pub const DeviceRuntimeHost = struct {
     allocator: std.mem.Allocator,
     matrix_client: *client_mod.MatrixClient,
@@ -640,6 +1431,13 @@ pub const DeviceRuntimeHost = struct {
     }
 
     fn sendContextRequest(self: *DeviceRuntimeHost, sender_user_id: []const u8, sender_device_id: []const u8, reason: []const u8) !void {
+        const known_lease_id = try self.loadKnownLeaseIdForSender(
+            sender_user_id,
+            sender_device_id,
+            std.time.milliTimestamp(),
+        );
+        defer if (known_lease_id) |value| self.allocator.free(value);
+
         const txn_id = try self.nextTxnId("ctx-req");
         defer self.allocator.free(txn_id);
         const content_json = try a2d_protocol_mod.serializeContextRequest(self.allocator, .{
@@ -654,7 +1452,7 @@ pub const DeviceRuntimeHost = struct {
                 .deadline_ms = null,
             },
             .reason = reason,
-            .known_lease_id = null,
+            .known_lease_id = known_lease_id,
         });
         defer self.allocator.free(content_json);
 
@@ -674,6 +1472,27 @@ pub const DeviceRuntimeHost = struct {
         const messages_json = try buildTargetedMessagesJson(self.allocator, sender_user_id, sender_device_id, content_json);
         defer self.allocator.free(messages_json);
         try self.matrix_client.sendToDevice(events_mod.EVENT_A2D, txn_id, messages_json);
+    }
+
+    fn loadKnownLeaseIdForSender(
+        self: *DeviceRuntimeHost,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        now_ms: i64,
+    ) !?[]u8 {
+        var active_lease = try self.lease_store.loadActiveForSender(
+            self.allocator,
+            sender_user_id,
+            sender_device_id,
+            now_ms,
+        );
+        defer if (active_lease) |*value| value.deinit(self.allocator);
+
+        if (active_lease) |lease| {
+            if (lease.lease_id.len == 0) return null;
+            return try self.allocator.dupe(u8, lease.lease_id);
+        }
+        return null;
     }
 
     fn persistRoomPayload(self: *DeviceRuntimeHost, payload: *const a2d_protocol_mod.D2DPayload) !void {
@@ -776,31 +1595,31 @@ pub const DeviceRuntimeHost = struct {
     }
 
     fn buildLocalSkillEntries(self: *DeviceRuntimeHost) ![]tools_mod.unseal_skill_discovery.SkillCatalogEntry {
-        const community_base: ?[]u8 = config_paths_mod.defaultConfigDir(self.allocator) catch null;
-        defer if (community_base) |value| self.allocator.free(value);
-
-        const visible_skills = if (community_base) |base|
-            skills_mod.listSkillsMerged(self.allocator, base, self.workspace_dir, null) catch try self.allocator.alloc(skills_mod.Skill, 0)
-        else
-            skills_mod.listSkills(self.allocator, self.workspace_dir, null) catch try self.allocator.alloc(skills_mod.Skill, 0);
+        const visible_skills = try loadVisibleLocalSkills(self.allocator, self.workspace_dir);
         defer skills_mod.freeSkills(self.allocator, visible_skills);
 
         const entries = try self.allocator.alloc(tools_mod.unseal_skill_discovery.SkillCatalogEntry, visible_skills.len);
         var initialized: usize = 0;
         errdefer freeSkillEntriesPrefix(self.allocator, entries, initialized);
         for (visible_skills, 0..) |skill, index| {
+            const invoke_name = try buildDirectSkillInvokeName(self.allocator, skill.name);
+            errdefer self.allocator.free(invoke_name);
+            const files_manifest_version = try computeSkillFilesManifestVersion(self.allocator, skill.path);
+            errdefer self.allocator.free(files_manifest_version);
             entries[index] = try cloneSkillEntry(self.allocator, .{
                 .id = skill.name,
                 .name = skill.name,
                 .description = if (skill.description.len > 0) skill.description else null,
-                .direct_callable = false,
-                .requires_agent = true,
-                .invoke_via = "task.execute",
-                .invoke_name = null,
+                .direct_callable = true,
+                .requires_agent = false,
+                .invoke_via = "tool.execute",
+                .invoke_name = invoke_name,
                 .manifest_version = if (skill.version.len > 0) skill.version else null,
-                .files_manifest_version = null,
+                .files_manifest_version = files_manifest_version,
                 .file_hint = if (skill.path.len > 0) skill.path else null,
             });
+            self.allocator.free(invoke_name);
+            self.allocator.free(files_manifest_version);
             initialized += 1;
         }
         return entries;
@@ -832,7 +1651,20 @@ pub const DeviceRuntimeHost = struct {
         execution: *const a2d_entry_mod.ExecutionOutcome,
         tracker_agent_id: ?[]const u8,
         tracker_message_id: ?[]const u8,
+        request_json: []const u8,
     ) !void {
+        const task_id = execution.execution_request.payload.conversational_turn.task_id orelse tracker_message_id orelse "task";
+        const reply_target: reply_bridge_mod.ReplyTarget = .{
+            .user_id = execution.execution_request.sender_user_id,
+            .device_id = execution.execution_request.sender_device_id,
+        };
+        var bridge = reply_bridge_mod.ReplyBridge.init(
+            self.allocator,
+            @ptrCast(self),
+            sendReply,
+            persistRoomEvent,
+        );
+
         const agent_memory = self.agent_memory_cache.get(execution.execution_request.agent_id);
         const room_memory = if (execution.execution_request.room_id) |room_id| blk: {
             self.hydrateRoomWorkingMemory(room_id) catch |err| {
@@ -849,56 +1681,187 @@ pub const DeviceRuntimeHost = struct {
         );
         defer self.allocator.free(enriched_prompt);
 
+        var progress_meta = try buildReplyMeta(self.allocator, "task-progress", envelope, execution.execution_request.sender_user_id);
+        defer progress_meta.deinit(self.allocator);
+        const progress_content: a2d_protocol_mod.TaskProgressContent = .{
+            .meta = .{
+                .id = progress_meta.id,
+                .agent_id = progress_meta.agent_id,
+                .lease_id = progress_meta.lease_id,
+                .reply_to = progress_meta.reply_to,
+                .causation_id = progress_meta.causation_id,
+                .ts = progress_meta.ts,
+                .attempt = progress_meta.attempt,
+                .deadline_ms = progress_meta.deadline_ms,
+            },
+            .task_id = task_id,
+            .state = "running",
+            .percent = 50,
+            .message = "Running task on device runtime",
+            .structured_state = null,
+            .eta_ms = null,
+        };
+        try bridge.sendTaskProgress(reply_target, progress_content);
+
         var enriched = try self.cloneConversationRequestWithPrompt(execution, enriched_prompt);
         defer enriched.deinit(self.allocator);
 
-        var result = try self.executor.executeConversationTurn(enriched.runtime_spec, enriched.execution_request);
+        var result = self.executor.executeConversationTurn(enriched.runtime_spec, enriched.execution_request) catch |err| {
+            try sendTaskTerminalResult(
+                self,
+                envelope,
+                execution.execution_request.sender_user_id,
+                execution.execution_request.sender_device_id,
+                tracker_agent_id,
+                tracker_message_id,
+                request_json,
+                task_id,
+                .failed,
+                null,
+                "task_execution_failed",
+                @errorName(err),
+            );
+            return;
+        };
         defer result.deinit();
 
-        const task_id = execution.execution_request.payload.conversational_turn.task_id orelse tracker_message_id orelse "task";
-        const reply_target: reply_bridge_mod.ReplyTarget = .{
-            .user_id = execution.execution_request.sender_user_id,
-            .device_id = execution.execution_request.sender_device_id,
-        };
-        var bridge = reply_bridge_mod.ReplyBridge.init(
-            self.allocator,
-            @ptrCast(self),
-            sendReply,
-            persistRoomEvent,
+        try sendTaskTerminalResult(
+            self,
+            envelope,
+            execution.execution_request.sender_user_id,
+            execution.execution_request.sender_device_id,
+            tracker_agent_id,
+            tracker_message_id,
+            request_json,
+            task_id,
+            .completed,
+            result.assistant_output,
+            null,
+            null,
         );
-        var meta = try buildReplyMeta(self.allocator, "task-result", envelope, execution.execution_request.sender_user_id);
-        defer meta.deinit(self.allocator);
-        const reply_content: a2d_protocol_mod.TaskResultContent = .{
-            .meta = .{
-                .id = meta.id,
-                .agent_id = meta.agent_id,
-                .lease_id = meta.lease_id,
-                .reply_to = meta.reply_to,
-                .causation_id = meta.causation_id,
-                .ts = meta.ts,
-                .attempt = meta.attempt,
-                .deadline_ms = meta.deadline_ms,
-            },
-            .task_id = task_id,
-            .status = .completed,
-            .output_text = result.assistant_output,
-            .structured_output = null,
-            .error_code = null,
-            .error_message = null,
+    }
+
+    fn executeDirectLocalSkill(
+        self: *DeviceRuntimeHost,
+        envelope: *const a2d_protocol_mod.ParsedEnvelope,
+        execution: *const a2d_entry_mod.ExecutionOutcome,
+        tracker_agent_id: ?[]const u8,
+        tracker_message_id: ?[]const u8,
+        request_json: []const u8,
+        call_id: []const u8,
+        skill_id: []const u8,
+    ) !void {
+        const visible_skills = try loadVisibleLocalSkills(self.allocator, self.workspace_dir);
+        defer skills_mod.freeSkills(self.allocator, visible_skills);
+
+        const skill_index = findVisibleLocalSkillIndex(visible_skills, skill_id) orelse {
+            try sendToolTerminalResult(
+                self,
+                envelope,
+                execution.execution_request.sender_user_id,
+                execution.execution_request.sender_device_id,
+                tracker_agent_id,
+                tracker_message_id,
+                request_json,
+                call_id,
+                .failed,
+                null,
+                "skill_not_found",
+                "direct-callable local skill was not found",
+            );
+            return;
         };
-        try bridge.sendTaskResult(reply_target, reply_content);
-        if (tracker_agent_id) |agent_id| {
-            if (tracker_message_id) |message_id| {
-                const reply_json = try a2d_protocol_mod.serializeTaskResult(self.allocator, reply_content);
-                defer self.allocator.free(reply_json);
-                try self.message_tracker.recordTerminalReply(
-                    execution.execution_request.sender_user_id,
-                    execution.execution_request.sender_device_id,
-                    agent_id,
-                    message_id,
-                    reply_json,
-                );
-            }
+        const skill = visible_skills[skill_index];
+
+        const input = try extractDirectSkillInput(self.allocator, execution.execution_request.payload.tool_call.arguments_json);
+        defer self.allocator.free(input);
+
+        const base_prompt = try buildDirectSkillPrompt(self.allocator, skill, input);
+        defer self.allocator.free(base_prompt);
+
+        const agent_memory = self.agent_memory_cache.get(execution.execution_request.agent_id);
+        const room_memory = if (execution.execution_request.room_id) |room_id| blk: {
+            self.hydrateRoomWorkingMemory(room_id) catch |err| {
+                log.warn("unseal_runtime: room working memory hydrate failed for {s}: {}", .{ room_id, err });
+            };
+            break :blk self.room_memory_cache.get(room_id);
+        } else null;
+
+        const prompt = try buildMemoryAwarePrompt(self.allocator, base_prompt, agent_memory, room_memory);
+        defer self.allocator.free(prompt);
+
+        const room_scope = if (execution.execution_request.room_id) |room_id|
+            try self.allocator.dupe(u8, room_id)
+        else
+            try buildDirectSkillSessionRoomId(self.allocator, execution, skill_id);
+        defer self.allocator.free(room_scope);
+
+        var request = execution_request_mod.ExecutionRequest{
+            .sender_user_id = try self.allocator.dupe(u8, execution.execution_request.sender_user_id),
+            .sender_device_id = try self.allocator.dupe(u8, execution.execution_request.sender_device_id),
+            .agent_id = try self.allocator.dupe(u8, execution.execution_request.agent_id),
+            .mode = .conversational_turn,
+            .room_id = try self.allocator.dupe(u8, room_scope),
+            .thread_id = try dupeOptional(self.allocator, execution.execution_request.thread_id),
+            .payload = .{
+                .conversational_turn = .{
+                    .task_id = null,
+                    .prompt = try self.allocator.dupe(u8, prompt),
+                },
+            },
+        };
+        defer request.deinit(self.allocator);
+        try request.validate();
+
+        var result = self.executor.executeConversationTurn(execution.runtime_spec, request) catch |err| {
+            try sendToolTerminalResult(
+                self,
+                envelope,
+                execution.execution_request.sender_user_id,
+                execution.execution_request.sender_device_id,
+                tracker_agent_id,
+                tracker_message_id,
+                request_json,
+                call_id,
+                .failed,
+                null,
+                "skill_execution_failed",
+                @errorName(err),
+            );
+            return;
+        };
+        defer result.deinit();
+
+        try sendToolTerminalResult(
+            self,
+            envelope,
+            execution.execution_request.sender_user_id,
+            execution.execution_request.sender_device_id,
+            tracker_agent_id,
+            tracker_message_id,
+            request_json,
+            call_id,
+            .completed,
+            result.assistant_output,
+            null,
+            null,
+        );
+
+        if (execution.transport_context) |transport| {
+            const room_id = execution.execution_request.room_id orelse return;
+            var payload = a2d_protocol_mod.D2DPayload{
+                .room_id = try self.allocator.dupe(u8, room_id),
+                .event_type = try self.allocator.dupe(u8, transport.event_type),
+                .content_json = try self.allocator.dupe(u8, transport.content_json),
+            };
+            defer payload.deinit(self.allocator);
+            var bridge = reply_bridge_mod.ReplyBridge.init(
+                self.allocator,
+                @ptrCast(self),
+                sendReply,
+                persistRoomEvent,
+            );
+            try bridge.persistRoomPayload(&payload);
         }
     }
 
@@ -908,18 +1871,64 @@ pub const DeviceRuntimeHost = struct {
         execution: *const a2d_entry_mod.ExecutionOutcome,
         tracker_agent_id: ?[]const u8,
         tracker_message_id: ?[]const u8,
+        request_json: []const u8,
     ) !void {
-        const cloud_skills = try self.buildCloudSkillEntries(execution.execution_request.agent_id);
-        defer freeSkillEntries(self.allocator, cloud_skills);
-        const local_skills = try self.buildLocalSkillEntries();
-        defer freeSkillEntries(self.allocator, local_skills);
-
+        const call_id = execution.execution_request.payload.tool_call.call_id orelse execution.execution_request.payload.tool_call.tool_name;
+        if (std.mem.startsWith(u8, execution.execution_request.payload.tool_call.tool_name, "skill:")) {
+            try self.executeDirectLocalSkill(
+                envelope,
+                execution,
+                tracker_agent_id,
+                tracker_message_id,
+                request_json,
+                call_id,
+                execution.execution_request.payload.tool_call.tool_name["skill:".len..],
+            );
+            return;
+        }
         var bridge = reply_bridge_mod.ReplyBridge.init(
             self.allocator,
             @ptrCast(self),
             sendReply,
             persistRoomEvent,
         );
+        const cloud_skills = self.buildCloudSkillEntries(execution.execution_request.agent_id) catch |err| {
+            try sendToolTerminalResult(
+                self,
+                envelope,
+                execution.execution_request.sender_user_id,
+                execution.execution_request.sender_device_id,
+                tracker_agent_id,
+                tracker_message_id,
+                request_json,
+                call_id,
+                .failed,
+                null,
+                "tool_execution_failed",
+                @errorName(err),
+            );
+            return;
+        };
+        defer freeSkillEntries(self.allocator, cloud_skills);
+        const local_skills = self.buildLocalSkillEntries() catch |err| {
+            try sendToolTerminalResult(
+                self,
+                envelope,
+                execution.execution_request.sender_user_id,
+                execution.execution_request.sender_device_id,
+                tracker_agent_id,
+                tracker_message_id,
+                request_json,
+                call_id,
+                .failed,
+                null,
+                "tool_execution_failed",
+                @errorName(err),
+            );
+            return;
+        };
+        defer freeSkillEntries(self.allocator, local_skills);
+
         const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{
             .http_enabled = true,
             .http_allowed_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
@@ -940,48 +1949,38 @@ pub const DeviceRuntimeHost = struct {
         });
         defer tools_mod.deinitTools(self.allocator, tools);
 
-        var result = try self.executor.executeDelegatedTask(tools_mod, execution.runtime_spec, execution.execution_request, tools);
+        var result = self.executor.executeDelegatedTask(tools_mod, execution.runtime_spec, execution.execution_request, tools) catch |err| {
+            try sendToolTerminalResult(
+                self,
+                envelope,
+                execution.execution_request.sender_user_id,
+                execution.execution_request.sender_device_id,
+                tracker_agent_id,
+                tracker_message_id,
+                request_json,
+                call_id,
+                .failed,
+                null,
+                "tool_execution_failed",
+                @errorName(err),
+            );
+            return;
+        };
         defer result.deinit();
-
-        const call_id = execution.execution_request.payload.tool_call.call_id orelse execution.execution_request.payload.tool_call.tool_name;
-        const reply_target: reply_bridge_mod.ReplyTarget = .{
-            .user_id = execution.execution_request.sender_user_id,
-            .device_id = execution.execution_request.sender_device_id,
-        };
-        var meta = try buildReplyMeta(self.allocator, "tool-result", envelope, execution.execution_request.sender_user_id);
-        defer meta.deinit(self.allocator);
-        const reply_content: a2d_protocol_mod.ToolResultContent = .{
-            .meta = .{
-                .id = meta.id,
-                .agent_id = meta.agent_id,
-                .lease_id = meta.lease_id,
-                .reply_to = meta.reply_to,
-                .causation_id = meta.causation_id,
-                .ts = meta.ts,
-                .attempt = meta.attempt,
-                .deadline_ms = meta.deadline_ms,
-            },
-            .call_id = call_id,
-            .status = toToolResultStatus(result.success),
-            .output_text = if (result.success) result.output else null,
-            .structured_output = null,
-            .error_code = if (!result.success) "tool_execution_failed" else null,
-            .error_message = if (!result.success) result.output else null,
-        };
-        try bridge.sendToolResult(reply_target, reply_content);
-        if (tracker_agent_id) |agent_id| {
-            if (tracker_message_id) |message_id| {
-                const reply_json = try a2d_protocol_mod.serializeToolResult(self.allocator, reply_content);
-                defer self.allocator.free(reply_json);
-                try self.message_tracker.recordTerminalReply(
-                    execution.execution_request.sender_user_id,
-                    execution.execution_request.sender_device_id,
-                    agent_id,
-                    message_id,
-                    reply_json,
-                );
-            }
-        }
+        try sendToolTerminalResult(
+            self,
+            envelope,
+            execution.execution_request.sender_user_id,
+            execution.execution_request.sender_device_id,
+            tracker_agent_id,
+            tracker_message_id,
+            request_json,
+            call_id,
+            toToolResultStatus(result.success),
+            if (result.success) result.output else null,
+            if (!result.success) "tool_execution_failed" else null,
+            if (!result.success) result.output else null,
+        );
 
         if (execution.transport_context) |transport| {
             const room_id = execution.execution_request.room_id orelse return;
@@ -993,6 +1992,338 @@ pub const DeviceRuntimeHost = struct {
             defer payload.deinit(self.allocator);
             try bridge.persistRoomPayload(&payload);
         }
+    }
+
+    fn sendSkillProtocolError(
+        self: *DeviceRuntimeHost,
+        envelope: *const a2d_protocol_mod.ParsedEnvelope,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+        code: []const u8,
+        message: []const u8,
+        skill_id: []const u8,
+        entry_path: ?[]const u8,
+    ) !void {
+        var bridge = reply_bridge_mod.ReplyBridge.init(
+            self.allocator,
+            @ptrCast(self),
+            sendReply,
+            persistRoomEvent,
+        );
+        const error_content = try buildSkillProtocolError(
+            self.allocator,
+            envelope,
+            sender_user_id,
+            code,
+            message,
+            skill_id,
+            entry_path,
+        );
+        defer self.allocator.free(error_content.meta.id);
+        defer self.allocator.free(error_content.meta.agent_id);
+        defer if (error_content.meta.lease_id) |value| self.allocator.free(value);
+        defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+        defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
+        defer if (error_content.details) |value| self.allocator.free(value);
+
+        try bridge.sendError(.{
+            .user_id = sender_user_id,
+            .device_id = sender_device_id,
+        }, error_content);
+    }
+
+    fn handleSkillCatalog(
+        self: *DeviceRuntimeHost,
+        envelope: *const a2d_protocol_mod.ParsedEnvelope,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+    ) !void {
+        const request = try a2d_protocol_mod.parseSkillCatalogContent(self.allocator, envelope.inner_content_json);
+        const visible_skills = try loadVisibleLocalSkills(self.allocator, self.workspace_dir);
+        defer skills_mod.freeSkills(self.allocator, visible_skills);
+
+        const catalog_skills = try self.allocator.alloc(a2d_protocol_mod.SkillCatalogSkill, visible_skills.len);
+        errdefer deinitSkillCatalogSkills(self.allocator, catalog_skills);
+
+        for (visible_skills, 0..) |skill, index| {
+            const guaranteed_entries = try readSkillRootEntryNames(self.allocator, skill.path, &.{ "SKILL.md", "SKILL.toml", "skill.json" });
+            errdefer freeStringSliceOwned(self.allocator, guaranteed_entries);
+            const optional_entry_roots = if (request.include_optional_entries)
+                try readSkillRootDirectories(self.allocator, skill.path)
+            else
+                try self.allocator.alloc([]const u8, 0);
+            errdefer freeStringSliceOwned(self.allocator, optional_entry_roots);
+            const invoke_name = try buildDirectSkillInvokeName(self.allocator, skill.name);
+            errdefer self.allocator.free(invoke_name);
+            const files_manifest_version = try computeSkillFilesManifestVersion(self.allocator, skill.path);
+            errdefer self.allocator.free(files_manifest_version);
+
+            catalog_skills[index] = .{
+                .skill_id = skill.name,
+                .summary = if (skill.description.len > 0) skill.description else skill.name,
+                .execution_mode = .remote_skill,
+                .invoke_via = "tool.execute",
+                .invoke_name = invoke_name,
+                .guaranteed_entries = guaranteed_entries,
+                .optional_entry_roots = optional_entry_roots,
+                .manifest_version = if (skill.version.len > 0) skill.version else null,
+                .files_manifest_version = files_manifest_version,
+            };
+        }
+        defer deinitSkillCatalogSkills(self.allocator, catalog_skills);
+
+        var meta = try buildReplyMeta(self.allocator, "skill-catalog-result", envelope, sender_user_id);
+        defer meta.deinit(self.allocator);
+        const reply_json = try a2d_protocol_mod.serializeSkillCatalogResult(self.allocator, .{
+            .meta = .{
+                .id = meta.id,
+                .agent_id = meta.agent_id,
+                .lease_id = meta.lease_id,
+                .reply_to = meta.reply_to,
+                .causation_id = meta.causation_id,
+                .ts = meta.ts,
+                .attempt = meta.attempt,
+                .deadline_ms = meta.deadline_ms,
+            },
+            .catalog_version = null,
+            .skills = catalog_skills,
+        });
+        defer self.allocator.free(reply_json);
+        try self.sendToDevice(.{ .user_id = sender_user_id, .device_id = sender_device_id }, reply_json);
+    }
+
+    fn handleSkillEntries(
+        self: *DeviceRuntimeHost,
+        envelope: *const a2d_protocol_mod.ParsedEnvelope,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+    ) !void {
+        var request = try a2d_protocol_mod.parseSkillEntriesContent(self.allocator, envelope.inner_content_json);
+        defer request.deinit(self.allocator);
+
+        const visible_skills = try loadVisibleLocalSkills(self.allocator, self.workspace_dir);
+        defer skills_mod.freeSkills(self.allocator, visible_skills);
+        const skill_index = findVisibleLocalSkillIndex(visible_skills, request.skill_id) orelse {
+            try self.sendSkillProtocolError(
+                envelope,
+                sender_user_id,
+                sender_device_id,
+                "skill_not_found",
+                "skill was not found on this device runtime",
+                request.skill_id,
+                if (request.entry_path.len > 0) request.entry_path else null,
+            );
+            return;
+        };
+        const skill = visible_skills[skill_index];
+
+        const resolved_path = resolveSkillEntryPath(self.allocator, skill.path, request.entry_path) catch {
+            try self.sendSkillProtocolError(
+                envelope,
+                sender_user_id,
+                sender_device_id,
+                "skill_entry_not_found",
+                "skill entry was not found",
+                request.skill_id,
+                if (request.entry_path.len > 0) request.entry_path else null,
+            );
+            return;
+        };
+        defer self.allocator.free(resolved_path);
+
+        var dir = std.fs.openDirAbsolute(resolved_path, .{ .iterate = true }) catch {
+            try self.sendSkillProtocolError(
+                envelope,
+                sender_user_id,
+                sender_device_id,
+                "skill_entry_not_directory",
+                "skill entry is not a directory",
+                request.skill_id,
+                if (request.entry_path.len > 0) request.entry_path else null,
+            );
+            return;
+        };
+        dir.close();
+
+        const tree_entries = try listSortedDirectoryEntries(self.allocator, resolved_path);
+        defer deinitSkillTreeEntries(self.allocator, tree_entries);
+
+        const entries = try self.allocator.alloc(a2d_protocol_mod.SkillEntriesResultEntry, tree_entries.len);
+        errdefer deinitSkillEntriesResultEntries(self.allocator, entries);
+        for (tree_entries, 0..) |entry, index| {
+            entries[index] = .{
+                .entry_path = if (request.entry_path.len == 0)
+                    try self.allocator.dupe(u8, entry.name)
+                else
+                    try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ request.entry_path, entry.name }),
+                .entry_kind = switch (entry.kind) {
+                    .directory => .dir,
+                    else => .file,
+                },
+            };
+        }
+        defer deinitSkillEntriesResultEntries(self.allocator, entries);
+
+        const files_manifest_version = try computeSkillFilesManifestVersion(self.allocator, skill.path);
+        defer self.allocator.free(files_manifest_version);
+
+        var meta = try buildReplyMeta(self.allocator, "skill-entries-result", envelope, sender_user_id);
+        defer meta.deinit(self.allocator);
+        const reply_json = try a2d_protocol_mod.serializeSkillEntriesResult(self.allocator, .{
+            .meta = .{
+                .id = meta.id,
+                .agent_id = meta.agent_id,
+                .lease_id = meta.lease_id,
+                .reply_to = meta.reply_to,
+                .causation_id = meta.causation_id,
+                .ts = meta.ts,
+                .attempt = meta.attempt,
+                .deadline_ms = meta.deadline_ms,
+            },
+            .skill_id = request.skill_id,
+            .entry_path = request.entry_path,
+            .entries = entries,
+            .files_manifest_version = files_manifest_version,
+        });
+        defer self.allocator.free(reply_json);
+        try self.sendToDevice(.{ .user_id = sender_user_id, .device_id = sender_device_id }, reply_json);
+    }
+
+    fn handleSkillEntryStat(
+        self: *DeviceRuntimeHost,
+        envelope: *const a2d_protocol_mod.ParsedEnvelope,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+    ) !void {
+        var request = try a2d_protocol_mod.parseSkillEntryStatContent(self.allocator, envelope.inner_content_json);
+        defer request.deinit(self.allocator);
+
+        const visible_skills = try loadVisibleLocalSkills(self.allocator, self.workspace_dir);
+        defer skills_mod.freeSkills(self.allocator, visible_skills);
+        const skill_index = findVisibleLocalSkillIndex(visible_skills, request.skill_id) orelse {
+            try self.sendSkillProtocolError(envelope, sender_user_id, sender_device_id, "skill_not_found", "skill was not found on this device runtime", request.skill_id, if (request.entry_path.len > 0) request.entry_path else null);
+            return;
+        };
+        const skill = visible_skills[skill_index];
+
+        const resolved_path = resolveSkillEntryPath(self.allocator, skill.path, request.entry_path) catch {
+            try self.sendSkillProtocolError(envelope, sender_user_id, sender_device_id, "skill_entry_not_found", "skill entry was not found", request.skill_id, if (request.entry_path.len > 0) request.entry_path else null);
+            return;
+        };
+        defer self.allocator.free(resolved_path);
+
+        const stat = std.fs.cwd().statFile(resolved_path) catch |err| switch (err) {
+            error.IsDir => null,
+            else => {
+                try self.sendSkillProtocolError(envelope, sender_user_id, sender_device_id, "skill_entry_not_found", "skill entry was not found", request.skill_id, if (request.entry_path.len > 0) request.entry_path else null);
+                return;
+            },
+        };
+
+        const file_contents = if (stat) |value|
+            if (value.kind == .file) try std.fs.cwd().readFileAlloc(self.allocator, resolved_path, 1024 * 1024) else null
+        else
+            null;
+        defer if (file_contents) |value| self.allocator.free(value);
+        const etag = if (file_contents) |value| try hashBytesHex(self.allocator, value) else null;
+        defer if (etag) |value| self.allocator.free(value);
+        const files_manifest_version = try computeSkillFilesManifestVersion(self.allocator, skill.path);
+        defer self.allocator.free(files_manifest_version);
+
+        var meta = try buildReplyMeta(self.allocator, "skill-entry-stat-result", envelope, sender_user_id);
+        defer meta.deinit(self.allocator);
+        const reply_json = try a2d_protocol_mod.serializeSkillEntryStatResult(self.allocator, .{
+            .meta = .{
+                .id = meta.id,
+                .agent_id = meta.agent_id,
+                .lease_id = meta.lease_id,
+                .reply_to = meta.reply_to,
+                .causation_id = meta.causation_id,
+                .ts = meta.ts,
+                .attempt = meta.attempt,
+                .deadline_ms = meta.deadline_ms,
+            },
+            .skill_id = request.skill_id,
+            .entry_path = request.entry_path,
+            .entry_kind = if (stat == null or stat.?.kind == .directory) .dir else .file,
+            .content_type = if (stat != null and stat.?.kind == .file) guessSkillContentType(request.entry_path) else null,
+            .content_encoding = null,
+            .size_bytes = if (stat != null and stat.?.kind == .file) @intCast(stat.?.size) else null,
+            .etag = etag,
+            .files_manifest_version = files_manifest_version,
+        });
+        defer self.allocator.free(reply_json);
+        try self.sendToDevice(.{ .user_id = sender_user_id, .device_id = sender_device_id }, reply_json);
+    }
+
+    fn handleSkillEntryRead(
+        self: *DeviceRuntimeHost,
+        envelope: *const a2d_protocol_mod.ParsedEnvelope,
+        sender_user_id: []const u8,
+        sender_device_id: []const u8,
+    ) !void {
+        var request = try a2d_protocol_mod.parseSkillEntryReadContent(self.allocator, envelope.inner_content_json);
+        defer request.deinit(self.allocator);
+
+        const visible_skills = try loadVisibleLocalSkills(self.allocator, self.workspace_dir);
+        defer skills_mod.freeSkills(self.allocator, visible_skills);
+        const skill_index = findVisibleLocalSkillIndex(visible_skills, request.skill_id) orelse {
+            try self.sendSkillProtocolError(envelope, sender_user_id, sender_device_id, "skill_not_found", "skill was not found on this device runtime", request.skill_id, if (request.entry_path.len > 0) request.entry_path else null);
+            return;
+        };
+        const skill = visible_skills[skill_index];
+
+        const resolved_path = resolveSkillEntryPath(self.allocator, skill.path, request.entry_path) catch {
+            try self.sendSkillProtocolError(envelope, sender_user_id, sender_device_id, "skill_entry_not_found", "skill entry was not found", request.skill_id, if (request.entry_path.len > 0) request.entry_path else null);
+            return;
+        };
+        defer self.allocator.free(resolved_path);
+
+        const stat = std.fs.cwd().statFile(resolved_path) catch |err| switch (err) {
+            error.IsDir => {
+                try self.sendSkillProtocolError(envelope, sender_user_id, sender_device_id, "skill_entry_not_file", "skill entry is not a file", request.skill_id, if (request.entry_path.len > 0) request.entry_path else null);
+                return;
+            },
+            else => {
+                try self.sendSkillProtocolError(envelope, sender_user_id, sender_device_id, "skill_entry_not_found", "skill entry was not found", request.skill_id, if (request.entry_path.len > 0) request.entry_path else null);
+                return;
+            },
+        };
+        if (stat.kind != .file) {
+            try self.sendSkillProtocolError(envelope, sender_user_id, sender_device_id, "skill_entry_not_file", "skill entry is not a file", request.skill_id, if (request.entry_path.len > 0) request.entry_path else null);
+            return;
+        }
+
+        const content = try std.fs.cwd().readFileAlloc(self.allocator, resolved_path, 1024 * 1024);
+        defer self.allocator.free(content);
+        const etag = try hashBytesHex(self.allocator, content);
+        defer self.allocator.free(etag);
+        const files_manifest_version = try computeSkillFilesManifestVersion(self.allocator, skill.path);
+        defer self.allocator.free(files_manifest_version);
+
+        var meta = try buildReplyMeta(self.allocator, "skill-entry-read-result", envelope, sender_user_id);
+        defer meta.deinit(self.allocator);
+        const reply_json = try a2d_protocol_mod.serializeSkillEntryReadResult(self.allocator, .{
+            .meta = .{
+                .id = meta.id,
+                .agent_id = meta.agent_id,
+                .lease_id = meta.lease_id,
+                .reply_to = meta.reply_to,
+                .causation_id = meta.causation_id,
+                .ts = meta.ts,
+                .attempt = meta.attempt,
+                .deadline_ms = meta.deadline_ms,
+            },
+            .skill_id = request.skill_id,
+            .entry_path = request.entry_path,
+            .content_type = guessSkillContentType(request.entry_path),
+            .content_encoding = null,
+            .content = content,
+            .etag = etag,
+            .files_manifest_version = files_manifest_version,
+        });
+        defer self.allocator.free(reply_json);
+        try self.sendToDevice(.{ .user_id = sender_user_id, .device_id = sender_device_id }, reply_json);
     }
 
     fn handleCapabilityList(
@@ -1190,7 +2521,7 @@ pub const DeviceRuntimeHost = struct {
             .message = "requested capability is not available on this device",
             .retryable = false,
             .related_id = envelope.id,
-            .details_json = null,
+            .details = null,
         };
         try bridge.sendError(.{
             .user_id = sender_user_id,
@@ -1231,6 +2562,7 @@ pub const DeviceRuntimeHost = struct {
         envelope: *const a2d_protocol_mod.ParsedEnvelope,
         sender_user_id: []const u8,
         sender_device_id: []const u8,
+        request_json: []const u8,
     ) !void {
         const agent_id = envelope.agent_id orelse sender_user_id;
         const message_id = envelope.id orelse return;
@@ -1305,6 +2637,7 @@ pub const DeviceRuntimeHost = struct {
             sender_device_id,
             agent_id,
             message_id,
+            request_json,
             accepted_json,
         );
     }
@@ -1330,9 +2663,9 @@ pub const DeviceRuntimeHost = struct {
                 const error_content = try buildUnsupportedInboundMessageErrorFromHeader(self.allocator, &header, sender_user_id);
                 defer self.allocator.free(error_content.meta.id);
                 defer self.allocator.free(error_content.meta.agent_id);
-                if (error_content.meta.lease_id) |value| self.allocator.free(value);
-                if (error_content.meta.reply_to) |value| self.allocator.free(value);
-                if (error_content.meta.causation_id) |value| self.allocator.free(value);
+                defer if (error_content.meta.lease_id) |value| self.allocator.free(value);
+                defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+                defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
                 defer self.allocator.free(error_content.message);
                 try bridge.sendError(.{
                     .user_id = sender_user_id,
@@ -1345,26 +2678,20 @@ pub const DeviceRuntimeHost = struct {
         defer envelope.deinit(self.allocator);
 
         switch (envelope.msgtype) {
-            .capability_list => {
-                try self.handleCapabilityList(&envelope, sender_user_id, sender_device_id);
-                return;
-            },
-            .capability_describe => {
-                try self.handleCapabilityDescribe(&envelope, sender_user_id, sender_device_id);
-                return;
-            },
-            .context_invalidate => {
-                try self.handleContextInvalidate(&envelope, sender_user_id, sender_device_id, now_ms);
-                return;
-            },
             .context_request,
             .task_accepted,
             .task_progress,
             .task_result,
             .tool_accepted,
+            .tool_progress,
+            .tool_output,
             .tool_result,
             .capability_list_result,
             .capability_describe_result,
+            .skill_catalog_result,
+            .skill_entries_result,
+            .skill_entry_stat_result,
+            .skill_entry_read_result,
             .@"error",
             .task_forward,
             => {
@@ -1378,10 +2705,16 @@ pub const DeviceRuntimeHost = struct {
                     .context_request => "context.request",
                     .task_accepted => "task.accepted",
                     .tool_accepted => "tool.accepted",
+                    .tool_progress => "tool.progress",
+                    .tool_output => "tool.output",
                     .task_result => "task.result",
                     .tool_result => "tool.result",
                     .capability_list_result => "capability.list.result",
                     .capability_describe_result => "capability.describe.result",
+                    .skill_catalog_result => "skill.catalog.result",
+                    .skill_entries_result => "skill.entries.result",
+                    .skill_entry_stat_result => "skill.entry.stat.result",
+                    .skill_entry_read_result => "skill.entry.read.result",
                     .@"error" => "error",
                     .task_forward => "task.forward",
                     .task_progress => "task.progress",
@@ -1390,36 +2723,9 @@ pub const DeviceRuntimeHost = struct {
                 const error_content = try buildUnsupportedInboundMessageError(self.allocator, &envelope, sender_user_id, unsupported_msgtype);
                 defer self.allocator.free(error_content.meta.id);
                 defer self.allocator.free(error_content.meta.agent_id);
-                if (error_content.meta.lease_id) |value| self.allocator.free(value);
-                if (error_content.meta.reply_to) |value| self.allocator.free(value);
-                if (error_content.meta.causation_id) |value| self.allocator.free(value);
-                defer self.allocator.free(error_content.message);
-                try bridge.sendError(.{
-                    .user_id = sender_user_id,
-                    .device_id = sender_device_id,
-                }, error_content);
-                return;
-            },
-            .task_cancel, .tool_cancel, .tool_progress, .tool_output => {
-                var bridge = reply_bridge_mod.ReplyBridge.init(
-                    self.allocator,
-                    @ptrCast(self),
-                    sendReply,
-                    persistRoomEvent,
-                );
-                const unsupported_msgtype = switch (envelope.msgtype) {
-                    .task_cancel => "task.cancel",
-                    .tool_cancel => "tool.cancel",
-                    .tool_progress => "tool.progress",
-                    .tool_output => "tool.output",
-                    else => unreachable,
-                };
-                const error_content = try buildUnsupportedControlMessageError(self.allocator, &envelope, sender_user_id, unsupported_msgtype);
-                defer self.allocator.free(error_content.meta.id);
-                defer self.allocator.free(error_content.meta.agent_id);
-                if (error_content.meta.lease_id) |value| self.allocator.free(value);
-                if (error_content.meta.reply_to) |value| self.allocator.free(value);
-                if (error_content.meta.causation_id) |value| self.allocator.free(value);
+                defer if (error_content.meta.lease_id) |value| self.allocator.free(value);
+                defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+                defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
                 defer self.allocator.free(error_content.message);
                 try bridge.sendError(.{
                     .user_id = sender_user_id,
@@ -1431,27 +2737,73 @@ pub const DeviceRuntimeHost = struct {
         }
 
         switch (envelope.msgtype) {
-            .task_execute, .tool_execute => {
+            .capability_list, .capability_describe => {
+                if (try handleLeaseBoundCapabilityRequest(self, &envelope, sender_user_id, sender_device_id, now_ms)) return;
+            },
+            else => {},
+        }
+
+        switch (envelope.msgtype) {
+            .capability_list => {
+                try self.handleCapabilityList(&envelope, sender_user_id, sender_device_id);
+                return;
+            },
+            .capability_describe => {
+                try self.handleCapabilityDescribe(&envelope, sender_user_id, sender_device_id);
+                return;
+            },
+            .skill_catalog => {
+                try self.handleSkillCatalog(&envelope, sender_user_id, sender_device_id);
+                return;
+            },
+            .skill_entries => {
+                try self.handleSkillEntries(&envelope, sender_user_id, sender_device_id);
+                return;
+            },
+            .skill_entry_stat => {
+                try self.handleSkillEntryStat(&envelope, sender_user_id, sender_device_id);
+                return;
+            },
+            .skill_entry_read => {
+                try self.handleSkillEntryRead(&envelope, sender_user_id, sender_device_id);
+                return;
+            },
+            .context_invalidate => {
+                try self.handleContextInvalidate(&envelope, sender_user_id, sender_device_id, now_ms);
+                return;
+            },
+            else => {},
+        }
+
+        switch (envelope.msgtype) {
+            .task_execute, .tool_execute, .task_cancel, .tool_cancel => {
                 const tracker_agent_id = envelope.agent_id orelse sender_user_id;
                 const tracker_message_id = envelope.id;
-                var accepted_tracker_agent_id: ?[]const u8 = null;
-                var accepted_tracker_message_id: ?[]const u8 = null;
-                errdefer if (accepted_tracker_agent_id) |agent_id| {
-                    if (accepted_tracker_message_id) |message_id| {
-                        self.message_tracker.clearAccepted(sender_user_id, sender_device_id, agent_id, message_id);
-                    }
-                };
                 if (tracker_message_id) |message_id| {
-                    if (self.message_tracker.lookup(sender_user_id, sender_device_id, tracker_agent_id, message_id)) |replay| {
-                        switch (replay.state) {
-                            .terminal_reply, .accepted => {
-                                try self.sendToDevice(.{
-                                    .user_id = sender_user_id,
-                                    .device_id = sender_device_id,
-                                }, replay.message_json.?);
-                            },
-                        }
-                        return;
+                    switch (try self.message_tracker.resolve(sender_user_id, sender_device_id, tracker_agent_id, message_id, content_json)) {
+                        .missing => {},
+                        .replay => |replay| {
+                            try self.sendToDevice(.{
+                                .user_id = sender_user_id,
+                                .device_id = sender_device_id,
+                            }, replay.message_json.?);
+                            return;
+                        },
+                        .conflict => |conflict| {
+                            const reply_json = try buildIdempotencyConflictErrorJson(
+                                self.allocator,
+                                &envelope,
+                                sender_user_id,
+                                conflict.stored_payload_hash,
+                                content_json,
+                            );
+                            defer self.allocator.free(reply_json);
+                            try self.sendToDevice(.{
+                                .user_id = sender_user_id,
+                                .device_id = sender_device_id,
+                            }, reply_json);
+                            return;
+                        },
                     }
                 }
 
@@ -1475,10 +2827,10 @@ pub const DeviceRuntimeHost = struct {
                             const error_content = try buildLeaseMismatchError(self.allocator, &envelope, sender_user_id, lease.lease_id);
                             defer self.allocator.free(error_content.meta.id);
                             defer self.allocator.free(error_content.meta.agent_id);
-                            if (error_content.meta.lease_id) |value| self.allocator.free(value);
-                            if (error_content.meta.reply_to) |value| self.allocator.free(value);
-                            if (error_content.meta.causation_id) |value| self.allocator.free(value);
-                            self.allocator.free(error_content.details_json.?);
+                            defer if (error_content.meta.lease_id) |value| self.allocator.free(value);
+                            defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+                            defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
+                            defer if (error_content.details) |value| self.allocator.free(value);
 
                             const reply_json = try a2d_protocol_mod.serializeError(self.allocator, error_content);
                             defer self.allocator.free(reply_json);
@@ -1492,24 +2844,33 @@ pub const DeviceRuntimeHost = struct {
                                     sender_device_id,
                                     tracker_agent_id,
                                     message_id,
+                                    content_json,
                                     reply_json,
                                 );
                             }
+                            sendContextRefreshAfterLeaseError(self, sender_user_id, sender_device_id);
                             return;
                         }
                     }
 
-                    try self.sendAcceptedReply(&envelope, sender_user_id, sender_device_id);
-                    if (tracker_message_id) |message_id| {
-                        accepted_tracker_agent_id = tracker_agent_id;
-                        accepted_tracker_message_id = message_id;
-                    }
                 }
             },
             else => {},
         }
 
-        var outcome = try self.entry.handle(
+        switch (envelope.msgtype) {
+            .task_cancel => {
+                try sendTaskCancelReply(self, &envelope, sender_user_id, sender_device_id, content_json);
+                return;
+            },
+            .tool_cancel => {
+                try sendToolCancelReply(self, &envelope, sender_user_id, sender_device_id, content_json);
+                return;
+            },
+            else => {},
+        }
+
+        var outcome = self.entry.handle(
             self.allocator,
             .{
                 .sender_user_id = sender_user_id,
@@ -1517,7 +2878,41 @@ pub const DeviceRuntimeHost = struct {
             },
             content_json,
             now_ms,
-        );
+        ) catch |err| {
+            if (!isInvalidPayloadError(err)) return err;
+
+            var bridge = reply_bridge_mod.ReplyBridge.init(
+                self.allocator,
+                @ptrCast(self),
+                sendReply,
+                persistRoomEvent,
+            );
+            const error_content = try buildInvalidPayloadError(self.allocator, &envelope, sender_user_id, err);
+            defer self.allocator.free(error_content.meta.id);
+            defer self.allocator.free(error_content.meta.agent_id);
+            defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+            defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
+            defer self.allocator.free(error_content.message);
+            defer if (error_content.details) |value| self.allocator.free(value);
+
+            const reply_json = try a2d_protocol_mod.serializeError(self.allocator, error_content);
+            defer self.allocator.free(reply_json);
+            try bridge.sendError(.{
+                .user_id = sender_user_id,
+                .device_id = sender_device_id,
+            }, error_content);
+            if (envelope.id) |message_id| {
+                try self.message_tracker.recordTerminalReply(
+                    sender_user_id,
+                    sender_device_id,
+                    envelope.agent_id orelse sender_user_id,
+                    message_id,
+                    content_json,
+                    reply_json,
+                );
+            }
+            return;
+        };
         defer outcome.deinit(self.allocator);
 
         switch (outcome) {
@@ -1541,9 +2936,25 @@ pub const DeviceRuntimeHost = struct {
             .context_request_needed => |value| {
                 try self.sendContextRequest(value.sender_user_id, value.sender_device_id, value.reason);
             },
-            .execution_ready => |execution| switch (execution.execution_request.mode) {
-                .conversational_turn => try self.executeTask(&envelope, &execution, envelope.agent_id, envelope.id),
-                .tool_call => try self.executeTool(&envelope, &execution, envelope.agent_id, envelope.id),
+            .execution_ready => |execution| {
+                var accepted_tracker_agent_id: ?[]const u8 = null;
+                var accepted_tracker_message_id: ?[]const u8 = null;
+                errdefer if (accepted_tracker_agent_id) |agent_id| {
+                    if (accepted_tracker_message_id) |message_id| {
+                        self.message_tracker.clearAccepted(sender_user_id, sender_device_id, agent_id, message_id);
+                    }
+                };
+
+                try self.sendAcceptedReply(&envelope, sender_user_id, sender_device_id, content_json);
+                if (envelope.id) |message_id| {
+                    accepted_tracker_agent_id = envelope.agent_id orelse sender_user_id;
+                    accepted_tracker_message_id = message_id;
+                }
+
+                switch (execution.execution_request.mode) {
+                    .conversational_turn => try self.executeTask(&envelope, &execution, envelope.agent_id, envelope.id, content_json),
+                    .tool_call => try self.executeTool(&envelope, &execution, envelope.agent_id, envelope.id, content_json),
+                }
             },
         }
     }
@@ -1677,7 +3088,7 @@ const DeviceHostFixture = struct {
     fn installLease(self: *DeviceHostFixture, lease_id: []const u8) !void {
         const context_assign_json = try std.fmt.allocPrint(
             self.allocator,
-            "{{\"v\":1,\"msgtype\":\"context.assign\",\"id\":\"assign-1\",\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":1,\"attempt\":1,\"content\":{{\"agent\":{{\"id\":\"agent-a\",\"apiKey\":\"sk-test\",\"baseUrl\":\"https://api.example.com\",\"provider\":\"openai\",\"model\":\"gpt-4.1\"}},\"soul\":\"Be helpful.\",\"expires_at\":\"2026-04-07T12:30:00Z\"}}}}",
+            "{{\"v\":1,\"msgtype\":\"context.assign\",\"id\":\"assign-1\",\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":1,\"attempt\":1,\"content\":{{\"agent\":{{\"id\":\"agent-a\",\"apiKey\":\"sk-test\",\"baseUrl\":\"https://api.example.com\",\"provider\":\"openai\",\"model\":\"gpt-4.1\"}},\"soul\":\"Be helpful.\",\"expires_at\":4102444800000}}}}",
             .{std.json.fmt(lease_id, .{})},
         );
         defer self.allocator.free(context_assign_json);
@@ -1699,7 +3110,10 @@ const DeviceHostFixture = struct {
         defer self.allocator.free(task_execute_json);
         try self.host.handleVerifiedA2D("@alice:example.com", "device-a", task_execute_json, 1_700_000_000_001);
 
-        const body = self.state.send_to_device_request.body orelse return error.MissingSendBody;
+        const body = if (self.state.send_to_device_history.items.len > 0)
+            self.state.send_to_device_history.items[0]
+        else
+            self.state.send_to_device_request.body orelse return error.MissingSendBody;
         const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, body, .{});
         defer parsed.deinit();
         const root = parsed.value.object;
@@ -1756,26 +3170,50 @@ const DeviceHostFixture = struct {
     }
 
     fn handleCapabilityList(self: *DeviceHostFixture) !void {
+        try self.handleCapabilityListWithLease(null);
+    }
+
+    fn handleCapabilityListWithLease(self: *DeviceHostFixture, lease_id: ?[]const u8) !void {
         self.state.send_to_device_request.deinit();
         self.state.send_to_device_count = 0;
         self.state.clearSendToDeviceHistory();
 
-        const capability_list_json =
-            \\{"v":1,"msgtype":"capability.list","id":"req-cap-list","agent_id":"agent-a","ts":2,"attempt":1,"content":{"include_tools":true}}
-        ;
+        const capability_list_json = if (lease_id) |value|
+            try std.fmt.allocPrint(
+                self.allocator,
+                "{{\"v\":1,\"msgtype\":\"capability.list\",\"id\":\"req-cap-list\",\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"include_tools\":true}}}}",
+                .{std.json.fmt(value, .{})},
+            )
+        else
+            try self.allocator.dupe(
+                u8,
+                \\{"v":1,"msgtype":"capability.list","id":"req-cap-list","agent_id":"agent-a","ts":2,"attempt":1,"content":{"include_tools":true}}
+            );
+        defer self.allocator.free(capability_list_json);
         try self.host.handleVerifiedA2D("@alice:example.com", "device-a", capability_list_json, 1_700_000_000_001);
     }
 
     fn handleCapabilityDescribe(self: *DeviceHostFixture, name: []const u8) !void {
+        try self.handleCapabilityDescribeWithLease(name, null);
+    }
+
+    fn handleCapabilityDescribeWithLease(self: *DeviceHostFixture, name: []const u8, lease_id: ?[]const u8) !void {
         self.state.send_to_device_request.deinit();
         self.state.send_to_device_count = 0;
         self.state.clearSendToDeviceHistory();
 
-        const capability_describe_json = try std.fmt.allocPrint(
-            self.allocator,
-            "{{\"v\":1,\"msgtype\":\"capability.describe\",\"id\":\"req-cap-desc\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{{\"name\":{f}}}}}",
-            .{std.json.fmt(name, .{})},
-        );
+        const capability_describe_json = if (lease_id) |value|
+            try std.fmt.allocPrint(
+                self.allocator,
+                "{{\"v\":1,\"msgtype\":\"capability.describe\",\"id\":\"req-cap-desc\",\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"name\":{f}}}}}",
+                .{ std.json.fmt(value, .{}), std.json.fmt(name, .{}) },
+            )
+        else
+            try std.fmt.allocPrint(
+                self.allocator,
+                "{{\"v\":1,\"msgtype\":\"capability.describe\",\"id\":\"req-cap-desc\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{{\"name\":{f}}}}}",
+                .{std.json.fmt(name, .{})},
+            );
         defer self.allocator.free(capability_describe_json);
         try self.host.handleVerifiedA2D("@alice:example.com", "device-a", capability_describe_json, 1_700_000_000_001);
     }
@@ -1800,6 +3238,66 @@ const DeviceHostFixture = struct {
             "{{\"v\":1,\"msgtype\":{f},\"id\":{f},\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{{}}}}",
             .{ std.json.fmt(msgtype, .{}), std.json.fmt(request_id, .{}) },
         );
+        defer self.allocator.free(message_json);
+        try self.host.handleVerifiedA2D("@alice:example.com", "device-a", message_json, 1_700_000_000_001);
+    }
+
+    fn handleTaskCancel(self: *DeviceHostFixture, request_id: []const u8, task_id: []const u8) !void {
+        try self.handleTaskCancelWithLease(request_id, null, task_id);
+    }
+
+    fn handleTaskCancelWithLease(
+        self: *DeviceHostFixture,
+        request_id: []const u8,
+        lease_id: ?[]const u8,
+        task_id: []const u8,
+    ) !void {
+        self.state.send_to_device_request.deinit();
+        self.state.send_to_device_count = 0;
+        self.state.clearSendToDeviceHistory();
+
+        const message_json = if (lease_id) |value|
+            try std.fmt.allocPrint(
+                self.allocator,
+                "{{\"v\":1,\"msgtype\":\"task.cancel\",\"id\":{f},\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"task_id\":{f},\"reason\":\"superseded\"}}}}",
+                .{ std.json.fmt(request_id, .{}), std.json.fmt(value, .{}), std.json.fmt(task_id, .{}) },
+            )
+        else
+            try std.fmt.allocPrint(
+                self.allocator,
+                "{{\"v\":1,\"msgtype\":\"task.cancel\",\"id\":{f},\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{{\"task_id\":{f},\"reason\":\"superseded\"}}}}",
+                .{ std.json.fmt(request_id, .{}), std.json.fmt(task_id, .{}) },
+            );
+        defer self.allocator.free(message_json);
+        try self.host.handleVerifiedA2D("@alice:example.com", "device-a", message_json, 1_700_000_000_001);
+    }
+
+    fn handleToolCancel(self: *DeviceHostFixture, request_id: []const u8, call_id: []const u8) !void {
+        try self.handleToolCancelWithLease(request_id, null, call_id);
+    }
+
+    fn handleToolCancelWithLease(
+        self: *DeviceHostFixture,
+        request_id: []const u8,
+        lease_id: ?[]const u8,
+        call_id: []const u8,
+    ) !void {
+        self.state.send_to_device_request.deinit();
+        self.state.send_to_device_count = 0;
+        self.state.clearSendToDeviceHistory();
+
+        const message_json = if (lease_id) |value|
+            try std.fmt.allocPrint(
+                self.allocator,
+                "{{\"v\":1,\"msgtype\":\"tool.cancel\",\"id\":{f},\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"call_id\":{f},\"reason\":\"user_cancelled\"}}}}",
+                .{ std.json.fmt(request_id, .{}), std.json.fmt(value, .{}), std.json.fmt(call_id, .{}) },
+            )
+        else
+            try std.fmt.allocPrint(
+                self.allocator,
+                "{{\"v\":1,\"msgtype\":\"tool.cancel\",\"id\":{f},\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{{\"call_id\":{f},\"reason\":\"user_cancelled\"}}}}",
+                .{ std.json.fmt(request_id, .{}), std.json.fmt(call_id, .{}) },
+            );
         defer self.allocator.free(message_json);
         try self.host.handleVerifiedA2D("@alice:example.com", "device-a", message_json, 1_700_000_000_001);
     }
@@ -1833,6 +3331,13 @@ const DeviceHostFixture = struct {
 
     fn assertLatestProtocolError(self: *DeviceHostFixture, expected_code: []const u8, expected_message: []const u8) !void {
         try self.assertUnsupportedControlMessageError(expected_code, expected_message);
+    }
+
+    fn assertLatestTerminalReply(self: *DeviceHostFixture, expected_msgtype: []const u8, expected_fragment: []const u8) !void {
+        try testing.expectEqual(@as(usize, 1), self.state.send_to_device_history.items.len);
+        const latest = self.state.send_to_device_history.items[0];
+        try testing.expect(std.mem.indexOf(u8, latest, expected_msgtype) != null);
+        try testing.expect(std.mem.indexOf(u8, latest, expected_fragment) != null);
     }
 
     fn activeLeaseCount(self: *DeviceHostFixture) !usize {
@@ -1966,10 +3471,40 @@ fn makeHost(
     return try DeviceRuntimeHost.init(allocator, matrix_client, null, "@local:example.com", lease_dir, workspace_dir);
 }
 
+fn expectLeaseMismatchDetails(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    expected_lease_id: []const u8,
+    received_lease_id: []const u8,
+) !void {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    const messages = root.get("messages").?.object;
+    var user_it = messages.iterator();
+    const user_entry = user_it.next() orelse return error.MissingUserEntry;
+    const devices = user_entry.value_ptr.object;
+    var device_it = devices.iterator();
+    const device_entry = device_it.next() orelse return error.MissingDeviceEntry;
+    const payload = device_entry.value_ptr.object;
+    const content = payload.get("content").?.object;
+
+    try std.testing.expectEqualStrings("error", payload.get("msgtype").?.string);
+    try std.testing.expectEqualStrings("lease_mismatch", content.get("code").?.string);
+    try std.testing.expect(content.get("details_json") == null);
+    const details = content.get("details").?.object;
+    try std.testing.expectEqualStrings(expected_lease_id, details.get("expected_lease_id").?.string);
+    try std.testing.expectEqualStrings(received_lease_id, details.get("received_lease_id").?.string);
+}
+
 fn writeLocalSkillFixture(workspace_dir: []const u8, skill_name: []const u8) !void {
     const skill_dir = try std.fs.path.join(std.testing.allocator, &.{ workspace_dir, "skills", skill_name });
     defer std.testing.allocator.free(skill_dir);
     try std.fs.cwd().makePath(skill_dir);
+    const docs_dir = try std.fs.path.join(std.testing.allocator, &.{ skill_dir, "docs" });
+    defer std.testing.allocator.free(docs_dir);
+    try std.fs.cwd().makePath(docs_dir);
 
     const skill_md_path = try std.fs.path.join(std.testing.allocator, &.{ skill_dir, "SKILL.md" });
     defer std.testing.allocator.free(skill_md_path);
@@ -1983,6 +3518,16 @@ fn writeLocalSkillFixture(workspace_dir: []const u8, skill_name: []const u8) !vo
         \\---
         \\
         \\Use this local helper.
+    );
+
+    const docs_md_path = try std.fs.path.join(std.testing.allocator, &.{ docs_dir, "guide.md" });
+    defer std.testing.allocator.free(docs_md_path);
+    var docs_file = try std.fs.createFileAbsolute(docs_md_path, .{});
+    defer docs_file.close();
+    try docs_file.writeAll(
+        \\# Guide
+        \\
+        \\Local helper reference.
     );
 }
 
@@ -2184,35 +3729,41 @@ test "DeviceRuntimeHost emits tool.accepted then tool.result for tool.execute" {
     try testing.expectEqualStrings("{\"body\":\"persist me\"}", state.room_event_request.body.?);
 }
 
-test "DeviceRuntimeHost emits task.accepted then task.result for task.execute" {
+test "DeviceRuntimeHost emits task.accepted then task.progress then task.result for task.execute" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
 
     try fixture.installLease("lease-current");
     try fixture.handleTaskExecuteRaw("lease-current", "req-1");
 
-    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_count);
-    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_history.items.len);
+    try testing.expectEqual(@as(usize, 3), fixture.state.send_to_device_count);
+    try testing.expectEqual(@as(usize, 3), fixture.state.send_to_device_history.items.len);
 
     const first_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, fixture.state.send_to_device_history.items[0]);
     defer testing.allocator.free(first_msgtype);
     const second_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, fixture.state.send_to_device_history.items[1]);
     defer testing.allocator.free(second_msgtype);
-    const second_message = try extractTaskResultMessageFromSendBody(testing.allocator, fixture.state.send_to_device_history.items[1]);
-    defer testing.allocator.free(second_message);
+    const third_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, fixture.state.send_to_device_history.items[2]);
+    defer testing.allocator.free(third_msgtype);
+    const third_message = try extractTaskResultMessageFromSendBody(testing.allocator, fixture.state.send_to_device_history.items[2]);
+    defer testing.allocator.free(third_message);
 
     try testing.expectEqualStrings("task.accepted", first_msgtype);
-    try testing.expectEqualStrings("task.result", second_msgtype);
-    try testing.expect(std.mem.startsWith(u8, second_message, "local-runtime:"));
-    try testing.expect(!std.mem.containsAtLeast(u8, second_message, 1, "runtime="));
-    try testing.expect(!std.mem.containsAtLeast(u8, second_message, 1, "previous_prompt="));
+    try testing.expectEqualStrings("task.progress", second_msgtype);
+    try testing.expectEqualStrings("task.result", third_msgtype);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"state\":\"running\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"message\":\"Running task on device runtime\"") != null);
+    try testing.expect(std.mem.startsWith(u8, third_message, "local-runtime:"));
+    try testing.expect(!std.mem.containsAtLeast(u8, third_message, 1, "runtime="));
+    try testing.expect(!std.mem.containsAtLeast(u8, third_message, 1, "previous_prompt="));
 }
 
 test "DeviceRuntimeHost replies to capability.list with direct-callable tools" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
 
-    try fixture.handleCapabilityList();
+    try fixture.installLease("lease-current");
+    try fixture.handleCapabilityListWithLease("lease-current");
 
     try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_history.items.len);
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"capability.list.result\"") != null);
@@ -2226,7 +3777,8 @@ test "DeviceRuntimeHost replies to capability.describe for a known tool" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
 
-    try fixture.handleCapabilityDescribe("shell");
+    try fixture.installLease("lease-current");
+    try fixture.handleCapabilityDescribeWithLease("shell", "lease-current");
 
     try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_history.items.len);
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"capability.describe.result\"") != null);
@@ -2234,6 +3786,64 @@ test "DeviceRuntimeHost replies to capability.describe for a known tool" {
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"direct_callable\":true") != null);
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"invoke_via\":\"tool.execute\"") != null);
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"invoke_name\":\"shell\"") != null);
+}
+
+test "DeviceRuntimeHost rejects capability.list without lease_id" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleCapabilityList();
+
+    try fixture.assertLatestProtocolError("invalid_payload", "capability.list payload is invalid");
+}
+
+test "DeviceRuntimeHost rejects capability.describe without lease_id" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleCapabilityDescribe("shell");
+
+    try fixture.assertLatestProtocolError("invalid_payload", "capability.describe payload is invalid");
+}
+
+test "DeviceRuntimeHost rejects stale capability.list lease and refreshes context" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleCapabilityListWithLease("lease-stale");
+
+    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"code\":\"lease_mismatch\"") != null);
+    try expectLeaseMismatchDetails(
+        testing.allocator,
+        fixture.state.send_to_device_history.items[0],
+        "lease-current",
+        "lease-stale",
+    );
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"msgtype\":\"context.request\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"known_lease_id\":\"lease-current\"") != null);
+}
+
+test "DeviceRuntimeHost rejects stale capability.describe lease and refreshes context" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleCapabilityDescribeWithLease("shell", "lease-stale");
+
+    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"code\":\"lease_mismatch\"") != null);
+    try expectLeaseMismatchDetails(
+        testing.allocator,
+        fixture.state.send_to_device_history.items[0],
+        "lease-current",
+        "lease-stale",
+    );
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"msgtype\":\"context.request\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"known_lease_id\":\"lease-current\"") != null);
 }
 
 test "DeviceRuntimeHost replies to capability.list with visible skills when requested" {
@@ -2266,13 +3876,13 @@ test "DeviceRuntimeHost replies to capability.list with visible skills when requ
     try host.handleVerifiedA2D(
         "@alice:example.com",
         "device-a",
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
+        \\{"v":1,"msgtype":"context.assign","id":"assign-cap-list","agent_id":"agent-a","lease_id":"lease-current","ts":1,"attempt":1,"content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":4102444800000}}
     ,
         1_700_000_000_000,
     );
 
     const capability_list_json =
-        \\{"v":1,"msgtype":"capability.list","id":"req-cap-list-skills","agent_id":"agent-a","ts":2,"attempt":1,"content":{"include_tools":true,"include_skills":true}}
+        \\{"v":1,"msgtype":"capability.list","id":"req-cap-list-skills","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"include_tools":true,"include_skills":true}}
     ;
     try host.handleVerifiedA2D("@alice:example.com", "device-a", capability_list_json, 1_700_000_000_001);
 
@@ -2280,6 +3890,7 @@ test "DeviceRuntimeHost replies to capability.list with visible skills when requ
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"local-helper\"") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"kind\":\"skill\"") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"invoke_via\":\"task.execute\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"invoke_name\":\"skill:local-helper\"") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"skill_id\":\"cloud-docs\"") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"manifest_version\":\"skill_01J\"") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"files_manifest_version\":\"files_01J\"") != null);
@@ -2315,13 +3926,13 @@ test "DeviceRuntimeHost replies to capability.describe for a visible skill" {
     try host.handleVerifiedA2D(
         "@alice:example.com",
         "device-a",
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
+        \\{"v":1,"msgtype":"context.assign","id":"assign-cap-skill","agent_id":"agent-a","lease_id":"lease-current","ts":1,"attempt":1,"content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":4102444800000}}
     ,
         1_700_000_000_000,
     );
 
     const capability_describe_json =
-        \\{"v":1,"msgtype":"capability.describe","id":"req-cap-skill","agent_id":"agent-a","ts":2,"attempt":1,"content":{"name":"Cloud Docs"}}
+        \\{"v":1,"msgtype":"capability.describe","id":"req-cap-skill","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"name":"Cloud Docs"}}
     ;
     try host.handleVerifiedA2D("@alice:example.com", "device-a", capability_describe_json, 1_700_000_000_001);
 
@@ -2361,21 +3972,319 @@ test "DeviceRuntimeHost replies to capability.describe for a local skill with ve
     try host.handleVerifiedA2D(
         "@alice:example.com",
         "device-a",
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
+        \\{"v":1,"msgtype":"context.assign","id":"assign-cap-local-skill","agent_id":"agent-a","lease_id":"lease-current","ts":1,"attempt":1,"content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":4102444800000}}
     ,
         1_700_000_000_000,
     );
 
     const capability_describe_json =
-        \\{"v":1,"msgtype":"capability.describe","id":"req-cap-local-skill","agent_id":"agent-a","ts":2,"attempt":1,"content":{"name":"local-helper"}}
+        \\{"v":1,"msgtype":"capability.describe","id":"req-cap-local-skill","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"name":"local-helper"}}
     ;
     try host.handleVerifiedA2D("@alice:example.com", "device-a", capability_describe_json, 1_700_000_000_001);
 
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"capability.describe.result\"") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"skill_id\":\"local-helper\"") != null);
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"manifest_version\":\"1.2.3\"") != null);
-    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"files_manifest_version\":") == null);
-    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"invoke_via\":\"task.execute\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"files_manifest_version\":\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"invoke_via\":\"tool.execute\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"invoke_name\":\"skill:local-helper\"") != null);
+}
+
+test "DeviceRuntimeHost replies to skill.catalog with local inspectable skills" {
+    var temp_dir = testing.tmpDir(.{});
+    defer temp_dir.cleanup();
+
+    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(dir_path);
+    try writeLocalSkillFixture(dir_path, "local-helper");
+
+    var state = TestTransportState.init(testing.allocator);
+    defer state.deinit();
+    test_transport_state = &state;
+    defer test_transport_state = null;
+
+    var matrix_client = client_mod.MatrixClient.init(
+        testing.allocator,
+        "https://matrix.example.com",
+        "test-token",
+        "DEVICE",
+        captureTransport,
+    );
+
+    var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
+    defer host.deinit();
+
+    const request_json =
+        \\{"v":1,"msgtype":"skill.catalog","id":"req-skill-catalog","agent_id":"agent-a","ts":2,"attempt":1,"content":{"include_optional_entries":true}}
+    ;
+    try host.handleVerifiedA2D("@alice:example.com", "device-a", request_json, 1_700_000_000_001);
+
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"skill.catalog.result\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"skill_id\":\"local-helper\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"invoke_via\":\"tool.execute\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"invoke_name\":\"skill:local-helper\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"SKILL.md\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"docs\"") != null);
+}
+
+test "DeviceRuntimeHost replies to skill.entries for local skill root" {
+    var temp_dir = testing.tmpDir(.{});
+    defer temp_dir.cleanup();
+
+    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(dir_path);
+    try writeLocalSkillFixture(dir_path, "local-helper");
+
+    var state = TestTransportState.init(testing.allocator);
+    defer state.deinit();
+    test_transport_state = &state;
+    defer test_transport_state = null;
+
+    var matrix_client = client_mod.MatrixClient.init(
+        testing.allocator,
+        "https://matrix.example.com",
+        "test-token",
+        "DEVICE",
+        captureTransport,
+    );
+
+    var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
+    defer host.deinit();
+
+    const request_json =
+        \\{"v":1,"msgtype":"skill.entries","id":"req-skill-entries","agent_id":"agent-a","ts":2,"attempt":1,"content":{"skill_id":"local-helper","entry_path":""}}
+    ;
+    try host.handleVerifiedA2D("@alice:example.com", "device-a", request_json, 1_700_000_000_001);
+
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"skill.entries.result\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"entry_path\":\"SKILL.md\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"entry_path\":\"docs\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"entry_kind\":\"dir\"") != null);
+}
+
+test "DeviceRuntimeHost replies to skill.entry.stat and read for local file" {
+    var temp_dir = testing.tmpDir(.{});
+    defer temp_dir.cleanup();
+
+    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(dir_path);
+    try writeLocalSkillFixture(dir_path, "local-helper");
+
+    var state = TestTransportState.init(testing.allocator);
+    defer state.deinit();
+    test_transport_state = &state;
+    defer test_transport_state = null;
+
+    var matrix_client = client_mod.MatrixClient.init(
+        testing.allocator,
+        "https://matrix.example.com",
+        "test-token",
+        "DEVICE",
+        captureTransport,
+    );
+
+    var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
+    defer host.deinit();
+
+    try host.handleVerifiedA2D(
+        "@alice:example.com",
+        "device-a",
+        \\{"v":1,"msgtype":"skill.entry.stat","id":"req-skill-stat","agent_id":"agent-a","ts":2,"attempt":1,"content":{"skill_id":"local-helper","entry_path":"docs/guide.md"}}
+    ,
+        1_700_000_000_001,
+    );
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"skill.entry.stat.result\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"entry_kind\":\"file\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"content_type\":\"text/markdown\"") != null);
+
+    state.send_to_device_request.deinit();
+    state.send_to_device_count = 0;
+    state.clearSendToDeviceHistory();
+
+    try host.handleVerifiedA2D(
+        "@alice:example.com",
+        "device-a",
+        \\{"v":1,"msgtype":"skill.entry.read","id":"req-skill-read","agent_id":"agent-a","ts":3,"attempt":1,"content":{"skill_id":"local-helper","entry_path":"docs/guide.md"}}
+    ,
+        1_700_000_000_002,
+    );
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"skill.entry.read.result\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "Local helper reference.") != null);
+}
+
+test "DeviceRuntimeHost rejects skill.entry.read for directory" {
+    var temp_dir = testing.tmpDir(.{});
+    defer temp_dir.cleanup();
+
+    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(dir_path);
+    try writeLocalSkillFixture(dir_path, "local-helper");
+
+    var state = TestTransportState.init(testing.allocator);
+    defer state.deinit();
+    test_transport_state = &state;
+    defer test_transport_state = null;
+
+    var matrix_client = client_mod.MatrixClient.init(
+        testing.allocator,
+        "https://matrix.example.com",
+        "test-token",
+        "DEVICE",
+        captureTransport,
+    );
+
+    var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
+    defer host.deinit();
+
+    try host.handleVerifiedA2D(
+        "@alice:example.com",
+        "device-a",
+        \\{"v":1,"msgtype":"skill.entry.read","id":"req-skill-read-dir","agent_id":"agent-a","ts":2,"attempt":1,"content":{"skill_id":"local-helper","entry_path":"docs"}}
+    ,
+        1_700_000_000_001,
+    );
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"code\":\"skill_entry_not_file\"") != null);
+}
+
+test "DeviceRuntimeHost rejects inbound skill result messages" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    const cases = [_]struct {
+        msgtype: []const u8,
+        content_json: []const u8,
+    }{
+        .{ .msgtype = "skill.catalog.result", .content_json = "{\"skills\":[]}" },
+        .{ .msgtype = "skill.entries.result", .content_json = "{\"skill_id\":\"local-helper\",\"entry_path\":\"\",\"entries\":[]}" },
+        .{ .msgtype = "skill.entry.stat.result", .content_json = "{\"skill_id\":\"local-helper\",\"entry_path\":\"docs/guide.md\",\"entry_kind\":\"file\"}" },
+        .{ .msgtype = "skill.entry.read.result", .content_json = "{\"skill_id\":\"local-helper\",\"entry_path\":\"docs/guide.md\",\"content\":\"guide\"}" },
+    };
+
+    for (cases) |case| {
+        const message_json = try std.fmt.allocPrint(
+            testing.allocator,
+            "{{\"v\":1,\"msgtype\":{f},\"id\":\"req-skill-result\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{s}}}",
+            .{ std.json.fmt(case.msgtype, .{}), case.content_json },
+        );
+        defer testing.allocator.free(message_json);
+        try fixture.handleMessage(message_json);
+        const expected = try std.fmt.allocPrint(testing.allocator, "{s} is not supported at device ingress", .{case.msgtype});
+        defer testing.allocator.free(expected);
+        try fixture.assertLatestProtocolError("unsupported_inbound_message", expected);
+    }
+}
+
+test "DeviceRuntimeHost returns skill_not_found for unknown local skill" {
+    var temp_dir = testing.tmpDir(.{});
+    defer temp_dir.cleanup();
+
+    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(dir_path);
+
+    var state = TestTransportState.init(testing.allocator);
+    defer state.deinit();
+    test_transport_state = &state;
+    defer test_transport_state = null;
+
+    var matrix_client = client_mod.MatrixClient.init(
+        testing.allocator,
+        "https://matrix.example.com",
+        "test-token",
+        "DEVICE",
+        captureTransport,
+    );
+
+    var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
+    defer host.deinit();
+
+    try host.handleVerifiedA2D(
+        "@alice:example.com",
+        "device-a",
+        \\{"v":1,"msgtype":"skill.entry.read","id":"req-skill-missing","agent_id":"agent-a","ts":2,"attempt":1,"content":{"skill_id":"missing-skill","entry_path":"SKILL.md"}}
+    ,
+        1_700_000_000_001,
+    );
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"code\":\"skill_not_found\"") != null);
+}
+
+test "DeviceRuntimeHost rejects path traversal in skill.entry.read" {
+    var temp_dir = testing.tmpDir(.{});
+    defer temp_dir.cleanup();
+
+    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(dir_path);
+    try writeLocalSkillFixture(dir_path, "local-helper");
+
+    var state = TestTransportState.init(testing.allocator);
+    defer state.deinit();
+    test_transport_state = &state;
+    defer test_transport_state = null;
+
+    var matrix_client = client_mod.MatrixClient.init(
+        testing.allocator,
+        "https://matrix.example.com",
+        "test-token",
+        "DEVICE",
+        captureTransport,
+    );
+
+    var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
+    defer host.deinit();
+
+    try host.handleVerifiedA2D(
+        "@alice:example.com",
+        "device-a",
+        \\{"v":1,"msgtype":"skill.entry.read","id":"req-skill-traversal","agent_id":"agent-a","ts":2,"attempt":1,"content":{"skill_id":"local-helper","entry_path":"../secret.txt"}}
+    ,
+        1_700_000_000_001,
+    );
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"code\":\"skill_entry_not_found\"") != null);
+}
+
+test "tool.execute can invoke direct-callable local skill" {
+    var temp_dir = testing.tmpDir(.{});
+    defer temp_dir.cleanup();
+
+    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(dir_path);
+    try writeLocalSkillFixture(dir_path, "local-helper");
+
+    var state = TestTransportState.init(testing.allocator);
+    defer state.deinit();
+    test_transport_state = &state;
+    defer test_transport_state = null;
+
+    var matrix_client = client_mod.MatrixClient.init(
+        testing.allocator,
+        "https://matrix.example.com",
+        "test-token",
+        "DEVICE",
+        captureTransport,
+    );
+
+    var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
+    defer host.deinit();
+
+    try host.handleVerifiedA2D(
+        "@alice:example.com",
+        "device-a",
+        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
+    ,
+        1_700_000_000_000,
+    );
+
+    try host.handleVerifiedA2D(
+        "@alice:example.com",
+        "device-a",
+        \\{"v":1,"msgtype":"tool.execute","id":"req-skill-tool","agent_id":"agent-a","ts":2,"attempt":1,"content":{"callId":"call-skill","toolName":"skill:local-helper","arguments":{"input":"Summarize the guide"}}}
+    ,
+        1_700_000_000_001,
+    );
+
+    try testing.expectEqual(@as(usize, 2), state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[0], "\"tool.accepted\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[1], "\"tool.result\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[1], "Summarize the guide") != null);
 }
 
 test "DeviceRuntimeHost invalidates active lease on context.invalidate" {
@@ -2499,7 +4408,65 @@ test "tool.execute unseal_a2d_reply can emit task.progress before returning tool
     try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[2], "\"completed\"") != null);
 }
 
-test "DeviceRuntimeHost rejects execution lease mismatch with protocol error" {
+test "tool.execute unseal_a2d_reply can emit tool.progress then tool.output before returning tool.result" {
+    var temp_dir = testing.tmpDir(.{});
+    defer temp_dir.cleanup();
+
+    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(dir_path);
+
+    var state = TestTransportState.init(testing.allocator);
+    defer state.deinit();
+    test_transport_state = &state;
+    defer test_transport_state = null;
+
+    var matrix_client = client_mod.MatrixClient.init(
+        testing.allocator,
+        "https://matrix.example.com",
+        "test-token",
+        "DEVICE",
+        captureTransport,
+    );
+
+    var host = try makeHost(testing.allocator, &matrix_client, dir_path, dir_path);
+    defer host.deinit();
+
+    try host.handleVerifiedA2D(
+        "@alice:example.com",
+        "device-a",
+        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
+    ,
+        1_700_000_000_000,
+    );
+
+    const tool_execute_json =
+        \\{"msgtype":"tool.execute","content":{"callId":"call-lifecycle","toolName":"unseal_a2d_reply","arguments":{"kind":"progress","target_user_id":"@alice:example.com","target_device_id":"device-a","call_id":"call-lifecycle","status":"running","percent":40,"message":"almost there","output_kind":"text","output_text":"stream chunk","seq":7}}}
+    ;
+    try host.handleVerifiedA2D("@alice:example.com", "device-a", tool_execute_json, 1_700_000_000_500);
+
+    try testing.expectEqual(@as(usize, 4), state.send_to_device_history.items.len);
+
+    const first_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, state.send_to_device_history.items[0]);
+    defer testing.allocator.free(first_msgtype);
+    const second_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, state.send_to_device_history.items[1]);
+    defer testing.allocator.free(second_msgtype);
+    const third_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, state.send_to_device_history.items[2]);
+    defer testing.allocator.free(third_msgtype);
+    const fourth_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, state.send_to_device_history.items[3]);
+    defer testing.allocator.free(fourth_msgtype);
+
+    try testing.expectEqualStrings("tool.accepted", first_msgtype);
+    try testing.expectEqualStrings("tool.progress", second_msgtype);
+    try testing.expectEqualStrings("tool.output", third_msgtype);
+    try testing.expectEqualStrings("tool.result", fourth_msgtype);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[1], "\"call_id\":\"call-lifecycle\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[1], "\"percent\":40") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[2], "\"seq\":7") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[2], "\"stream chunk\"") != null);
+    try testing.expect(std.mem.indexOf(u8, state.send_to_device_history.items[3], "\"completed\"") != null);
+}
+
+test "DeviceRuntimeHost rejects task lease mismatch and immediately refreshes context" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
 
@@ -2509,6 +4476,121 @@ test "DeviceRuntimeHost rejects execution lease mismatch with protocol error" {
 
     try testing.expectEqualStrings("error", reply.msgtype);
     try testing.expectEqualStrings("lease_mismatch", reply.error_code.?);
+    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"code\":\"lease_mismatch\"") != null);
+    try expectLeaseMismatchDetails(
+        testing.allocator,
+        fixture.state.send_to_device_history.items[0],
+        "lease-current",
+        "lease-other",
+    );
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"msgtype\":\"context.request\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"known_lease_id\":\"lease-current\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"device-a\"") != null);
+    try testing.expectEqual(@as(usize, 0), fixture.state.room_event_count);
+}
+
+test "DeviceRuntimeHost rejects tool lease mismatch and immediately refreshes context" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleToolExecuteRaw("lease-other", "req-tool-lease-mismatch");
+
+    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"msgtype\":\"error\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"code\":\"lease_mismatch\"") != null);
+    try expectLeaseMismatchDetails(
+        testing.allocator,
+        fixture.state.send_to_device_history.items[0],
+        "lease-current",
+        "lease-other",
+    );
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"msgtype\":\"context.request\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"known_lease_id\":\"lease-current\"") != null);
+    try testing.expectEqual(@as(usize, 0), fixture.state.skill_list_fetch_count);
+    try testing.expectEqual(@as(usize, 0), fixture.state.room_event_count);
+}
+
+test "context.assign replaces active lease and warms runtime with new spec" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-old");
+
+    const refreshed_assign =
+        \\{"v":1,"msgtype":"context.assign","id":"assign-new","agent_id":"agent-a","lease_id":"lease-new","ts":2,"attempt":1,"content":{"agent":{"id":"agent-a","apiKey":"sk-next","baseUrl":"https://api.next.example.com","provider":"anthropic","model":"claude-3-7-sonnet"},"soul":"Act precisely.","expires_at":4102444801000}}
+    ;
+    try fixture.host.handleVerifiedA2D("@alice:example.com", "device-a", refreshed_assign, 1_700_000_001_000);
+
+    var active = try fixture.host.lease_store.loadActiveForSender(
+        testing.allocator,
+        "@alice:example.com",
+        "device-a",
+        1_700_000_001_000,
+    );
+    defer if (active) |*value| value.deinit(testing.allocator);
+
+    try testing.expect(active != null);
+    try testing.expectEqualStrings("lease-new", active.?.lease_id);
+    try testing.expectEqualStrings("anthropic", active.?.provider);
+    try testing.expectEqualStrings("claude-3-7-sonnet", active.?.model);
+    try testing.expectEqualStrings("sk-next", active.?.api_key);
+    try testing.expectEqualStrings("https://api.next.example.com", active.?.base_url.?);
+    try testing.expectEqualStrings("Act precisely.", active.?.soul.?);
+
+    try testing.expectEqual(@as(usize, 1), fixture.host.executor.runtime_manager.runtimes.count());
+    var runtime_it = fixture.host.executor.runtime_manager.runtimes.iterator();
+    const runtime_entry = runtime_it.next() orelse return error.MissingRuntimeAfterWarm;
+    const warmed_spec = runtime_entry.value_ptr.*.spec();
+    try testing.expectEqualStrings("anthropic", warmed_spec.provider);
+    try testing.expectEqualStrings("claude-3-7-sonnet", warmed_spec.model);
+    try testing.expectEqualStrings("sk-next", warmed_spec.api_key);
+    try testing.expectEqualStrings("https://api.next.example.com", warmed_spec.base_url.?);
+    try testing.expectEqualStrings("Act precisely.", warmed_spec.soul.?);
+}
+
+test "stale lease triggers refresh and subsequent execution succeeds on new lease" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-old");
+    try fixture.handleTaskExecuteRaw("lease-new", "req-stale");
+
+    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"code\":\"lease_mismatch\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"msgtype\":\"context.request\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"known_lease_id\":\"lease-old\"") != null);
+    try testing.expectEqual(@as(usize, 0), fixture.state.room_event_count);
+
+    const refreshed_assign =
+        \\{"v":1,"msgtype":"context.assign","id":"assign-refresh","agent_id":"agent-a","lease_id":"lease-new","ts":3,"attempt":1,"content":{"agent":{"id":"agent-a","apiKey":"sk-next","baseUrl":"https://api.next.example.com","provider":"anthropic","model":"claude-3-7-sonnet"},"soul":"Act precisely.","expires_at":4102444801000}}
+    ;
+    try fixture.host.handleVerifiedA2D("@alice:example.com", "device-a", refreshed_assign, 1_700_000_001_000);
+
+    var active = try fixture.host.lease_store.loadActiveForSender(
+        testing.allocator,
+        "@alice:example.com",
+        "device-a",
+        1_700_000_001_000,
+    );
+    defer if (active) |*value| value.deinit(testing.allocator);
+    try testing.expect(active != null);
+    try testing.expectEqualStrings("lease-new", active.?.lease_id);
+
+    try fixture.handleTaskExecuteRaw("lease-new", "req-fresh");
+
+    try testing.expectEqual(@as(usize, 3), fixture.state.send_to_device_history.items.len);
+    const first_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, fixture.state.send_to_device_history.items[0]);
+    defer testing.allocator.free(first_msgtype);
+    const second_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, fixture.state.send_to_device_history.items[1]);
+    defer testing.allocator.free(second_msgtype);
+    const third_msgtype = try extractA2DMsgtypeFromSendBody(testing.allocator, fixture.state.send_to_device_history.items[2]);
+    defer testing.allocator.free(third_msgtype);
+
+    try testing.expectEqualStrings("task.accepted", first_msgtype);
+    try testing.expectEqualStrings("task.progress", second_msgtype);
+    try testing.expectEqualStrings("task.result", third_msgtype);
 }
 
 test "DeviceRuntimeHost replays terminal reply for duplicate task.execute request" {
@@ -2518,7 +4600,7 @@ test "DeviceRuntimeHost replays terminal reply for duplicate task.execute reques
     try fixture.installLease("lease-current");
     try fixture.handleTaskExecuteRaw("lease-current", "req-1");
 
-    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_count);
+    try testing.expectEqual(@as(usize, 3), fixture.state.send_to_device_count);
     const first_body = try testing.allocator.dupe(u8, fixture.state.send_to_device_request.body.?);
     defer testing.allocator.free(first_body);
     try testing.expect(std.mem.indexOf(u8, first_body, "\"task.result\"") != null);
@@ -2547,7 +4629,37 @@ test "DeviceRuntimeHost replays terminal reply for duplicate tool.execute reques
     try testing.expectEqualStrings(first_body, fixture.state.send_to_device_request.body.?);
 }
 
-test "DeviceRuntimeHost clears accepted replay when execution fails before terminal reply" {
+test "DeviceRuntimeHost returns idempotency conflict for duplicate task.execute with different payload" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleTaskExecuteRaw("lease-current", "req-conflict");
+
+    const conflicting_task_execute_json =
+        \\{"v":1,"msgtype":"task.execute","id":"req-conflict","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"task_id":"task-1","prompt":"different prompt"}}
+    ;
+    try fixture.handleMessage(conflicting_task_execute_json);
+
+    try fixture.assertLatestProtocolError("idempotency_conflict", "duplicate request id reused with different payload");
+}
+
+test "DeviceRuntimeHost returns idempotency conflict for duplicate tool.execute with different payload" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleToolExecuteRaw("lease-current", "req-tool-conflict");
+
+    const conflicting_tool_execute_json =
+        \\{"v":1,"msgtype":"tool.execute","id":"req-tool-conflict","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"call_id":"call-1","tool_name":"calculator","arguments":{"operation":"subtract","values":[4,2]}}}
+    ;
+    try fixture.handleMessage(conflicting_tool_execute_json);
+
+    try fixture.assertLatestProtocolError("idempotency_conflict", "duplicate request id reused with different payload");
+}
+
+test "DeviceRuntimeHost emits invalid_payload without accepted reply for malformed task.execute" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
 
@@ -2556,20 +4668,23 @@ test "DeviceRuntimeHost clears accepted replay when execution fails before termi
     const malformed_task_execute_json =
         \\{"v":1,"msgtype":"task.execute","id":"req-bad","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"taskId":"task-1"}}
     ;
-    try testing.expectError(
-        error.MissingPrompt,
-        fixture.host.handleVerifiedA2D("@alice:example.com", "device-a", malformed_task_execute_json, 1_700_000_000_001),
-    );
+    try fixture.host.handleVerifiedA2D("@alice:example.com", "device-a", malformed_task_execute_json, 1_700_000_000_001);
 
-    try testing.expect(fixture.host.message_tracker.lookup("@alice:example.com", "device-a", "agent-a", "req-bad") == null);
+    try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"msgtype\":\"error\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"code\":\"invalid_payload\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"MissingPrompt\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"reply_to\":\"req-bad\"") != null);
+    try testing.expect(fixture.host.message_tracker.lookup("@alice:example.com", "device-a", "agent-a", "req-bad") != null);
 }
 
-test "task.cancel emits explicit error reply" {
+test "task.cancel emits terminal task.result reply" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
 
-    try fixture.handleUnsupportedControlMessage("task.cancel", "req-task-cancel");
-    try fixture.assertUnsupportedControlMessageError("unsupported_control_message", "task.cancel is not supported yet");
+    try fixture.handleTaskCancel("req-task-cancel", "task-1");
+    try fixture.assertLatestTerminalReply("task.result", "\"status\":\"failed\"");
+    try fixture.assertLatestTerminalReply("task.result", "\"error_code\":\"task_cancel_not_supported\"");
 }
 
 test "context.request emits explicit error reply" {
@@ -2583,12 +4698,89 @@ test "context.request emits explicit error reply" {
     try fixture.assertLatestProtocolError("unsupported_inbound_message", "context.request is not supported at device ingress");
 }
 
-test "tool.cancel emits explicit error reply" {
+test "tool.cancel emits terminal tool.result reply" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
 
-    try fixture.handleUnsupportedControlMessage("tool.cancel", "req-tool-cancel");
-    try fixture.assertUnsupportedControlMessageError("unsupported_control_message", "tool.cancel is not supported yet");
+    try fixture.handleToolCancel("req-tool-cancel", "call-1");
+    try fixture.assertLatestTerminalReply("tool.result", "\"status\":\"failed\"");
+    try fixture.assertLatestTerminalReply("tool.result", "\"error_code\":\"tool_cancel_not_supported\"");
+}
+
+test "task.cancel replays terminal reply for duplicate request id" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleTaskCancel("req-task-cancel-replay", "task-1");
+
+    try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_count);
+    const first_body = try testing.allocator.dupe(u8, fixture.state.send_to_device_request.body.?);
+    defer testing.allocator.free(first_body);
+    try testing.expect(std.mem.indexOf(u8, first_body, "\"task.result\"") != null);
+
+    try fixture.handleTaskCancel("req-task-cancel-replay", "task-1");
+
+    try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_count);
+    try testing.expectEqualStrings(first_body, fixture.state.send_to_device_request.body.?);
+}
+
+test "tool.cancel replays terminal reply for duplicate request id" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleToolCancel("req-tool-cancel-replay", "call-1");
+
+    try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_count);
+    const first_body = try testing.allocator.dupe(u8, fixture.state.send_to_device_request.body.?);
+    defer testing.allocator.free(first_body);
+    try testing.expect(std.mem.indexOf(u8, first_body, "\"tool.result\"") != null);
+
+    try fixture.handleToolCancel("req-tool-cancel-replay", "call-1");
+
+    try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_count);
+    try testing.expectEqualStrings(first_body, fixture.state.send_to_device_request.body.?);
+}
+
+test "task.cancel rejects stale lease and refreshes context" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleTaskCancelWithLease("req-task-cancel-stale", "lease-stale", "task-1");
+
+    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"msgtype\":\"error\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"code\":\"lease_mismatch\"") != null);
+    try expectLeaseMismatchDetails(
+        testing.allocator,
+        fixture.state.send_to_device_history.items[0],
+        "lease-current",
+        "lease-stale",
+    );
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"msgtype\":\"context.request\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"known_lease_id\":\"lease-current\"") != null);
+}
+
+test "tool.cancel rejects stale lease and refreshes context" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleToolCancelWithLease("req-tool-cancel-stale", "lease-stale", "call-1");
+
+    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"msgtype\":\"error\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"code\":\"lease_mismatch\"") != null);
+    try expectLeaseMismatchDetails(
+        testing.allocator,
+        fixture.state.send_to_device_history.items[0],
+        "lease-current",
+        "lease-stale",
+    );
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"msgtype\":\"context.request\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"known_lease_id\":\"lease-current\"") != null);
 }
 
 test "task.progress emits explicit error reply" {
@@ -2669,7 +4861,7 @@ test "tool.progress emits explicit error reply" {
     defer fixture.deinit();
 
     try fixture.handleUnsupportedControlMessage("tool.progress", "req-tool-progress");
-    try fixture.assertUnsupportedControlMessageError("unsupported_control_message", "tool.progress is not supported yet");
+    try fixture.assertLatestProtocolError("unsupported_inbound_message", "tool.progress is not supported at device ingress");
 }
 
 test "tool.output emits explicit error reply" {
@@ -2677,7 +4869,7 @@ test "tool.output emits explicit error reply" {
     defer fixture.deinit();
 
     try fixture.handleUnsupportedControlMessage("tool.output", "req-tool-output");
-    try fixture.assertUnsupportedControlMessageError("unsupported_control_message", "tool.output is not supported yet");
+    try fixture.assertLatestProtocolError("unsupported_inbound_message", "tool.output is not supported at device ingress");
 }
 
 test "unknown msgtype emits explicit error reply" {
@@ -2692,8 +4884,7 @@ test "unknown msgtype emits explicit error reply" {
 }
 
 test "buildReplyMeta preserves inbound causation id" {
-    var envelope = try a2d_protocol_mod.parseEnvelope(
-        testing.allocator,
+    var envelope = try a2d_protocol_mod.parseEnvelope(testing.allocator,
         \\{"v":1,"msgtype":"capability.list","id":"req-1","agent_id":"agent-a","ts":2,"attempt":1,"reply_to":"upstream-1","causation_id":"cause-123","content":{"include_tools":true}}
     );
     defer envelope.deinit(testing.allocator);
@@ -2706,8 +4897,7 @@ test "buildReplyMeta preserves inbound causation id" {
 }
 
 test "buildErrorMeta preserves inbound causation id" {
-    var envelope = try a2d_protocol_mod.parseEnvelope(
-        testing.allocator,
+    var envelope = try a2d_protocol_mod.parseEnvelope(testing.allocator,
         \\{"v":1,"msgtype":"task.cancel","id":"req-2","agent_id":"agent-a","ts":2,"attempt":1,"causation_id":"cause-456","content":{"task_id":"task-1"}}
     );
     defer envelope.deinit(testing.allocator);

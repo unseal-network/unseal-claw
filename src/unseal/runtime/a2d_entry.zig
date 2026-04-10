@@ -28,6 +28,14 @@ fn roomIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol.D2DPayl
     return null;
 }
 
+fn roomIdFromTaskExecuteContent(
+    allocator: std.mem.Allocator,
+    content: protocol.TaskExecuteContent,
+) !?[]u8 {
+    if (content.room_context) |value| return try allocator.dupe(u8, value.room_id);
+    return try roomIdFromD2DPayload(allocator, content.d2d_payload);
+}
+
 fn validateContextAssignContent(content: protocol.ContextAssignContent) !void {
     if (content.agent_id.len == 0) return error.InvalidContextAssignAgentId;
     if (content.provider.len == 0) return error.InvalidContextAssignProvider;
@@ -97,6 +105,17 @@ fn deriveThreadIdFromD2DPayload(allocator: std.mem.Allocator, payload: ?protocol
     return null;
 }
 
+fn deriveThreadIdFromTaskExecuteContent(
+    allocator: std.mem.Allocator,
+    content: protocol.TaskExecuteContent,
+) !?[]u8 {
+    if (content.room_context) |value| {
+        if (value.thread_id) |thread_id| return try allocator.dupe(u8, thread_id);
+        return null;
+    }
+    return try deriveThreadIdFromD2DPayload(allocator, content.d2d_payload);
+}
+
 fn emptyExecutionRequest(mode: execution_request_mod.ExecutionMode) execution_request_mod.ExecutionRequest {
     return .{
         .sender_user_id = &.{},
@@ -140,8 +159,8 @@ fn executionRequestFromTaskExecute(
     request.sender_user_id = try allocator.dupe(u8, sender.sender_user_id);
     request.sender_device_id = try allocator.dupe(u8, sender.sender_device_id);
     request.agent_id = try allocator.dupe(u8, agent_id);
-    request.room_id = try roomIdFromD2DPayload(allocator, content.d2d_payload);
-    request.thread_id = try deriveThreadIdFromD2DPayload(allocator, content.d2d_payload);
+    request.room_id = try roomIdFromTaskExecuteContent(allocator, content);
+    request.thread_id = try deriveThreadIdFromTaskExecuteContent(allocator, content);
     request.payload = .{
         .conversational_turn = .{
             .task_id = task_id,
@@ -955,6 +974,58 @@ test "task.execute derives thread binding from d2d payload in A2D entry" {
         .execution_ready => |value| {
             try testing.expectEqualStrings("!room:test", value.execution_request.room_id.?);
             try testing.expectEqualStrings("$thread", value.execution_request.thread_id.?);
+            try testing.expect(value.transport_context != null);
+            try testing.expectEqualStrings("m.room.message", value.transport_context.?.event_type);
+            try testing.expect(std.mem.indexOf(u8, value.transport_context.?.content_json, "\"body\":\"hi\"") != null);
+        },
+        else => return error.UnexpectedOutcome,
+    }
+}
+
+test "task.execute prefers canonical room_context over d2d payload compatibility shim" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(lease_dir);
+
+    var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
+    defer store.deinit();
+
+    var lease = lease_mod.RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+        .sts = null,
+        .assigned_at_ms = 200,
+        .expires_at_ms = 1_700_000_100_000,
+        .content_hash = try testing.allocator.dupe(u8, "placeholder"),
+    };
+    defer lease.deinit(testing.allocator);
+    _ = try store.save(lease);
+
+    var entry = A2DEntry.init(&store);
+    const content_json =
+        \\{"msgtype":"task.execute","content":{"task_id":"task-1","prompt":"Reply in room","delegation":{"mode":"allow_local_subagents","max_subagents":2},"room_context":{"room_id":"!canonical:test","thread_id":"$canonical"},"d2d_payload":{"room_id":"!compat:test","event_type":"m.room.message","content":{"body":"hi","m.relates_to":{"event_id":"$compat"}}}}}
+    ;
+    var outcome = try entry.handle(
+        testing.allocator,
+        .{ .sender_user_id = "@alice:example.com", .sender_device_id = "device-a" },
+        content_json,
+        1_700_000_000_500,
+    );
+    defer outcome.deinit(testing.allocator);
+
+    switch (outcome) {
+        .execution_ready => |value| {
+            try testing.expectEqualStrings("!canonical:test", value.execution_request.room_id.?);
+            try testing.expectEqualStrings("$canonical", value.execution_request.thread_id.?);
             try testing.expect(value.transport_context != null);
             try testing.expectEqualStrings("m.room.message", value.transport_context.?.event_type);
             try testing.expect(std.mem.indexOf(u8, value.transport_context.?.content_json, "\"body\":\"hi\"") != null);

@@ -68,6 +68,29 @@ fn appendHtmlEscaped(writer: anytype, value: []const u8) !void {
     }
 }
 
+fn buildContextRequestJson(
+    allocator: std.mem.Allocator,
+    agent_id: []const u8,
+    request_id: []const u8,
+    reason: ?[]const u8,
+    known_lease_id: ?[]const u8,
+) ![]u8 {
+    return a2d_mod.serializeContextRequest(allocator, .{
+        .meta = .{
+            .id = request_id,
+            .agent_id = agent_id,
+            .lease_id = null,
+            .reply_to = null,
+            .causation_id = null,
+            .ts = std.time.milliTimestamp(),
+            .attempt = 1,
+            .deadline_ms = null,
+        },
+        .reason = reason,
+        .known_lease_id = known_lease_id,
+    });
+}
+
 fn buildFormattedBody(
     allocator: std.mem.Allocator,
     message: []const u8,
@@ -465,31 +488,20 @@ pub fn sendContextRequest(
     key_manager: *key_manager_mod.KeyManager,
     sender_user_id: []const u8,
     target_user_id: []const u8,
+    target_device_id: ?[]const u8,
     reason: ?[]const u8,
+    known_lease_id: ?[]const u8,
 ) !void {
     const txn_id = try nextTxnId(allocator, "ctx-req");
     defer allocator.free(txn_id);
-    const content_json = try a2d_mod.serializeContextRequest(allocator, .{
-        .meta = .{
-            .id = txn_id,
-            .agent_id = target_user_id,
-            .lease_id = null,
-            .reply_to = null,
-            .causation_id = null,
-            .ts = std.time.milliTimestamp(),
-            .attempt = 1,
-            .deadline_ms = null,
-        },
-        .reason = reason,
-        .known_lease_id = null,
-    });
+    const content_json = try buildContextRequestJson(allocator, target_user_id, txn_id, reason, known_lease_id);
     defer allocator.free(content_json);
 
     try key_manager.sendEncryptedToUserDevices(
         allocator,
         sender_user_id,
         target_user_id,
-        null,
+        target_device_id,
         events_mod.EVENT_A2D,
         content_json,
         txn_id,
@@ -511,7 +523,7 @@ pub fn requestConfigForSelectedAgent(
     const target_user_id = try api_unseal_mod.selectAgentUserId(allocator, agents_json, selector);
     defer allocator.free(target_user_id);
 
-    try sendContextRequest(allocator, key_manager, sender_user_id, target_user_id, reason);
+    try sendContextRequest(allocator, key_manager, sender_user_id, target_user_id, null, reason, null);
 }
 
 pub fn sendToDeviceRaw(
@@ -1256,6 +1268,23 @@ test "requestConfigForSelectedAgent sends context request without sync" {
     try std.testing.expect(std.mem.indexOf(u8, state.claim_body.?, "\"CLOUDDEV\":\"signed_curve25519\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/sendToDevice/io.unseal.a2d/") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"context.request\"") == null);
+}
+
+test "buildContextRequestJson includes known lease id when provided" {
+    const allocator = std.testing.allocator;
+
+    const json = try buildContextRequestJson(
+        allocator,
+        "@cloud-bot:hs.example",
+        "ctx-req-test",
+        "refresh",
+        "lease-current",
+    );
+    defer allocator.free(json);
+
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"msgtype\":\"context.request\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"reason\":\"refresh\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"known_lease_id\":\"lease-current\"") != null);
 }
 
 test "txn ids are unique across rapid consecutive sends" {
