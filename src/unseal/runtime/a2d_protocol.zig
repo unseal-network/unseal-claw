@@ -114,14 +114,88 @@ pub fn parseD2DPayload(allocator: std.mem.Allocator, json: []const u8) !D2DPaylo
 pub const TaskExecuteContent = struct {
     task_id: ?[]u8,
     prompt: []u8,
+    delegation: ?TaskExecuteDelegation,
+    room_context: ?TaskExecuteRoomContext,
     d2d_payload: ?D2DPayload,
 
     pub fn deinit(self: *TaskExecuteContent, allocator: std.mem.Allocator) void {
         if (self.task_id) |tid| allocator.free(tid);
         allocator.free(self.prompt);
+        if (self.delegation) |*value| value.deinit(allocator);
+        if (self.room_context) |*value| value.deinit(allocator);
         if (self.d2d_payload) |*payload| payload.deinit(allocator);
     }
 };
+
+pub const TaskExecuteDelegation = struct {
+    mode: []u8,
+    max_subagents: ?u32,
+    budget_time_ms: ?i64,
+
+    pub fn deinit(self: *const TaskExecuteDelegation, allocator: std.mem.Allocator) void {
+        allocator.free(self.mode);
+    }
+};
+
+pub const TaskExecuteRoomContext = struct {
+    room_id: []u8,
+    thread_id: ?[]u8,
+
+    pub fn deinit(self: *const TaskExecuteRoomContext, allocator: std.mem.Allocator) void {
+        allocator.free(self.room_id);
+        if (self.thread_id) |value| allocator.free(value);
+    }
+};
+
+fn isValidDelegationMode(mode: []const u8) bool {
+    return std.mem.eql(u8, mode, "local_only") or
+        std.mem.eql(u8, mode, "allow_local_subagents") or
+        std.mem.eql(u8, mode, "prefer_local_subagents") or
+        std.mem.eql(u8, mode, "require_local_subagents");
+}
+
+fn parseTaskExecuteDelegationValue(
+    allocator: std.mem.Allocator,
+    value: std.json.Value,
+) !TaskExecuteDelegation {
+    const obj = switch (value) {
+        .object => |map| map,
+        else => return error.InvalidTaskExecuteDelegation,
+    };
+
+    const mode_raw = getStringField(obj, "mode") orelse return error.MissingTaskExecuteDelegationMode;
+    if (!isValidDelegationMode(mode_raw)) return error.InvalidTaskExecuteDelegationMode;
+
+    const mode = try allocator.dupe(u8, mode_raw);
+    errdefer allocator.free(mode);
+
+    return .{
+        .mode = mode,
+        .max_subagents = try parseOptionalU32Field(obj, "max_subagents"),
+        .budget_time_ms = try parseOptionalI64Field(obj, "budget_time_ms"),
+    };
+}
+
+fn parseTaskExecuteRoomContextValue(
+    allocator: std.mem.Allocator,
+    room_context_value: std.json.Value,
+) !TaskExecuteRoomContext {
+    const obj = switch (room_context_value) {
+        .object => |map| map,
+        else => return error.InvalidTaskExecuteRoomContext,
+    };
+
+    const room_id_raw = getStringField(obj, "room_id") orelse getStringField(obj, "roomId") orelse return error.MissingTaskExecuteRoomId;
+    const room_id = try allocator.dupe(u8, room_id_raw);
+    errdefer allocator.free(room_id);
+    const thread_id = try dupeOptionalString(allocator, getStringField(obj, "thread_id") orelse getStringField(obj, "threadId"));
+    errdefer if (thread_id) |thread_id_value| allocator.free(thread_id_value);
+
+    return .{
+        .room_id = room_id,
+        .thread_id = thread_id,
+    };
+}
 
 pub fn parseTaskExecuteContent(allocator: std.mem.Allocator, json: []const u8) !TaskExecuteContent {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
@@ -139,6 +213,18 @@ pub fn parseTaskExecuteContent(allocator: std.mem.Allocator, json: []const u8) !
     const task_id: ?[]u8 = if (task_id_raw) |tid| try allocator.dupe(u8, tid) else null;
     errdefer if (task_id) |tid| allocator.free(tid);
 
+    const delegation: ?TaskExecuteDelegation = if (obj.get("delegation")) |delegation_value|
+        try parseTaskExecuteDelegationValue(allocator, delegation_value)
+    else
+        null;
+    errdefer if (delegation) |*value| value.deinit(allocator);
+
+    const room_context: ?TaskExecuteRoomContext = if (obj.get("room_context")) |room_context_value|
+        try parseTaskExecuteRoomContextValue(allocator, room_context_value)
+    else
+        null;
+    errdefer if (room_context) |*value| value.deinit(allocator);
+
     const d2d_payload: ?D2DPayload = if (obj.get("d2d_payload")) |payload_value|
         try parseD2DPayloadValue(allocator, payload_value)
     else
@@ -148,6 +234,8 @@ pub fn parseTaskExecuteContent(allocator: std.mem.Allocator, json: []const u8) !
     return .{
         .task_id = task_id,
         .prompt = prompt,
+        .delegation = delegation,
+        .room_context = room_context,
         .d2d_payload = d2d_payload,
     };
 }
@@ -776,7 +864,7 @@ pub const ErrorContent = struct {
     message: []const u8,
     retryable: bool,
     related_id: ?[]const u8 = null,
-    details_json: ?[]const u8 = null,
+    details: ?[]const u8 = null,
 };
 
 pub fn serializeTaskAccepted(allocator: std.mem.Allocator, content: TaskAcceptedContent) ![]u8 {
@@ -821,8 +909,8 @@ pub fn serializeError(allocator: std.mem.Allocator, content: ErrorContent) ![]u8
     if (content.related_id) |related_id| {
         try writer.print(",\"related_id\":{f}", .{std.json.fmt(related_id, .{})});
     }
-    if (content.details_json) |details_json| {
-        try writer.print(",\"details_json\":{f}", .{std.json.fmt(details_json, .{})});
+    if (content.details) |details| {
+        try writer.print(",\"details\":{s}", .{details});
     }
     try writer.writeAll("}}");
 
@@ -1605,6 +1693,20 @@ test "parseContextAssignContent rejects malformed soul shape" {
     );
 }
 
+test "parseTaskExecuteContent rejects unsupported delegation mode" {
+    const testing = std.testing;
+    const result = parseTaskExecuteContent(testing.allocator,
+        \\{"task_id":"task-1","prompt":"hello","delegation":{"mode":"remote_only"}}
+    );
+    if (result) |content| {
+        var mutable = content;
+        mutable.deinit(testing.allocator);
+        return error.TestExpectedError;
+    } else |err| {
+        try testing.expectEqual(error.InvalidTaskExecuteDelegationMode, err);
+    }
+}
+
 test "serializeTaskResult emits v1 task.result envelope" {
     const testing = std.testing;
     const json = try serializeTaskResult(testing.allocator, .{
@@ -1643,6 +1745,34 @@ test "serializeTaskResult emits v1 task.result envelope" {
     try testing.expect(content.get("structured_output") == null);
     try testing.expect(content.get("error_code") == null);
     try testing.expect(content.get("error_message") == null);
+}
+
+test "serializeError emits details field instead of details_json" {
+    const testing = std.testing;
+    const json = try serializeError(testing.allocator, .{
+        .meta = .{
+            .id = "reply-error-1",
+            .agent_id = "@agent:hs",
+            .reply_to = "req-1",
+            .causation_id = "cause-1",
+            .ts = 1,
+            .attempt = 1,
+        },
+        .code = "idempotency_conflict",
+        .message = "duplicate request id reused with different payload",
+        .retryable = false,
+        .related_id = "req-1",
+        .details = "{\"stored_payload_hash\":\"abc\",\"incoming_payload_hash\":\"def\"}",
+    });
+    defer testing.allocator.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+
+    const content = parsed.value.object.get("content").?.object;
+    try testing.expect(content.get("details") != null);
+    try testing.expect(content.get("details_json") == null);
+    try testing.expectEqualStrings("abc", content.get("details").?.object.get("stored_payload_hash").?.string);
 }
 
 test "serializeTaskProgress emits v1 task.progress envelope" {

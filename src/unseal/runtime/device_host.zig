@@ -224,6 +224,13 @@ fn makeResponseId(allocator: std.mem.Allocator, prefix: []const u8, request_id: 
     return std.fmt.allocPrint(allocator, "{s}-{s}", .{ prefix, request_id });
 }
 
+fn hashPayloadJson(allocator: std.mem.Allocator, payload_json: []const u8) ![]u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload_json, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return try allocator.dupe(u8, hex[0..]);
+}
+
 fn buildErrorMeta(
     allocator: std.mem.Allocator,
     envelope: *const a2d_protocol_mod.ParsedEnvelope,
@@ -260,7 +267,7 @@ fn buildLeaseMismatchError(
 ) !a2d_protocol_mod.ErrorContent {
     var meta = try buildErrorMeta(allocator, envelope, fallback_agent_id);
     errdefer meta.deinit(allocator);
-    const details_json = try std.fmt.allocPrint(
+    const details = try std.fmt.allocPrint(
         allocator,
         "{{\"expected_lease_id\":{f},\"received_lease_id\":{f}}}",
         .{
@@ -268,7 +275,7 @@ fn buildLeaseMismatchError(
             std.json.fmt(envelope.lease_id orelse "", .{}),
         },
     );
-    errdefer allocator.free(details_json);
+    errdefer allocator.free(details);
     return .{
         .meta = .{
             .id = meta.id,
@@ -284,8 +291,70 @@ fn buildLeaseMismatchError(
         .message = "execution lease does not match active runtime lease",
         .retryable = true,
         .related_id = envelope.id,
-        .details_json = details_json,
+        .details = details,
     };
+}
+
+fn buildIdempotencyConflictError(
+    allocator: std.mem.Allocator,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    fallback_agent_id: []const u8,
+    stored_payload_hash: []const u8,
+    incoming_payload_json: []const u8,
+) !a2d_protocol_mod.ErrorContent {
+    var meta = try buildErrorMeta(allocator, envelope, fallback_agent_id);
+    errdefer meta.deinit(allocator);
+    const incoming_payload_hash = try hashPayloadJson(allocator, incoming_payload_json);
+    defer allocator.free(incoming_payload_hash);
+    const details = try std.fmt.allocPrint(
+        allocator,
+        "{{\"stored_payload_hash\":{f},\"incoming_payload_hash\":{f}}}",
+        .{
+            std.json.fmt(stored_payload_hash, .{}),
+            std.json.fmt(incoming_payload_hash, .{}),
+        },
+    );
+    errdefer allocator.free(details);
+    return .{
+        .meta = .{
+            .id = meta.id,
+            .agent_id = meta.agent_id,
+            .lease_id = meta.lease_id,
+            .reply_to = meta.reply_to,
+            .causation_id = meta.causation_id,
+            .ts = meta.ts,
+            .attempt = meta.attempt,
+            .deadline_ms = meta.deadline_ms,
+        },
+        .code = "idempotency_conflict",
+        .message = "duplicate request id reused with different payload",
+        .retryable = false,
+        .related_id = envelope.id,
+        .details = details,
+    };
+}
+
+fn buildIdempotencyConflictErrorJson(
+    allocator: std.mem.Allocator,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    fallback_agent_id: []const u8,
+    stored_payload_hash: []const u8,
+    incoming_payload_json: []const u8,
+) ![]u8 {
+    const error_content = try buildIdempotencyConflictError(
+        allocator,
+        envelope,
+        fallback_agent_id,
+        stored_payload_hash,
+        incoming_payload_json,
+    );
+    defer allocator.free(error_content.meta.id);
+    defer allocator.free(error_content.meta.agent_id);
+    defer if (error_content.meta.lease_id) |value| allocator.free(value);
+    defer if (error_content.meta.reply_to) |value| allocator.free(value);
+    defer if (error_content.meta.causation_id) |value| allocator.free(value);
+    defer if (error_content.details) |value| allocator.free(value);
+    return try a2d_protocol_mod.serializeError(allocator, error_content);
 }
 
 fn buildUnsupportedControlMessageError(
@@ -317,7 +386,7 @@ fn buildUnsupportedControlMessageError(
         .message = message,
         .retryable = false,
         .related_id = envelope.id,
-        .details_json = null,
+        .details = null,
     };
 }
 
@@ -378,7 +447,7 @@ fn buildUnsupportedInboundMessageError(
         .message = message,
         .retryable = false,
         .related_id = envelope.id,
-        .details_json = null,
+        .details = null,
     };
 }
 
@@ -410,7 +479,7 @@ fn buildUnsupportedInboundMessageErrorFromHeader(
         .message = message,
         .retryable = false,
         .related_id = header.id,
-        .details_json = null,
+        .details = null,
     };
 }
 
@@ -831,6 +900,7 @@ pub const DeviceRuntimeHost = struct {
         execution: *const a2d_entry_mod.ExecutionOutcome,
         tracker_agent_id: ?[]const u8,
         tracker_message_id: ?[]const u8,
+        request_json: []const u8,
     ) !void {
         const agent_memory = self.agent_memory_cache.get(execution.execution_request.agent_id);
         const room_memory = if (execution.execution_request.room_id) |room_id| blk: {
@@ -895,6 +965,7 @@ pub const DeviceRuntimeHost = struct {
                     execution.execution_request.sender_device_id,
                     agent_id,
                     message_id,
+                    request_json,
                     reply_json,
                 );
             }
@@ -907,6 +978,7 @@ pub const DeviceRuntimeHost = struct {
         execution: *const a2d_entry_mod.ExecutionOutcome,
         tracker_agent_id: ?[]const u8,
         tracker_message_id: ?[]const u8,
+        request_json: []const u8,
     ) !void {
         const cloud_skills = try self.buildCloudSkillEntries(execution.execution_request.agent_id);
         defer freeSkillEntries(self.allocator, cloud_skills);
@@ -968,6 +1040,7 @@ pub const DeviceRuntimeHost = struct {
                     execution.execution_request.sender_device_id,
                     agent_id,
                     message_id,
+                    request_json,
                     reply_json,
                 );
             }
@@ -1160,7 +1233,7 @@ pub const DeviceRuntimeHost = struct {
             .message = "requested capability is not available on this device",
             .retryable = false,
             .related_id = envelope.id,
-            .details_json = null,
+            .details = null,
         };
         try bridge.sendError(.{
             .user_id = sender_user_id,
@@ -1201,6 +1274,7 @@ pub const DeviceRuntimeHost = struct {
         envelope: *const a2d_protocol_mod.ParsedEnvelope,
         sender_user_id: []const u8,
         sender_device_id: []const u8,
+        request_json: []const u8,
     ) !void {
         const agent_id = envelope.agent_id orelse sender_user_id;
         const message_id = envelope.id orelse return;
@@ -1275,6 +1349,7 @@ pub const DeviceRuntimeHost = struct {
             sender_device_id,
             agent_id,
             message_id,
+            request_json,
             accepted_json,
         );
     }
@@ -1300,9 +1375,9 @@ pub const DeviceRuntimeHost = struct {
                 const error_content = try buildUnsupportedInboundMessageErrorFromHeader(self.allocator, &header, sender_user_id);
                 defer self.allocator.free(error_content.meta.id);
                 defer self.allocator.free(error_content.meta.agent_id);
-                if (error_content.meta.lease_id) |value| self.allocator.free(value);
-                if (error_content.meta.reply_to) |value| self.allocator.free(value);
-                if (error_content.meta.causation_id) |value| self.allocator.free(value);
+                defer if (error_content.meta.lease_id) |value| self.allocator.free(value);
+                defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+                defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
                 defer self.allocator.free(error_content.message);
                 try bridge.sendError(.{
                     .user_id = sender_user_id,
@@ -1360,9 +1435,9 @@ pub const DeviceRuntimeHost = struct {
                 const error_content = try buildUnsupportedInboundMessageError(self.allocator, &envelope, sender_user_id, unsupported_msgtype);
                 defer self.allocator.free(error_content.meta.id);
                 defer self.allocator.free(error_content.meta.agent_id);
-                if (error_content.meta.lease_id) |value| self.allocator.free(value);
-                if (error_content.meta.reply_to) |value| self.allocator.free(value);
-                if (error_content.meta.causation_id) |value| self.allocator.free(value);
+                defer if (error_content.meta.lease_id) |value| self.allocator.free(value);
+                defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+                defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
                 defer self.allocator.free(error_content.message);
                 try bridge.sendError(.{
                     .user_id = sender_user_id,
@@ -1387,9 +1462,9 @@ pub const DeviceRuntimeHost = struct {
                 const error_content = try buildUnsupportedControlMessageError(self.allocator, &envelope, sender_user_id, unsupported_msgtype);
                 defer self.allocator.free(error_content.meta.id);
                 defer self.allocator.free(error_content.meta.agent_id);
-                if (error_content.meta.lease_id) |value| self.allocator.free(value);
-                if (error_content.meta.reply_to) |value| self.allocator.free(value);
-                if (error_content.meta.causation_id) |value| self.allocator.free(value);
+                defer if (error_content.meta.lease_id) |value| self.allocator.free(value);
+                defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+                defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
                 defer self.allocator.free(error_content.message);
                 try bridge.sendError(.{
                     .user_id = sender_user_id,
@@ -1412,16 +1487,30 @@ pub const DeviceRuntimeHost = struct {
                     }
                 };
                 if (tracker_message_id) |message_id| {
-                    if (self.message_tracker.lookup(sender_user_id, sender_device_id, tracker_agent_id, message_id)) |replay| {
-                        switch (replay.state) {
-                            .terminal_reply, .accepted => {
-                                try self.sendToDevice(.{
-                                    .user_id = sender_user_id,
-                                    .device_id = sender_device_id,
-                                }, replay.message_json.?);
-                            },
-                        }
-                        return;
+                    switch (try self.message_tracker.resolve(sender_user_id, sender_device_id, tracker_agent_id, message_id, content_json)) {
+                        .missing => {},
+                        .replay => |replay| {
+                            try self.sendToDevice(.{
+                                .user_id = sender_user_id,
+                                .device_id = sender_device_id,
+                            }, replay.message_json.?);
+                            return;
+                        },
+                        .conflict => |conflict| {
+                            const reply_json = try buildIdempotencyConflictErrorJson(
+                                self.allocator,
+                                &envelope,
+                                sender_user_id,
+                                conflict.stored_payload_hash,
+                                content_json,
+                            );
+                            defer self.allocator.free(reply_json);
+                            try self.sendToDevice(.{
+                                .user_id = sender_user_id,
+                                .device_id = sender_device_id,
+                            }, reply_json);
+                            return;
+                        },
                     }
                 }
 
@@ -1445,10 +1534,10 @@ pub const DeviceRuntimeHost = struct {
                             const error_content = try buildLeaseMismatchError(self.allocator, &envelope, sender_user_id, lease.lease_id);
                             defer self.allocator.free(error_content.meta.id);
                             defer self.allocator.free(error_content.meta.agent_id);
-                            if (error_content.meta.lease_id) |value| self.allocator.free(value);
-                            if (error_content.meta.reply_to) |value| self.allocator.free(value);
-                            if (error_content.meta.causation_id) |value| self.allocator.free(value);
-                            self.allocator.free(error_content.details_json.?);
+                            defer if (error_content.meta.lease_id) |value| self.allocator.free(value);
+                            defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+                            defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
+                            defer if (error_content.details) |value| self.allocator.free(value);
 
                             const reply_json = try a2d_protocol_mod.serializeError(self.allocator, error_content);
                             defer self.allocator.free(reply_json);
@@ -1462,6 +1551,7 @@ pub const DeviceRuntimeHost = struct {
                                     sender_device_id,
                                     tracker_agent_id,
                                     message_id,
+                                    content_json,
                                     reply_json,
                                 );
                             }
@@ -1469,7 +1559,7 @@ pub const DeviceRuntimeHost = struct {
                         }
                     }
 
-                    try self.sendAcceptedReply(&envelope, sender_user_id, sender_device_id);
+                    try self.sendAcceptedReply(&envelope, sender_user_id, sender_device_id, content_json);
                     if (tracker_message_id) |message_id| {
                         accepted_tracker_agent_id = tracker_agent_id;
                         accepted_tracker_message_id = message_id;
@@ -1512,8 +1602,8 @@ pub const DeviceRuntimeHost = struct {
                 try self.sendContextRequest(value.sender_user_id, value.sender_device_id, value.reason);
             },
             .execution_ready => |execution| switch (execution.execution_request.mode) {
-                .conversational_turn => try self.executeTask(&envelope, &execution, envelope.agent_id, envelope.id),
-                .tool_call => try self.executeTool(&envelope, &execution, envelope.agent_id, envelope.id),
+                .conversational_turn => try self.executeTask(&envelope, &execution, envelope.agent_id, envelope.id, content_json),
+                .tool_call => try self.executeTool(&envelope, &execution, envelope.agent_id, envelope.id, content_json),
             },
         }
     }
@@ -2517,6 +2607,36 @@ test "DeviceRuntimeHost replays terminal reply for duplicate tool.execute reques
     try testing.expectEqualStrings(first_body, fixture.state.send_to_device_request.body.?);
 }
 
+test "DeviceRuntimeHost returns idempotency conflict for duplicate task.execute with different payload" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleTaskExecuteRaw("lease-current", "req-conflict");
+
+    const conflicting_task_execute_json =
+        \\{"v":1,"msgtype":"task.execute","id":"req-conflict","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"task_id":"task-1","prompt":"different prompt"}}
+    ;
+    try fixture.handleMessage(conflicting_task_execute_json);
+
+    try fixture.assertLatestProtocolError("idempotency_conflict", "duplicate request id reused with different payload");
+}
+
+test "DeviceRuntimeHost returns idempotency conflict for duplicate tool.execute with different payload" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleToolExecuteRaw("lease-current", "req-tool-conflict");
+
+    const conflicting_tool_execute_json =
+        \\{"v":1,"msgtype":"tool.execute","id":"req-tool-conflict","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"call_id":"call-1","tool_name":"calculator","arguments":{"operation":"subtract","values":[4,2]}}}
+    ;
+    try fixture.handleMessage(conflicting_tool_execute_json);
+
+    try fixture.assertLatestProtocolError("idempotency_conflict", "duplicate request id reused with different payload");
+}
+
 test "DeviceRuntimeHost clears accepted replay when execution fails before terminal reply" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
@@ -2662,8 +2782,7 @@ test "unknown msgtype emits explicit error reply" {
 }
 
 test "buildReplyMeta preserves inbound causation id" {
-    var envelope = try a2d_protocol_mod.parseEnvelope(
-        testing.allocator,
+    var envelope = try a2d_protocol_mod.parseEnvelope(testing.allocator,
         \\{"v":1,"msgtype":"capability.list","id":"req-1","agent_id":"agent-a","ts":2,"attempt":1,"reply_to":"upstream-1","causation_id":"cause-123","content":{"include_tools":true}}
     );
     defer envelope.deinit(testing.allocator);
@@ -2676,8 +2795,7 @@ test "buildReplyMeta preserves inbound causation id" {
 }
 
 test "buildErrorMeta preserves inbound causation id" {
-    var envelope = try a2d_protocol_mod.parseEnvelope(
-        testing.allocator,
+    var envelope = try a2d_protocol_mod.parseEnvelope(testing.allocator,
         \\{"v":1,"msgtype":"task.cancel","id":"req-2","agent_id":"agent-a","ts":2,"attempt":1,"causation_id":"cause-456","content":{"task_id":"task-1"}}
     );
     defer envelope.deinit(testing.allocator);
