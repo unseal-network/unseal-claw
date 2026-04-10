@@ -1,5 +1,6 @@
 const std = @import("std");
 const lease_mod = @import("lease.zig");
+const runtime_access = @import("../../runtime_access.zig");
 
 fn dupeOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]const u8 {
     if (value) |slice| return try allocator.dupe(u8, slice);
@@ -120,7 +121,10 @@ pub const RuntimeSpec = struct {
         spec.api_key = try allocator.dupe(u8, lease.api_key);
         spec.base_url = if (lease.base_url) |value| try canonicalizeBaseUrl(allocator, value) else null;
         spec.soul = try dupeOptional(allocator, lease.soul);
-        spec.runtime_access_override_json = try dupeOptional(allocator, lease.runtime_access_override_json);
+        spec.runtime_access_override_json = try runtime_access.canonicalizeAccessOverrideJson(
+            allocator,
+            lease.runtime_access_override_json,
+        );
         try spec.validate();
         return spec;
     }
@@ -134,7 +138,10 @@ pub const RuntimeSpec = struct {
         spec.api_key = try allocator.dupe(u8, self.api_key);
         spec.base_url = if (self.base_url) |value| try canonicalizeBaseUrl(allocator, value) else null;
         spec.soul = try dupeOptional(allocator, self.soul);
-        spec.runtime_access_override_json = try dupeOptional(allocator, self.runtime_access_override_json);
+        spec.runtime_access_override_json = try runtime_access.canonicalizeAccessOverrideJson(
+            allocator,
+            self.runtime_access_override_json,
+        );
         try spec.validate();
         return spec;
     }
@@ -149,8 +156,10 @@ pub const RuntimeSpec = struct {
         updateOptionalBytes(&hasher, self.base_url);
         updateOptionalBytes(&hasher, self.soul);
         if (self.runtime_access_override_json) |value| {
+            const canonical = try runtime_access.canonicalizeAccessOverrideJson(allocator, value);
+            defer allocator.free(canonical.?);
             hasher.update("runtime_access_override_json");
-            updateBytes(&hasher, value);
+            updateBytes(&hasher, canonical.?);
         }
 
         var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
@@ -397,7 +406,39 @@ test "RuntimeSpec canonicalizes trailing slash base_url forms" {
     try testing.expectEqualStrings(hash_a, hash_b);
 }
 
-test "RuntimeSpec fromLease preserves runtime access override and identity" {
+test "RuntimeSpec fromLease canonicalizes equivalent runtime access overrides" {
+    const testing = std.testing;
+
+    var lease_a = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
+    defer lease_a.deinit(testing.allocator);
+    lease_a.runtime_access_override_json = try testing.allocator.dupe(
+        u8,
+        "{ \"workspace_only\": true, \"autonomy_level\": \"read_only\" }",
+    );
+
+    var lease_b = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
+    defer lease_b.deinit(testing.allocator);
+    lease_b.runtime_access_override_json = try testing.allocator.dupe(
+        u8,
+        "{\"autonomy_level\":\"read_only\",\"workspace_only\":true}",
+    );
+
+    var spec_a = try RuntimeSpec.fromLease(testing.allocator, lease_a);
+    defer spec_a.deinit(testing.allocator);
+    var spec_b = try RuntimeSpec.fromLease(testing.allocator, lease_b);
+    defer spec_b.deinit(testing.allocator);
+
+    try testing.expectEqualStrings(spec_a.runtime_access_override_json.?, spec_b.runtime_access_override_json.?);
+    try testing.expect(spec_a.eql(spec_b));
+
+    const hash_a = try spec_a.computeIdentityHash(testing.allocator);
+    defer testing.allocator.free(hash_a);
+    const hash_b = try spec_b.computeIdentityHash(testing.allocator);
+    defer testing.allocator.free(hash_b);
+    try testing.expectEqualStrings(hash_a, hash_b);
+}
+
+test "RuntimeSpec identity changes when runtime access override semantics change" {
     const testing = std.testing;
 
     var lease_a = try makeLease(testing.allocator, "helpful", "{\"bucket\":\"one\"}", 100, 200);
@@ -413,8 +454,6 @@ test "RuntimeSpec fromLease preserves runtime access override and identity" {
     var spec_b = try RuntimeSpec.fromLease(testing.allocator, lease_b);
     defer spec_b.deinit(testing.allocator);
 
-    try testing.expectEqualStrings("{\"autonomy_level\":\"read_only\"}", spec_a.runtime_access_override_json.?);
-    try testing.expectEqualStrings("{\"autonomy_level\":\"full\"}", spec_b.runtime_access_override_json.?);
     try testing.expect(!spec_a.eql(spec_b));
 
     const hash_a = try spec_a.computeIdentityHash(testing.allocator);

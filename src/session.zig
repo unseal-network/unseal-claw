@@ -206,6 +206,17 @@ const AgentRuntime = struct {
     }
 };
 
+const SessionRuntimeSelection = struct {
+    agent_profile: ?config_types.NamedAgentConfig,
+    dedicated_runtime: ?*AgentRuntime,
+    selected_config: *const Config,
+    selected_tools: []const Tool,
+    selected_mem: ?Memory,
+    selected_session_store: ?memory_mod.SessionStore,
+    selected_response_cache: ?*memory_mod.cache.ResponseCache,
+    selected_mem_rt: ?*memory_mod.MemoryRuntime,
+};
+
 // ═══════════════════════════════════════════════════════════════════════════
 // SessionManager
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1263,6 +1274,29 @@ pub const SessionManager = struct {
         return runtime;
     }
 
+    fn selectRuntimeForSessionLocked(self: *SessionManager, session_key: []const u8) !SessionRuntimeSelection {
+        const agent_profile = findProfileForSessionKey(self.config, session_key);
+        const parsed_agent_id = parseAgentIdFromSessionKey(session_key);
+        const dedicated_runtime = if (self.shouldUseDedicatedRuntime(parsed_agent_id, agent_profile))
+            try self.getOrCreateAgentRuntimeLocked(parsed_agent_id, agent_profile)
+        else
+            null;
+
+        return .{
+            .agent_profile = agent_profile,
+            .dedicated_runtime = dedicated_runtime,
+            .selected_config = if (dedicated_runtime) |rt| &rt.config else self.config,
+            .selected_tools = if (dedicated_runtime) |rt| rt.tools else self.tools,
+            .selected_mem = if (dedicated_runtime) |rt| rt.mem else self.mem,
+            .selected_session_store = if (dedicated_runtime) |rt| rt.session_store else self.session_store,
+            .selected_response_cache = if (dedicated_runtime) |rt| rt.response_cache else self.response_cache,
+            .selected_mem_rt = if (dedicated_runtime) |rt|
+                (if (rt.mem_rt) |*v| v else null)
+            else
+                self.mem_rt,
+        };
+    }
+
     fn pruneUnusedAgentRuntimesLocked(self: *SessionManager) void {
         if (self.agent_runtimes.count() == 0) return;
 
@@ -1302,7 +1336,8 @@ pub const SessionManager = struct {
         defer self.mutex.unlock();
 
         if (self.sessions.get(session_key)) |session| {
-            runtime_access.applySessionAccessFromConfig(&session.agent, self.config);
+            const selection = try self.selectRuntimeForSessionLocked(session_key);
+            runtime_access.applySessionAccessFromConfig(&session.agent, selection.selected_config);
             session.last_active = std.time.timestamp();
             return session;
         }
@@ -1325,22 +1360,14 @@ pub const SessionManager = struct {
             if (session.owned_provider_api_key) |key| self.allocator.free(key);
         };
 
-        const agent_profile = findProfileForSessionKey(self.config, session_key);
-        const parsed_agent_id = parseAgentIdFromSessionKey(session_key);
-        const dedicated_runtime = if (self.shouldUseDedicatedRuntime(parsed_agent_id, agent_profile))
-            try self.getOrCreateAgentRuntimeLocked(parsed_agent_id, agent_profile)
-        else
-            null;
-
-        const selected_config: *const Config = if (dedicated_runtime) |rt| &rt.config else self.config;
-        const selected_tools: []const Tool = if (dedicated_runtime) |rt| rt.tools else self.tools;
-        const selected_mem: ?Memory = if (dedicated_runtime) |rt| rt.mem else self.mem;
-        const selected_session_store: ?memory_mod.SessionStore = if (dedicated_runtime) |rt| rt.session_store else self.session_store;
-        const selected_response_cache: ?*memory_mod.cache.ResponseCache = if (dedicated_runtime) |rt| rt.response_cache else self.response_cache;
-        const selected_mem_rt: ?*memory_mod.MemoryRuntime = if (dedicated_runtime) |rt|
-            (if (rt.mem_rt) |*v| v else null)
-        else
-            self.mem_rt;
+        const selection = try self.selectRuntimeForSessionLocked(session_key);
+        const agent_profile = selection.agent_profile;
+        const selected_config = selection.selected_config;
+        const selected_tools = selection.selected_tools;
+        const selected_mem = selection.selected_mem;
+        const selected_session_store = selection.selected_session_store;
+        const selected_response_cache = selection.selected_response_cache;
+        const selected_mem_rt = selection.selected_mem_rt;
 
         // In unseal mode, config.default_model is null (zero-config). Patch a
         // shallow copy with the cloud-provided override so fromConfigWithProfile
@@ -2988,6 +3015,49 @@ test "getOrCreate named agent workspace override creates dedicated runtime" {
     const session = try sm.getOrCreate("agent:helper-bot:telegram:direct:42");
     try expectPathEndsWith(session.agent.workspace_dir, "agents/helper-workspace");
     try testing.expectEqual(@as(usize, 1), sm.agent_runtimes.count());
+}
+
+test "getOrCreate reuses dedicated runtime session without access drift" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(base);
+    const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
+    defer testing.allocator.free(config_path);
+
+    const agents = [_]NamedAgentConfig{
+        .{
+            .name = "Helper Bot",
+            .provider = "openrouter",
+            .model = "test/mock-model",
+            .workspace_path = "agents/helper-workspace",
+        },
+    };
+
+    var cfg = testConfig();
+    cfg.workspace_dir = base;
+    cfg.config_path = config_path;
+    cfg.agents = &agents;
+    runtime_access.injectResolvedAccessConfig(&cfg, runtime_access.resolveAccess(.{
+        .autonomy_level = .read_only,
+    }));
+
+    var mock = MockProvider{ .response = "ok" };
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    defer sm.deinit();
+
+    const session = try sm.getOrCreate("agent:helper-bot:telegram:direct:42");
+    try testing.expect(session.agent.exec_security == .full);
+    try testing.expect(session.agent.exec_ask == .off);
+
+    session.agent.exec_security = .deny;
+    session.agent.exec_ask = .always;
+
+    const reused = try sm.getOrCreate("agent:helper-bot:telegram:direct:42");
+    try testing.expect(reused == session);
+    try testing.expect(reused.agent.exec_security == .full);
+    try testing.expect(reused.agent.exec_ask == .off);
 }
 
 test "claim gate blocks unverified peer when dm_scope is main" {

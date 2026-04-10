@@ -318,6 +318,25 @@ fn deriveExecAsk(level: config_mod.AutonomyLevel) ExecAsk {
     };
 }
 
+pub fn canonicalizeAccessOverrideJson(
+    allocator: std.mem.Allocator,
+    runtime_access_override_json: ?[]const u8,
+) !?[]u8 {
+    const raw = runtime_access_override_json orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidRuntimeAccessOverride;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const parsed = try std.json.parseFromSlice(AccessOverride, arena.allocator(), trimmed, .{
+        .ignore_unknown_fields = true,
+    });
+    return try std.json.Stringify.valueAlloc(allocator, parsed.value, .{
+        .emit_null_optional_fields = false,
+    });
+}
+
 fn parseAccessOverrideJsonOwned(
     allocator: std.mem.Allocator,
     runtime_access_override_json: ?[]const u8,
@@ -668,4 +687,25 @@ test "resolve access from config lets explicit override win" {
     try std.testing.expect(!resolved.config.workspace_only);
     try std.testing.expect(resolved.config.exec_security == .full);
     try std.testing.expect(resolved.config.exec_ask == .off);
+}
+
+test "canonicalize access override json ignores formatting and field order" {
+    const testing = std.testing;
+
+    const canonical_a = try canonicalizeAccessOverrideJson(
+        testing.allocator,
+        "{ \"workspace_only\": true, \"autonomy_level\": \"read_only\" }",
+    );
+    defer testing.allocator.free(canonical_a.?);
+    const canonical_b = try canonicalizeAccessOverrideJson(
+        testing.allocator,
+        "{\"autonomy_level\":\"read_only\",\"workspace_only\":true}",
+    );
+    defer testing.allocator.free(canonical_b.?);
+
+    try testing.expectEqualStrings(canonical_a.?, canonical_b.?);
+    try testing.expectEqualStrings(
+        "{\"autonomy_level\":\"read_only\",\"workspace_only\":true}",
+        canonical_a.?,
+    );
 }

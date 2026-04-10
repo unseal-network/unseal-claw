@@ -1,4 +1,5 @@
 const std = @import("std");
+const runtime_access = @import("../../runtime_access.zig");
 
 fn dupeOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
     if (value) |slice| {
@@ -204,8 +205,10 @@ pub const RuntimeLease = struct {
         updateOptionalBytes(&hasher, lease.soul);
         updateOptionalBytes(&hasher, lease.sts);
         if (lease.runtime_access_override_json) |value| {
+            const canonical = try runtime_access.canonicalizeAccessOverrideJson(allocator, value);
+            defer allocator.free(canonical.?);
             hasher.update("runtime_access_override_json");
-            updateBytes(&hasher, value);
+            updateBytes(&hasher, canonical.?);
         }
         updateInt64(&hasher, lease.expires_at_ms);
 
@@ -412,6 +415,45 @@ test "RuntimeLease content hash changes when runtime access override changes" {
     defer testing.allocator.free(hash_b);
 
     try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
+}
+
+test "RuntimeLease content hash ignores runtime access override json formatting" {
+    const testing = std.testing;
+
+    var lease_a = RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+        .sts = null,
+        .runtime_access_override_json = try testing.allocator.dupe(
+            u8,
+            "{ \"workspace_only\": true, \"autonomy_level\": \"read_only\" }",
+        ),
+        .assigned_at_ms = 100,
+        .expires_at_ms = 200,
+        .content_hash = &.{},
+    };
+    defer lease_a.deinit(testing.allocator);
+
+    var lease_b = try lease_a.clone(testing.allocator);
+    defer lease_b.deinit(testing.allocator);
+    testing.allocator.free(lease_b.runtime_access_override_json.?);
+    lease_b.runtime_access_override_json = try testing.allocator.dupe(
+        u8,
+        "{\"autonomy_level\":\"read_only\",\"workspace_only\":true}",
+    );
+
+    const hash_a = try RuntimeLease.computeContentHash(testing.allocator, lease_a);
+    defer testing.allocator.free(hash_a);
+    const hash_b = try RuntimeLease.computeContentHash(testing.allocator, lease_b);
+    defer testing.allocator.free(hash_b);
+
+    try testing.expectEqualStrings(hash_a, hash_b);
 }
 
 test "RuntimeLease clone releases partial allocations on failure" {
