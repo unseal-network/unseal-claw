@@ -287,7 +287,39 @@ fn buildLeaseMismatchError(
             .deadline_ms = meta.deadline_ms,
         },
         .code = "lease_mismatch",
-        .message = "execution lease does not match active runtime lease",
+        .message = "request lease does not match active runtime lease",
+        .retryable = true,
+        .related_id = envelope.id,
+        .details = details,
+    };
+}
+
+fn buildLeaseMissingError(
+    allocator: std.mem.Allocator,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    fallback_agent_id: []const u8,
+) !a2d_protocol_mod.ErrorContent {
+    var meta = try buildErrorMeta(allocator, envelope, fallback_agent_id);
+    errdefer meta.deinit(allocator);
+    const details = try std.fmt.allocPrint(
+        allocator,
+        "{{\"received_lease_id\":{f}}}",
+        .{std.json.fmt(envelope.lease_id orelse "", .{})},
+    );
+    errdefer allocator.free(details);
+    return .{
+        .meta = .{
+            .id = meta.id,
+            .agent_id = meta.agent_id,
+            .lease_id = meta.lease_id,
+            .reply_to = meta.reply_to,
+            .causation_id = meta.causation_id,
+            .ts = meta.ts,
+            .attempt = meta.attempt,
+            .deadline_ms = meta.deadline_ms,
+        },
+        .code = "lease_missing",
+        .message = "request lease cannot be validated because no active runtime lease is installed",
         .retryable = true,
         .related_id = envelope.id,
         .details = details,
@@ -510,6 +542,102 @@ fn buildInvalidPayloadError(
         .related_id = envelope.id,
         .details = details,
     };
+}
+
+fn sendContextRefreshAfterLeaseError(
+    self: *DeviceRuntimeHost,
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+) void {
+    self.sendContextRequest(sender_user_id, sender_device_id, "lease-mismatch-refresh") catch |err| {
+        log.warn("unseal_runtime: failed to refresh context after lease error for {s}/{s}: {}", .{
+            sender_user_id,
+            sender_device_id,
+            err,
+        });
+    };
+}
+
+fn handleLeaseBoundCapabilityRequest(
+    self: *DeviceRuntimeHost,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+    now_ms: i64,
+) !bool {
+    if (envelope.lease_id == null) {
+        var bridge = reply_bridge_mod.ReplyBridge.init(
+            self.allocator,
+            @ptrCast(self),
+            DeviceRuntimeHost.sendReply,
+            DeviceRuntimeHost.persistRoomEvent,
+        );
+        const error_content = try buildInvalidPayloadError(self.allocator, envelope, sender_user_id, error.MissingLeaseId);
+        defer self.allocator.free(error_content.meta.id);
+        defer self.allocator.free(error_content.meta.agent_id);
+        defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+        defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
+        defer self.allocator.free(error_content.message);
+        defer if (error_content.details) |value| self.allocator.free(value);
+        try bridge.sendError(.{
+            .user_id = sender_user_id,
+            .device_id = sender_device_id,
+        }, error_content);
+        return true;
+    }
+
+    var active_lease = try self.lease_store.loadActiveForSender(
+        self.allocator,
+        sender_user_id,
+        sender_device_id,
+        now_ms,
+    );
+    defer if (active_lease) |*value| value.deinit(self.allocator);
+
+    if (active_lease == null) {
+        var bridge = reply_bridge_mod.ReplyBridge.init(
+            self.allocator,
+            @ptrCast(self),
+            DeviceRuntimeHost.sendReply,
+            DeviceRuntimeHost.persistRoomEvent,
+        );
+        const error_content = try buildLeaseMissingError(self.allocator, envelope, sender_user_id);
+        defer self.allocator.free(error_content.meta.id);
+        defer self.allocator.free(error_content.meta.agent_id);
+        defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+        defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
+        defer if (error_content.details) |value| self.allocator.free(value);
+        try bridge.sendError(.{
+            .user_id = sender_user_id,
+            .device_id = sender_device_id,
+        }, error_content);
+        sendContextRefreshAfterLeaseError(self, sender_user_id, sender_device_id);
+        return true;
+    }
+
+    const current_lease = active_lease.?;
+    if (!std.mem.eql(u8, current_lease.lease_id, envelope.lease_id.?)) {
+        var bridge = reply_bridge_mod.ReplyBridge.init(
+            self.allocator,
+            @ptrCast(self),
+            DeviceRuntimeHost.sendReply,
+            DeviceRuntimeHost.persistRoomEvent,
+        );
+        const error_content = try buildLeaseMismatchError(self.allocator, envelope, sender_user_id, current_lease.lease_id);
+        defer self.allocator.free(error_content.meta.id);
+        defer self.allocator.free(error_content.meta.agent_id);
+        defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
+        defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
+        defer if (error_content.details) |value| self.allocator.free(value);
+        try bridge.sendError(.{
+            .user_id = sender_user_id,
+            .device_id = sender_device_id,
+        }, error_content);
+        sendContextRefreshAfterLeaseError(self, sender_user_id, sender_device_id);
+        return true;
+    }
+
+    return false;
 }
 
 fn buildErrorMetaFromHeader(
@@ -2520,39 +2648,13 @@ pub const DeviceRuntimeHost = struct {
         defer envelope.deinit(self.allocator);
 
         switch (envelope.msgtype) {
-            .capability_list => {
-                try self.handleCapabilityList(&envelope, sender_user_id, sender_device_id);
-                return;
-            },
-            .capability_describe => {
-                try self.handleCapabilityDescribe(&envelope, sender_user_id, sender_device_id);
-                return;
-            },
-            .skill_catalog => {
-                try self.handleSkillCatalog(&envelope, sender_user_id, sender_device_id);
-                return;
-            },
-            .skill_entries => {
-                try self.handleSkillEntries(&envelope, sender_user_id, sender_device_id);
-                return;
-            },
-            .skill_entry_stat => {
-                try self.handleSkillEntryStat(&envelope, sender_user_id, sender_device_id);
-                return;
-            },
-            .skill_entry_read => {
-                try self.handleSkillEntryRead(&envelope, sender_user_id, sender_device_id);
-                return;
-            },
-            .context_invalidate => {
-                try self.handleContextInvalidate(&envelope, sender_user_id, sender_device_id, now_ms);
-                return;
-            },
             .context_request,
             .task_accepted,
             .task_progress,
             .task_result,
             .tool_accepted,
+            .tool_progress,
+            .tool_output,
             .tool_result,
             .capability_list_result,
             .capability_describe_result,
@@ -2573,6 +2675,8 @@ pub const DeviceRuntimeHost = struct {
                     .context_request => "context.request",
                     .task_accepted => "task.accepted",
                     .tool_accepted => "tool.accepted",
+                    .tool_progress => "tool.progress",
+                    .tool_output => "tool.output",
                     .task_result => "task.result",
                     .tool_result => "tool.result",
                     .capability_list_result => "capability.list.result",
@@ -2599,29 +2703,43 @@ pub const DeviceRuntimeHost = struct {
                 }, error_content);
                 return;
             },
-            .tool_progress, .tool_output => {
-                var bridge = reply_bridge_mod.ReplyBridge.init(
-                    self.allocator,
-                    @ptrCast(self),
-                    sendReply,
-                    persistRoomEvent,
-                );
-                const unsupported_msgtype = switch (envelope.msgtype) {
-                    .tool_progress => "tool.progress",
-                    .tool_output => "tool.output",
-                    else => unreachable,
-                };
-                const error_content = try buildUnsupportedControlMessageError(self.allocator, &envelope, sender_user_id, unsupported_msgtype);
-                defer self.allocator.free(error_content.meta.id);
-                defer self.allocator.free(error_content.meta.agent_id);
-                defer if (error_content.meta.lease_id) |value| self.allocator.free(value);
-                defer if (error_content.meta.reply_to) |value| self.allocator.free(value);
-                defer if (error_content.meta.causation_id) |value| self.allocator.free(value);
-                defer self.allocator.free(error_content.message);
-                try bridge.sendError(.{
-                    .user_id = sender_user_id,
-                    .device_id = sender_device_id,
-                }, error_content);
+            else => {},
+        }
+
+        switch (envelope.msgtype) {
+            .capability_list, .capability_describe => {
+                if (try handleLeaseBoundCapabilityRequest(self, &envelope, sender_user_id, sender_device_id, now_ms)) return;
+            },
+            else => {},
+        }
+
+        switch (envelope.msgtype) {
+            .capability_list => {
+                try self.handleCapabilityList(&envelope, sender_user_id, sender_device_id);
+                return;
+            },
+            .capability_describe => {
+                try self.handleCapabilityDescribe(&envelope, sender_user_id, sender_device_id);
+                return;
+            },
+            .skill_catalog => {
+                try self.handleSkillCatalog(&envelope, sender_user_id, sender_device_id);
+                return;
+            },
+            .skill_entries => {
+                try self.handleSkillEntries(&envelope, sender_user_id, sender_device_id);
+                return;
+            },
+            .skill_entry_stat => {
+                try self.handleSkillEntryStat(&envelope, sender_user_id, sender_device_id);
+                return;
+            },
+            .skill_entry_read => {
+                try self.handleSkillEntryRead(&envelope, sender_user_id, sender_device_id);
+                return;
+            },
+            .context_invalidate => {
+                try self.handleContextInvalidate(&envelope, sender_user_id, sender_device_id, now_ms);
                 return;
             },
             else => {},
@@ -2700,13 +2818,7 @@ pub const DeviceRuntimeHost = struct {
                                     reply_json,
                                 );
                             }
-                            self.sendContextRequest(sender_user_id, sender_device_id, "lease-mismatch-refresh") catch |err| {
-                                log.warn("unseal_runtime: failed to refresh context after lease mismatch for {s}/{s}: {}", .{
-                                    sender_user_id,
-                                    sender_device_id,
-                                    err,
-                                });
-                            };
+                            sendContextRefreshAfterLeaseError(self, sender_user_id, sender_device_id);
                             return;
                         }
                     }
@@ -3028,26 +3140,50 @@ const DeviceHostFixture = struct {
     }
 
     fn handleCapabilityList(self: *DeviceHostFixture) !void {
+        try self.handleCapabilityListWithLease(null);
+    }
+
+    fn handleCapabilityListWithLease(self: *DeviceHostFixture, lease_id: ?[]const u8) !void {
         self.state.send_to_device_request.deinit();
         self.state.send_to_device_count = 0;
         self.state.clearSendToDeviceHistory();
 
-        const capability_list_json =
-            \\{"v":1,"msgtype":"capability.list","id":"req-cap-list","agent_id":"agent-a","ts":2,"attempt":1,"content":{"include_tools":true}}
-        ;
+        const capability_list_json = if (lease_id) |value|
+            try std.fmt.allocPrint(
+                self.allocator,
+                "{{\"v\":1,\"msgtype\":\"capability.list\",\"id\":\"req-cap-list\",\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"include_tools\":true}}}}",
+                .{std.json.fmt(value, .{})},
+            )
+        else
+            try self.allocator.dupe(
+                u8,
+                \\{"v":1,"msgtype":"capability.list","id":"req-cap-list","agent_id":"agent-a","ts":2,"attempt":1,"content":{"include_tools":true}}
+            );
+        defer self.allocator.free(capability_list_json);
         try self.host.handleVerifiedA2D("@alice:example.com", "device-a", capability_list_json, 1_700_000_000_001);
     }
 
     fn handleCapabilityDescribe(self: *DeviceHostFixture, name: []const u8) !void {
+        try self.handleCapabilityDescribeWithLease(name, null);
+    }
+
+    fn handleCapabilityDescribeWithLease(self: *DeviceHostFixture, name: []const u8, lease_id: ?[]const u8) !void {
         self.state.send_to_device_request.deinit();
         self.state.send_to_device_count = 0;
         self.state.clearSendToDeviceHistory();
 
-        const capability_describe_json = try std.fmt.allocPrint(
-            self.allocator,
-            "{{\"v\":1,\"msgtype\":\"capability.describe\",\"id\":\"req-cap-desc\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{{\"name\":{f}}}}}",
-            .{std.json.fmt(name, .{})},
-        );
+        const capability_describe_json = if (lease_id) |value|
+            try std.fmt.allocPrint(
+                self.allocator,
+                "{{\"v\":1,\"msgtype\":\"capability.describe\",\"id\":\"req-cap-desc\",\"agent_id\":\"agent-a\",\"lease_id\":{f},\"ts\":2,\"attempt\":1,\"content\":{{\"name\":{f}}}}}",
+                .{ std.json.fmt(value, .{}), std.json.fmt(name, .{}) },
+            )
+        else
+            try std.fmt.allocPrint(
+                self.allocator,
+                "{{\"v\":1,\"msgtype\":\"capability.describe\",\"id\":\"req-cap-desc\",\"agent_id\":\"agent-a\",\"ts\":2,\"attempt\":1,\"content\":{{\"name\":{f}}}}}",
+                .{std.json.fmt(name, .{})},
+            );
         defer self.allocator.free(capability_describe_json);
         try self.host.handleVerifiedA2D("@alice:example.com", "device-a", capability_describe_json, 1_700_000_000_001);
     }
@@ -3596,7 +3732,8 @@ test "DeviceRuntimeHost replies to capability.list with direct-callable tools" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
 
-    try fixture.handleCapabilityList();
+    try fixture.installLease("lease-current");
+    try fixture.handleCapabilityListWithLease("lease-current");
 
     try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_history.items.len);
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"capability.list.result\"") != null);
@@ -3610,7 +3747,8 @@ test "DeviceRuntimeHost replies to capability.describe for a known tool" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
 
-    try fixture.handleCapabilityDescribe("shell");
+    try fixture.installLease("lease-current");
+    try fixture.handleCapabilityDescribeWithLease("shell", "lease-current");
 
     try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_history.items.len);
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"capability.describe.result\"") != null);
@@ -3618,6 +3756,64 @@ test "DeviceRuntimeHost replies to capability.describe for a known tool" {
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"direct_callable\":true") != null);
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"invoke_via\":\"tool.execute\"") != null);
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"invoke_name\":\"shell\"") != null);
+}
+
+test "DeviceRuntimeHost rejects capability.list without lease_id" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleCapabilityList();
+
+    try fixture.assertLatestProtocolError("invalid_payload", "capability.list payload is invalid");
+}
+
+test "DeviceRuntimeHost rejects capability.describe without lease_id" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleCapabilityDescribe("shell");
+
+    try fixture.assertLatestProtocolError("invalid_payload", "capability.describe payload is invalid");
+}
+
+test "DeviceRuntimeHost rejects stale capability.list lease and refreshes context" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleCapabilityListWithLease("lease-stale");
+
+    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"code\":\"lease_mismatch\"") != null);
+    try expectLeaseMismatchDetails(
+        testing.allocator,
+        fixture.state.send_to_device_history.items[0],
+        "lease-current",
+        "lease-stale",
+    );
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"msgtype\":\"context.request\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"known_lease_id\":\"lease-current\"") != null);
+}
+
+test "DeviceRuntimeHost rejects stale capability.describe lease and refreshes context" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleCapabilityDescribeWithLease("shell", "lease-stale");
+
+    try testing.expectEqual(@as(usize, 2), fixture.state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"code\":\"lease_mismatch\"") != null);
+    try expectLeaseMismatchDetails(
+        testing.allocator,
+        fixture.state.send_to_device_history.items[0],
+        "lease-current",
+        "lease-stale",
+    );
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"msgtype\":\"context.request\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[1], "\"known_lease_id\":\"lease-current\"") != null);
 }
 
 test "DeviceRuntimeHost replies to capability.list with visible skills when requested" {
@@ -3650,13 +3846,13 @@ test "DeviceRuntimeHost replies to capability.list with visible skills when requ
     try host.handleVerifiedA2D(
         "@alice:example.com",
         "device-a",
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
+        \\{"v":1,"msgtype":"context.assign","id":"assign-cap-list","agent_id":"agent-a","lease_id":"lease-current","ts":1,"attempt":1,"content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":4102444800000}}
     ,
         1_700_000_000_000,
     );
 
     const capability_list_json =
-        \\{"v":1,"msgtype":"capability.list","id":"req-cap-list-skills","agent_id":"agent-a","ts":2,"attempt":1,"content":{"include_tools":true,"include_skills":true}}
+        \\{"v":1,"msgtype":"capability.list","id":"req-cap-list-skills","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"include_tools":true,"include_skills":true}}
     ;
     try host.handleVerifiedA2D("@alice:example.com", "device-a", capability_list_json, 1_700_000_000_001);
 
@@ -3700,13 +3896,13 @@ test "DeviceRuntimeHost replies to capability.describe for a visible skill" {
     try host.handleVerifiedA2D(
         "@alice:example.com",
         "device-a",
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
+        \\{"v":1,"msgtype":"context.assign","id":"assign-cap-skill","agent_id":"agent-a","lease_id":"lease-current","ts":1,"attempt":1,"content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":4102444800000}}
     ,
         1_700_000_000_000,
     );
 
     const capability_describe_json =
-        \\{"v":1,"msgtype":"capability.describe","id":"req-cap-skill","agent_id":"agent-a","ts":2,"attempt":1,"content":{"name":"Cloud Docs"}}
+        \\{"v":1,"msgtype":"capability.describe","id":"req-cap-skill","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"name":"Cloud Docs"}}
     ;
     try host.handleVerifiedA2D("@alice:example.com", "device-a", capability_describe_json, 1_700_000_000_001);
 
@@ -3746,13 +3942,13 @@ test "DeviceRuntimeHost replies to capability.describe for a local skill with ve
     try host.handleVerifiedA2D(
         "@alice:example.com",
         "device-a",
-        \\{"msgtype":"context.assign","content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":"2026-04-07T12:30:00Z"}}
+        \\{"v":1,"msgtype":"context.assign","id":"assign-cap-local-skill","agent_id":"agent-a","lease_id":"lease-current","ts":1,"attempt":1,"content":{"agent":{"id":"agent-a","apiKey":"sk-test","baseUrl":"https://api.example.com","provider":"openai","model":"gpt-4.1"},"soul":"Be helpful.","expires_at":4102444800000}}
     ,
         1_700_000_000_000,
     );
 
     const capability_describe_json =
-        \\{"v":1,"msgtype":"capability.describe","id":"req-cap-local-skill","agent_id":"agent-a","ts":2,"attempt":1,"content":{"name":"local-helper"}}
+        \\{"v":1,"msgtype":"capability.describe","id":"req-cap-local-skill","agent_id":"agent-a","lease_id":"lease-current","ts":2,"attempt":1,"content":{"name":"local-helper"}}
     ;
     try host.handleVerifiedA2D("@alice:example.com", "device-a", capability_describe_json, 1_700_000_000_001);
 
@@ -4635,7 +4831,7 @@ test "tool.progress emits explicit error reply" {
     defer fixture.deinit();
 
     try fixture.handleUnsupportedControlMessage("tool.progress", "req-tool-progress");
-    try fixture.assertUnsupportedControlMessageError("unsupported_control_message", "tool.progress is not supported yet");
+    try fixture.assertLatestProtocolError("unsupported_inbound_message", "tool.progress is not supported at device ingress");
 }
 
 test "tool.output emits explicit error reply" {
@@ -4643,7 +4839,7 @@ test "tool.output emits explicit error reply" {
     defer fixture.deinit();
 
     try fixture.handleUnsupportedControlMessage("tool.output", "req-tool-output");
-    try fixture.assertUnsupportedControlMessageError("unsupported_control_message", "tool.output is not supported yet");
+    try fixture.assertLatestProtocolError("unsupported_inbound_message", "tool.output is not supported at device ingress");
 }
 
 test "unknown msgtype emits explicit error reply" {
