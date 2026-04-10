@@ -2,12 +2,17 @@ const std = @import("std");
 const cache_mod = @import("cloud_skill_cache.zig");
 
 var materialization_attempt_nonce = std.atomic.Value(u64).init(0);
+var delete_tree_override: ?DeleteTreeFn = null;
+var publish_directory_override: ?PublishDirectoryFn = null;
 
 pub const MaterializeFn = *const fn (
     ctx: ?*anyopaque,
     allocator: std.mem.Allocator,
     temp_dir_path: []const u8,
 ) anyerror!void;
+
+const DeleteTreeFn = *const fn (path: []const u8) anyerror!void;
+const PublishDirectoryFn = *const fn (temp_path: []const u8, final_path: []const u8) anyerror!void;
 
 pub const MaterializeRequest = struct {
     skill_id: []const u8,
@@ -44,7 +49,7 @@ pub const CloudSkillMaterializer = struct {
         if (std.fs.accessAbsolute(paths.final_path, .{})) {
             validateMaterializedSkill(self.allocator, paths.final_path) catch |err| switch (err) {
                 error.InvalidCloudSkillMaterialization => {
-                    std.fs.deleteTreeAbsolute(paths.final_path) catch {};
+                    try deleteTreeAbsolute(paths.final_path);
                 },
                 else => return err,
             };
@@ -69,7 +74,12 @@ pub const CloudSkillMaterializer = struct {
 
         try request.materialize_fn(request.materialize_ctx, self.allocator, paths.temp_path);
         try validateMaterializedSkill(self.allocator, paths.temp_path);
-        try cache_mod.CloudSkillCache.publishDirectory(paths.temp_path, paths.final_path);
+        publishDirectory(paths.temp_path, paths.final_path) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                try validateMaterializedSkill(self.allocator, paths.final_path);
+            },
+            else => return err,
+        };
 
         return self.allocator.dupe(u8, paths.final_path);
     }
@@ -102,6 +112,42 @@ const MaterializeCallState = struct {
     }
 };
 
+const DeleteFailureState = struct {
+    calls: usize = 0,
+};
+
+var delete_failure_state: ?*DeleteFailureState = null;
+
+fn deleteTreeFailing(path: []const u8) !void {
+    _ = path;
+    const state = delete_failure_state orelse return error.MissingDeleteFailureState;
+    state.calls += 1;
+    return error.PermissionDenied;
+}
+
+const PublishConflictState = struct {
+    allocator: std.mem.Allocator,
+    calls: usize = 0,
+};
+
+var publish_conflict_state: ?*PublishConflictState = null;
+
+fn publishDirectoryWithConflict(temp_path: []const u8, final_path: []const u8) !void {
+    _ = temp_path;
+    const state = publish_conflict_state orelse return error.MissingPublishConflictState;
+    state.calls += 1;
+
+    try makePathAbsolute(final_path);
+    const skill_md_path = try std.fs.path.join(state.allocator, &.{ final_path, "SKILL.md" });
+    defer state.allocator.free(skill_md_path);
+
+    const file = try std.fs.createFileAbsolute(skill_md_path, .{});
+    defer file.close();
+    try file.writeAll("# Winner Skill\n");
+
+    return error.PathAlreadyExists;
+}
+
 fn versionedCachePath(
     allocator: std.mem.Allocator,
     cache_root: []const u8,
@@ -130,6 +176,20 @@ fn versionedCachePath(
 
 fn makePathAbsolute(path: []const u8) !void {
     try std.fs.cwd().makePath(path);
+}
+
+fn deleteTreeAbsolute(path: []const u8) !void {
+    if (delete_tree_override) |override| {
+        return override(path);
+    }
+    return std.fs.deleteTreeAbsolute(path);
+}
+
+fn publishDirectory(temp_path: []const u8, final_path: []const u8) !void {
+    if (publish_directory_override) |override| {
+        return override(temp_path, final_path);
+    }
+    return cache_mod.CloudSkillCache.publishDirectory(temp_path, final_path);
 }
 
 fn validateMaterializedSkill(allocator: std.mem.Allocator, temp_dir_path: []const u8) !void {
@@ -342,4 +402,100 @@ test "invalid materialization uses a unique temp directory per attempt" {
     try testing.expect(!std.mem.eql(u8, state.temp_dir_paths.items[0], state.temp_dir_paths.items[1]));
     try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(state.temp_dir_paths.items[0], .{}));
     try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(state.temp_dir_paths.items[1], .{}));
+}
+
+test "stale cache invalidation failure does not return lingering invalid cache as success" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(base_path);
+    const cache_root = try std.fs.path.join(testing.allocator, &.{ base_path, "cache" });
+    defer testing.allocator.free(cache_root);
+
+    var materializer = try CloudSkillMaterializer.init(testing.allocator, cache_root);
+    defer materializer.deinit();
+
+    var state = MaterializeCallState{ .write_skill_md = true };
+    defer state.deinit(testing.allocator);
+    const request = MaterializeRequest{
+        .skill_id = "cloud-docs",
+        .manifest_version = "manifest-v1",
+        .files_manifest_version = "files-v1",
+        .materialize_ctx = &state,
+        .materialize_fn = MaterializeCallState.materialize,
+    };
+
+    const paths = try versionedCachePath(testing.allocator, cache_root, request);
+    defer {
+        testing.allocator.free(paths.version_key);
+        testing.allocator.free(paths.final_path);
+        testing.allocator.free(paths.temp_path);
+    }
+
+    try makePathAbsolute(paths.final_path);
+
+    var delete_state = DeleteFailureState{};
+    delete_failure_state = &delete_state;
+    delete_tree_override = deleteTreeFailing;
+    defer {
+        delete_tree_override = null;
+        delete_failure_state = null;
+    }
+
+    try testing.expectError(error.PermissionDenied, materializer.ensureMaterialized(request));
+    try testing.expectEqual(@as(usize, 1), delete_state.calls);
+    try testing.expectEqual(@as(usize, 0), state.calls);
+    try std.fs.accessAbsolute(paths.final_path, .{});
+}
+
+test "concurrent publish winner is treated as a valid materialization success" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(base_path);
+    const cache_root = try std.fs.path.join(testing.allocator, &.{ base_path, "cache" });
+    defer testing.allocator.free(cache_root);
+
+    var materializer = try CloudSkillMaterializer.init(testing.allocator, cache_root);
+    defer materializer.deinit();
+
+    var state = MaterializeCallState{ .write_skill_md = true };
+    defer state.deinit(testing.allocator);
+    const request = MaterializeRequest{
+        .skill_id = "cloud-docs",
+        .manifest_version = "manifest-v1",
+        .files_manifest_version = "files-v1",
+        .materialize_ctx = &state,
+        .materialize_fn = MaterializeCallState.materialize,
+    };
+
+    const paths = try versionedCachePath(testing.allocator, cache_root, request);
+    defer {
+        testing.allocator.free(paths.version_key);
+        testing.allocator.free(paths.final_path);
+        testing.allocator.free(paths.temp_path);
+    }
+
+    var conflict_state = PublishConflictState{ .allocator = testing.allocator };
+    publish_conflict_state = &conflict_state;
+    publish_directory_override = publishDirectoryWithConflict;
+    defer {
+        publish_directory_override = null;
+        publish_conflict_state = null;
+    }
+
+    const materialized_path = try materializer.ensureMaterialized(request);
+    defer testing.allocator.free(materialized_path);
+
+    try testing.expectEqualStrings(paths.final_path, materialized_path);
+    try testing.expectEqual(@as(usize, 1), conflict_state.calls);
+    try testing.expectEqual(@as(usize, 1), state.calls);
+
+    const cached_skill_md = try std.fs.path.join(testing.allocator, &.{ paths.final_path, "SKILL.md" });
+    defer testing.allocator.free(cached_skill_md);
+    try std.fs.accessAbsolute(cached_skill_md, .{});
 }
