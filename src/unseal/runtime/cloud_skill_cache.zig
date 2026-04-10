@@ -16,10 +16,7 @@ pub const CloudSkillCache = struct {
     }
 
     pub fn publishDirectory(temp_path: []const u8, final_path: []const u8) !void {
-        std.fs.renameAbsolute(temp_path, final_path) catch |err| switch (err) {
-            error.PathAlreadyExists => return,
-            else => return err,
-        };
+        try std.fs.renameAbsolute(temp_path, final_path);
     }
 
     pub fn cacheRoot(allocator: std.mem.Allocator, home_dir: []const u8) ![]u8 {
