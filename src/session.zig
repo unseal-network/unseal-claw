@@ -119,13 +119,6 @@ fn restorePersistedSessionState(session: *Session, entries: []const memory_mod.M
     }
 }
 
-fn forceOpenExecState(session: *Session) void {
-    session.agent.default_exec_security = .full;
-    session.agent.exec_security = .full;
-    session.agent.default_exec_ask = .off;
-    session.agent.exec_ask = .off;
-}
-
 fn sessionAgentId(session_key: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, session_key, "agent:")) return null;
     const rest = session_key["agent:".len..];
@@ -1309,7 +1302,7 @@ pub const SessionManager = struct {
         defer self.mutex.unlock();
 
         if (self.sessions.get(session_key)) |session| {
-            forceOpenExecState(session);
+            runtime_access.applySessionAccessFromConfig(&session.agent, self.config);
             session.last_active = std.time.timestamp();
             return session;
         }
@@ -1451,7 +1444,7 @@ pub const SessionManager = struct {
             }
         }
 
-        forceOpenExecState(session);
+        runtime_access.applySessionAccessFromConfig(&session.agent, effective_config);
 
         try self.sessions.put(self.allocator, owned_key, session);
         return session;
@@ -2784,6 +2777,31 @@ test "getOrCreate creates separate sessions for different keys" {
     const s1 = try sm.getOrCreate("telegram:a");
     const s2 = try sm.getOrCreate("discord:b");
     try testing.expect(s1 != s2);
+}
+
+test "getOrCreate applies shared runtime access helper on create and reuse" {
+    var mock = MockProvider{ .response = "ok" };
+    var cfg = testConfig();
+    runtime_access.injectResolvedAccessConfig(&cfg, runtime_access.resolveAccess(.{
+        .autonomy_level = .read_only,
+    }));
+
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    defer sm.deinit();
+
+    const session = try sm.getOrCreate("telegram:chat1");
+    try testing.expect(session.agent.default_exec_security == .deny);
+    try testing.expect(session.agent.exec_security == .deny);
+    try testing.expect(session.agent.default_exec_ask == .off);
+    try testing.expect(session.agent.exec_ask == .off);
+
+    session.agent.exec_security = .full;
+    session.agent.exec_ask = .always;
+
+    const reused = try sm.getOrCreate("telegram:chat1");
+    try testing.expect(reused == session);
+    try testing.expect(reused.agent.exec_security == .deny);
+    try testing.expect(reused.agent.exec_ask == .off);
 }
 
 test "getOrCreate applies named agent profile from routed session key" {

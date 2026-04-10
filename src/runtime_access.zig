@@ -1,6 +1,7 @@
 const std = @import("std");
 const agent_mod = @import("agent/root.zig");
 const config_mod = @import("config.zig");
+const config_types = @import("config_types.zig");
 const security_policy = @import("security/policy.zig");
 
 pub const OPEN_ALLOWED_COMMANDS = [_][]const u8{"*"};
@@ -78,32 +79,42 @@ pub const ResolvedAccess = struct {
 
 pub fn resolveAccess(override: ?AccessOverride) ResolvedAccess {
     var access = OPEN_ACCESS;
-
-    if (override) |resolved_override| {
-        if (resolved_override.autonomy_level) |value| access.autonomy_level = value;
-        if (resolved_override.workspace_only) |value| access.workspace_only = value;
-        if (resolved_override.allowed_commands) |value| access.allowed_commands = value;
-        if (resolved_override.allowed_paths) |value| access.allowed_paths = value;
-        if (resolved_override.max_actions_per_hour) |value| access.max_actions_per_hour = value;
-        if (resolved_override.require_approval_for_medium_risk) |value| access.require_approval_for_medium_risk = value;
-        if (resolved_override.block_high_risk_commands) |value| access.block_high_risk_commands = value;
-        if (resolved_override.allow_raw_url_chars) |value| access.allow_raw_url_chars = value;
-        if (resolved_override.http_enabled) |value| access.http_enabled = value;
-        if (resolved_override.http_allowed_domains) |value| access.http_allowed_domains = value;
-        if (resolved_override.http_max_response_size) |value| access.http_max_response_size = value;
-        if (resolved_override.http_timeout_secs) |value| access.http_timeout_secs = value;
-        if (resolved_override.browser_enabled) |value| access.browser_enabled = value;
-        if (resolved_override.browser_open_domains) |value| access.browser_open_domains = value;
-        if (resolved_override.screenshot_enabled) |value| access.screenshot_enabled = value;
-        if (resolved_override.sandbox_enabled) |value| access.sandbox_enabled = value;
-        if (resolved_override.exec_security) |value| access.exec_security = value;
-        if (resolved_override.exec_ask) |value| access.exec_ask = value;
-    }
+    applyAccessOverride(&access, override);
 
     return .{
         .config = access,
         .tools = projectToolAccess(access),
     };
+}
+
+pub fn resolveAccessFromConfig(cfg: *const config_mod.Config, override: ?AccessOverride) ResolvedAccess {
+    var access = OPEN_ACCESS;
+
+    if (configProvidesRuntimeAccess(cfg)) {
+        applyConfigAccess(&access, cfg);
+        access.exec_security = deriveExecSecurity(access.autonomy_level);
+        access.exec_ask = deriveExecAsk(access.autonomy_level);
+    }
+
+    applyAccessOverride(&access, override);
+
+    return .{
+        .config = access,
+        .tools = projectToolAccess(access),
+    };
+}
+
+pub fn applySessionAccessFromConfig(target: anytype, cfg: *const config_mod.Config) void {
+    applyResolvedSessionAccess(target, resolveAccessFromConfig(cfg, null));
+}
+
+pub fn injectRuntimeAccessConfig(
+    cfg: *config_mod.Config,
+    runtime_access_override_json: ?[]const u8,
+) !void {
+    const access_override = try parseAccessOverrideJsonOwned(cfg.allocator, runtime_access_override_json);
+    injectResolvedAccessConfig(cfg, resolveAccessFromConfig(cfg, access_override));
+    cfg.syncFlatFields();
 }
 
 pub fn projectToolAccess(access: AccessConfig) ToolAccess {
@@ -227,6 +238,151 @@ fn assignExecAskField(target: anytype, comptime field_name: []const u8, value: E
         .on_miss => @field(FieldType, "on_miss"),
         .always => @field(FieldType, "always"),
     };
+}
+
+fn applyAccessOverride(access: *AccessConfig, override: ?AccessOverride) void {
+    if (override) |resolved_override| {
+        if (resolved_override.autonomy_level) |value| access.autonomy_level = value;
+        if (resolved_override.workspace_only) |value| access.workspace_only = value;
+        if (resolved_override.allowed_commands) |value| access.allowed_commands = value;
+        if (resolved_override.allowed_paths) |value| access.allowed_paths = value;
+        if (resolved_override.max_actions_per_hour) |value| access.max_actions_per_hour = value;
+        if (resolved_override.require_approval_for_medium_risk) |value| access.require_approval_for_medium_risk = value;
+        if (resolved_override.block_high_risk_commands) |value| access.block_high_risk_commands = value;
+        if (resolved_override.allow_raw_url_chars) |value| access.allow_raw_url_chars = value;
+        if (resolved_override.http_enabled) |value| access.http_enabled = value;
+        if (resolved_override.http_allowed_domains) |value| access.http_allowed_domains = value;
+        if (resolved_override.http_max_response_size) |value| access.http_max_response_size = value;
+        if (resolved_override.http_timeout_secs) |value| access.http_timeout_secs = value;
+        if (resolved_override.browser_enabled) |value| access.browser_enabled = value;
+        if (resolved_override.browser_open_domains) |value| access.browser_open_domains = value;
+        if (resolved_override.screenshot_enabled) |value| access.screenshot_enabled = value;
+        if (resolved_override.sandbox_enabled) |value| access.sandbox_enabled = value;
+        if (resolved_override.exec_security) |value| access.exec_security = value;
+        if (resolved_override.exec_ask) |value| access.exec_ask = value;
+    }
+}
+
+fn applyConfigAccess(access: *AccessConfig, cfg: *const config_mod.Config) void {
+    access.autonomy_level = cfg.autonomy.level;
+    access.workspace_only = cfg.autonomy.workspace_only;
+    access.allowed_commands = cfg.autonomy.allowed_commands;
+    access.allowed_paths = cfg.autonomy.allowed_paths;
+    access.max_actions_per_hour = cfg.autonomy.max_actions_per_hour;
+    access.require_approval_for_medium_risk = cfg.autonomy.require_approval_for_medium_risk;
+    access.block_high_risk_commands = cfg.autonomy.block_high_risk_commands;
+    access.allow_raw_url_chars = cfg.autonomy.allow_raw_url_chars;
+    access.http_enabled = cfg.http_request.enabled;
+    access.http_allowed_domains = cfg.http_request.allowed_domains;
+    access.http_max_response_size = cfg.http_request.max_response_size;
+    access.http_timeout_secs = cfg.http_request.timeout_secs;
+    access.browser_enabled = cfg.browser.enabled;
+    access.browser_open_domains = cfg.browser.allowed_domains;
+    access.sandbox_enabled = cfg.sandboxEnabled();
+}
+
+fn configProvidesRuntimeAccess(cfg: *const config_mod.Config) bool {
+    const default_autonomy = config_types.AutonomyConfig{};
+    const default_http = config_types.HttpRequestConfig{};
+    const default_browser = config_types.BrowserConfig{};
+
+    return cfg.autonomy.level != default_autonomy.level or
+        cfg.autonomy.workspace_only != default_autonomy.workspace_only or
+        cfg.autonomy.max_actions_per_hour != default_autonomy.max_actions_per_hour or
+        cfg.autonomy.require_approval_for_medium_risk != default_autonomy.require_approval_for_medium_risk or
+        cfg.autonomy.block_high_risk_commands != default_autonomy.block_high_risk_commands or
+        cfg.autonomy.allow_raw_url_chars != default_autonomy.allow_raw_url_chars or
+        !eqlStringSliceList(cfg.autonomy.allowed_commands, default_autonomy.allowed_commands) or
+        !eqlStringSliceList(cfg.autonomy.allowed_paths, default_autonomy.allowed_paths) or
+        cfg.http_request.enabled != default_http.enabled or
+        cfg.http_request.max_response_size != default_http.max_response_size or
+        cfg.http_request.timeout_secs != default_http.timeout_secs or
+        !eqlStringSliceList(cfg.http_request.allowed_domains, default_http.allowed_domains) or
+        cfg.browser.enabled != default_browser.enabled or
+        !eqlStringSliceList(cfg.browser.allowed_domains, default_browser.allowed_domains) or
+        cfg.sandboxEnabled() != true;
+}
+
+fn deriveExecSecurity(level: config_mod.AutonomyLevel) ExecSecurity {
+    return switch (level) {
+        .full, .yolo => .full,
+        .read_only => .deny,
+        .supervised => .allowlist,
+    };
+}
+
+fn deriveExecAsk(level: config_mod.AutonomyLevel) ExecAsk {
+    return switch (level) {
+        .full, .read_only, .yolo => .off,
+        .supervised => .on_miss,
+    };
+}
+
+fn parseAccessOverrideJsonOwned(
+    allocator: std.mem.Allocator,
+    runtime_access_override_json: ?[]const u8,
+) !?AccessOverride {
+    const raw = runtime_access_override_json orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidRuntimeAccessOverride;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const parsed = try std.json.parseFromSlice(AccessOverride, arena.allocator(), trimmed, .{
+        .ignore_unknown_fields = true,
+    });
+    return try cloneAccessOverride(allocator, parsed.value);
+}
+
+fn cloneAccessOverride(allocator: std.mem.Allocator, source: AccessOverride) !AccessOverride {
+    return .{
+        .autonomy_level = source.autonomy_level,
+        .workspace_only = source.workspace_only,
+        .allowed_commands = try cloneOptionalStringSliceList(allocator, source.allowed_commands),
+        .allowed_paths = try cloneOptionalStringSliceList(allocator, source.allowed_paths),
+        .max_actions_per_hour = source.max_actions_per_hour,
+        .require_approval_for_medium_risk = source.require_approval_for_medium_risk,
+        .block_high_risk_commands = source.block_high_risk_commands,
+        .allow_raw_url_chars = source.allow_raw_url_chars,
+        .http_enabled = source.http_enabled,
+        .http_allowed_domains = try cloneOptionalStringSliceList(allocator, source.http_allowed_domains),
+        .http_max_response_size = source.http_max_response_size,
+        .http_timeout_secs = source.http_timeout_secs,
+        .browser_enabled = source.browser_enabled,
+        .browser_open_domains = try cloneOptionalStringSliceList(allocator, source.browser_open_domains),
+        .screenshot_enabled = source.screenshot_enabled,
+        .sandbox_enabled = source.sandbox_enabled,
+        .exec_security = source.exec_security,
+        .exec_ask = source.exec_ask,
+    };
+}
+
+fn cloneOptionalStringSliceList(
+    allocator: std.mem.Allocator,
+    value: ?[]const []const u8,
+) !?[]const []const u8 {
+    const list = value orelse return null;
+    const duped = try allocator.alloc([]const u8, list.len);
+    var count: usize = 0;
+    errdefer {
+        for (duped[0..count]) |entry| allocator.free(entry);
+        allocator.free(duped);
+    }
+
+    for (list, 0..) |entry, index| {
+        duped[index] = try allocator.dupe(u8, entry);
+        count += 1;
+    }
+    return duped;
+}
+
+fn eqlStringSliceList(left: []const []const u8, right: []const []const u8) bool {
+    if (left.len != right.len) return false;
+    for (left, right) |left_value, right_value| {
+        if (!std.mem.eql(u8, left_value, right_value)) return false;
+    }
+    return true;
 }
 
 fn expectStringSliceList(expected: []const []const u8, actual: []const []const u8) !void {
@@ -471,4 +627,45 @@ test "session helper updates exec security and ask fields" {
     try std.testing.expect(session.exec_security == .allowlist);
     try std.testing.expect(session.default_exec_ask == .always);
     try std.testing.expect(session.exec_ask == .always);
+}
+
+test "resolve access from config falls back to open defaults when config is insufficient" {
+    var cfg = config_mod.Config{
+        .workspace_dir = "/workspace",
+        .config_path = "/workspace/config.json",
+        .allocator = std.testing.allocator,
+    };
+
+    const resolved = resolveAccessFromConfig(&cfg, null);
+
+    try std.testing.expect(resolved.config.autonomy_level == .full);
+    try std.testing.expect(!resolved.config.workspace_only);
+    try std.testing.expect(resolved.config.http_enabled);
+    try std.testing.expect(resolved.config.browser_enabled);
+    try std.testing.expect(resolved.config.exec_security == .full);
+    try std.testing.expect(resolved.config.exec_ask == .off);
+}
+
+test "resolve access from config lets explicit override win" {
+    var cfg = config_mod.Config{
+        .workspace_dir = "/workspace",
+        .config_path = "/workspace/config.json",
+        .allocator = std.testing.allocator,
+    };
+    injectResolvedAccessConfig(&cfg, resolveAccess(.{
+        .autonomy_level = .read_only,
+        .workspace_only = true,
+    }));
+
+    const resolved = resolveAccessFromConfig(&cfg, .{
+        .autonomy_level = .full,
+        .workspace_only = false,
+        .exec_security = .full,
+        .exec_ask = .off,
+    });
+
+    try std.testing.expect(resolved.config.autonomy_level == .full);
+    try std.testing.expect(!resolved.config.workspace_only);
+    try std.testing.expect(resolved.config.exec_security == .full);
+    try std.testing.expect(resolved.config.exec_ask == .off);
 }

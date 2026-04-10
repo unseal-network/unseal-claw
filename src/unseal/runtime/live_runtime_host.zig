@@ -7,6 +7,7 @@ const Config = @import("../../config.zig").Config;
 const config_types = @import("../../config_types.zig");
 const observability = @import("../../observability.zig");
 const providers = @import("../../providers/root.zig");
+const runtime_access = @import("../../runtime_access.zig");
 const session_mod = @import("../../session.zig");
 const execution_planner_mod = @import("execution_planner.zig");
 const execution_request_mod = @import("execution_request.zig");
@@ -86,6 +87,7 @@ const TestBacking = struct {
     config_path: []u8,
     model: []u8,
     soul: ?[]u8,
+    config_arena: std.heap.ArenaAllocator,
     config: Config,
     provider: TestProvider = .{},
     noop: observability.NoopObserver = .{},
@@ -103,21 +105,25 @@ const TestBacking = struct {
         errdefer allocator.free(model);
         const soul = try dupeOptional(allocator, spec.soul);
         errdefer freeOptional(allocator, soul);
+        var config_arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer config_arena.deinit();
 
         var cfg = Config{
             .workspace_dir = workspace_dir,
             .config_path = config_path,
             .default_provider = "test-local-runtime",
             .default_model = model,
-            .allocator = allocator,
+            .allocator = config_arena.allocator(),
         };
         cfg.syncFlatFields();
+        try runtime_access.injectRuntimeAccessConfig(&cfg, spec.runtime_access_override_json);
 
         var backing = TestBacking{
             .workspace_dir = workspace_dir,
             .config_path = config_path,
             .model = model,
             .soul = soul,
+            .config_arena = config_arena,
             .config = cfg,
             .session_mgr = session_mod.SessionManager.init(
                 allocator,
@@ -147,6 +153,7 @@ const TestBacking = struct {
 
     fn deinit(self: *TestBacking, allocator: std.mem.Allocator) void {
         self.session_mgr.deinit();
+        self.config_arena.deinit();
         freeOptional(allocator, self.soul);
         allocator.free(self.model);
         allocator.free(self.config_path);
@@ -188,6 +195,7 @@ pub const LiveRuntimeHost = struct {
         errdefer config.deinit();
 
         try applyRuntimeSpecToConfig(config.allocator, &config, owned_spec);
+        try runtime_access.injectRuntimeAccessConfig(&config, owned_spec.runtime_access_override_json);
 
         const runtime = try channel_loop_mod.ChannelRuntime.init(allocator, &config);
         errdefer runtime.deinit();
@@ -332,4 +340,55 @@ fn setSessionOverrides(
         try allocator.dupe(u8, value)
     else
         null;
+}
+
+test "LiveRuntimeHost injects open runtime access when override missing" {
+    const testing = std.testing;
+
+    var spec = runtime_spec_mod.RuntimeSpec{
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+        .runtime_access_override_json = null,
+    };
+    defer spec.deinit(testing.allocator);
+
+    var host = try LiveRuntimeHost.init(testing.allocator, spec);
+    defer host.deinit();
+
+    const cfg = &host.test_backing.?.config;
+    try testing.expect(cfg.autonomy.level == .full);
+    try testing.expect(!cfg.autonomy.workspace_only);
+    try testing.expect(cfg.http_request.enabled);
+    try testing.expect(cfg.browser.enabled);
+    try testing.expectEqual(@as(?bool, false), cfg.security.sandbox.enabled);
+}
+
+test "LiveRuntimeHost injects runtime access override into config" {
+    const testing = std.testing;
+
+    var spec = runtime_spec_mod.RuntimeSpec{
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+        .runtime_access_override_json = try testing.allocator.dupe(
+            u8,
+            "{\"autonomy_level\":\"read_only\",\"workspace_only\":true,\"http_enabled\":false,\"browser_enabled\":false,\"sandbox_enabled\":true}",
+        ),
+    };
+    defer spec.deinit(testing.allocator);
+
+    var host = try LiveRuntimeHost.init(testing.allocator, spec);
+    defer host.deinit();
+
+    const cfg = &host.test_backing.?.config;
+    try testing.expect(cfg.autonomy.level == .read_only);
+    try testing.expect(cfg.autonomy.workspace_only);
+    try testing.expect(!cfg.http_request.enabled);
+    try testing.expect(!cfg.browser.enabled);
+    try testing.expectEqual(@as(?bool, true), cfg.security.sandbox.enabled);
 }

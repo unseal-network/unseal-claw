@@ -45,6 +45,7 @@ fn emptyRuntimeLease() RuntimeLease {
         .base_url = null,
         .soul = null,
         .sts = null,
+        .runtime_access_override_json = null,
         .assigned_at_ms = 0,
         .expires_at_ms = 0,
         .content_hash = &.{},
@@ -112,6 +113,7 @@ pub const RuntimeLeaseRecord = struct {
     base_url: ?[]const u8 = null,
     soul: ?[]const u8 = null,
     sts: ?[]const u8 = null,
+    runtime_access_override_json: ?[]const u8 = null,
     assigned_at_ms: i64,
     expires_at_ms: i64,
     content_hash: []const u8,
@@ -128,6 +130,7 @@ pub const RuntimeLease = struct {
     base_url: ?[]u8,
     soul: ?[]u8,
     sts: ?[]u8,
+    runtime_access_override_json: ?[]u8 = null,
     assigned_at_ms: i64,
     expires_at_ms: i64,
     content_hash: []u8,
@@ -143,6 +146,7 @@ pub const RuntimeLease = struct {
         freeOptional(allocator, self.base_url);
         freeOptional(allocator, self.soul);
         freeOptional(allocator, self.sts);
+        freeOptional(allocator, self.runtime_access_override_json);
         allocator.free(self.content_hash);
         self.* = emptyRuntimeLease();
     }
@@ -161,6 +165,7 @@ pub const RuntimeLease = struct {
         lease_copy.base_url = try dupeOptional(allocator, self.base_url);
         lease_copy.soul = try dupeOptional(allocator, self.soul);
         lease_copy.sts = try dupeOptional(allocator, self.sts);
+        lease_copy.runtime_access_override_json = try dupeOptional(allocator, self.runtime_access_override_json);
         lease_copy.assigned_at_ms = self.assigned_at_ms;
         lease_copy.expires_at_ms = self.expires_at_ms;
         lease_copy.content_hash = try allocator.dupe(u8, self.content_hash);
@@ -198,6 +203,10 @@ pub const RuntimeLease = struct {
         updateOptionalBytes(&hasher, lease.base_url);
         updateOptionalBytes(&hasher, lease.soul);
         updateOptionalBytes(&hasher, lease.sts);
+        if (lease.runtime_access_override_json) |value| {
+            hasher.update("runtime_access_override_json");
+            updateBytes(&hasher, value);
+        }
         updateInt64(&hasher, lease.expires_at_ms);
 
         var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
@@ -218,6 +227,7 @@ pub const RuntimeLease = struct {
             .base_url = self.base_url,
             .soul = self.soul,
             .sts = self.sts,
+            .runtime_access_override_json = self.runtime_access_override_json,
             .assigned_at_ms = self.assigned_at_ms,
             .expires_at_ms = self.expires_at_ms,
             .content_hash = self.content_hash,
@@ -238,6 +248,7 @@ pub const RuntimeLease = struct {
         lease.base_url = try dupeOptional(allocator, record.base_url);
         lease.soul = try dupeOptional(allocator, record.soul);
         lease.sts = try dupeOptional(allocator, record.sts);
+        lease.runtime_access_override_json = try dupeOptional(allocator, record.runtime_access_override_json);
         lease.assigned_at_ms = record.assigned_at_ms;
         lease.expires_at_ms = record.expires_at_ms;
         lease.content_hash = try allocator.dupe(u8, record.content_hash);
@@ -361,6 +372,39 @@ test "RuntimeLease content hash changes when expires_at changes" {
     var lease_b = try lease_a.clone(testing.allocator);
     defer lease_b.deinit(testing.allocator);
     lease_b.expires_at_ms = 201;
+
+    const hash_a = try RuntimeLease.computeContentHash(testing.allocator, lease_a);
+    defer testing.allocator.free(hash_a);
+    const hash_b = try RuntimeLease.computeContentHash(testing.allocator, lease_b);
+    defer testing.allocator.free(hash_b);
+
+    try testing.expect(!std.mem.eql(u8, hash_a, hash_b));
+}
+
+test "RuntimeLease content hash changes when runtime access override changes" {
+    const testing = std.testing;
+
+    var lease_a = RuntimeLease{
+        .sender_user_id = try testing.allocator.dupe(u8, "@alice:example.com"),
+        .sender_device_id = try testing.allocator.dupe(u8, "device-a"),
+        .agent_id = try testing.allocator.dupe(u8, "agent-a"),
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key"),
+        .base_url = null,
+        .soul = null,
+        .sts = null,
+        .runtime_access_override_json = try testing.allocator.dupe(u8, "{\"autonomy_level\":\"read_only\"}"),
+        .assigned_at_ms = 100,
+        .expires_at_ms = 200,
+        .content_hash = &.{},
+    };
+    defer lease_a.deinit(testing.allocator);
+
+    var lease_b = try lease_a.clone(testing.allocator);
+    defer lease_b.deinit(testing.allocator);
+    testing.allocator.free(lease_b.runtime_access_override_json.?);
+    lease_b.runtime_access_override_json = try testing.allocator.dupe(u8, "{\"autonomy_level\":\"full\"}");
 
     const hash_a = try RuntimeLease.computeContentHash(testing.allocator, lease_a);
     defer testing.allocator.free(hash_a);
