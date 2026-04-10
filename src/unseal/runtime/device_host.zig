@@ -1322,7 +1322,8 @@ pub const DeviceRuntimeHost = struct {
         defer catalog.deinit(self.allocator);
 
         var refreshed = SelectedCloudSkillState{};
-        errdefer refreshed.deinit(self.allocator);
+        var transferred = false;
+        errdefer if (!transferred) refreshed.deinit(self.allocator);
 
         for (selected_skill_ids, 0..) |skill_id, index| {
             const selected_entry = for (catalog.entries) |catalog_entry| {
@@ -1355,12 +1356,16 @@ pub const DeviceRuntimeHost = struct {
 
             const primary_root = materialized_roots[0];
             for (materialized_roots[1..]) |root| self.allocator.free(root);
-            try appendSelectedCloudSkillSnapshot(self, &refreshed, skill_id, primary_root);
+            appendSelectedCloudSkillSnapshot(self, &refreshed, skill_id, primary_root) catch |err| {
+                self.allocator.free(primary_root);
+                return err;
+            };
             self.allocator.free(primary_root);
         }
 
         selected.deinit(self.allocator);
         selected.* = refreshed;
+        transferred = true;
         return try cloneStringList(self.allocator, selected.roots.items);
     }
 
@@ -3292,6 +3297,33 @@ test "DeviceRuntimeHost materializes a selected cloud skill on demand" {
     try host.handleVerifiedA2D("@alice:example.com", "device-a", capability_describe_json, 1_700_000_000_002);
     try testing.expectEqual(@as(usize, 1), download_state.calls);
     try testing.expectEqualStrings("https://s3.example.com/agents/agents/agent-a/skills/cloud-docs/SKILL.md", download_state.url.?);
+}
+
+test "DeviceRuntimeHost frees primary root when selected cloud skill snapshot append fails" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 3 });
+    const allocator = failing.allocator();
+
+    var host = DeviceRuntimeHost{
+        .allocator = allocator,
+        .matrix_client = undefined,
+        .key_manager = null,
+        .local_user_id = undefined,
+        .workspace_dir = undefined,
+        .lease_store = undefined,
+        .entry = undefined,
+        .executor = undefined,
+        .message_tracker = undefined,
+    };
+
+    var refreshed = SelectedCloudSkillState{};
+    const primary_root = try allocator.dupe(u8, "/tmp/cloud-skill");
+    errdefer allocator.free(primary_root);
+
+    try testing.expectError(
+        error.OutOfMemory,
+        appendSelectedCloudSkillSnapshot(&host, &refreshed, "cloud-docs", primary_root),
+    );
+    allocator.free(primary_root);
 }
 
 test "DeviceRuntimeHost reuses a cached cloud skill without re-downloading" {
