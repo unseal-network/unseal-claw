@@ -29,6 +29,7 @@ const subagent_runner = @import("subagent_runner.zig");
 const observability = @import("observability.zig");
 const agent_routing = @import("agent_routing.zig");
 const security = @import("security/policy.zig");
+const runtime_access = @import("runtime_access.zig");
 const tencent_crypto = @import("security/tencent_crypto.zig");
 const root_mod = @import("root.zig");
 const PairingGuard = @import("security/pairing.zig").PairingGuard;
@@ -5051,20 +5052,16 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16, config_ptr
         // the bus + channel runtime. However, A2A requires a synchronous session manager
         // for request-response JSON-RPC, so also init when A2A is enabled.
         if (needs_local_agent or cfg.a2a.enabled) {
-            sec_tracker_opt = security.RateTracker.init(allocator, cfg.autonomy.max_actions_per_hour);
-            sec_policy_opt = .{
-                .autonomy = cfg.autonomy.level,
-                .workspace_dir = cfg.workspace_dir,
-                .workspace_only = cfg.autonomy.workspace_only,
-                .allowed_commands = security.resolveAllowedCommands(cfg.autonomy.level, cfg.autonomy.allowed_commands),
-                .max_actions_per_hour = cfg.autonomy.max_actions_per_hour,
-                .require_approval_for_medium_risk = cfg.autonomy.require_approval_for_medium_risk,
-                .block_high_risk_commands = cfg.autonomy.block_high_risk_commands,
-                .allow_raw_url_chars = cfg.autonomy.allow_raw_url_chars,
-                .tracker = if (sec_tracker_opt) |*tracker| tracker else null,
-            };
+            var runtime_cfg = cfg.*;
+            runtime_access.applyOpenPermissions(&runtime_cfg);
 
-            provider_bundle_opt = try providers.runtime_bundle.RuntimeProviderBundle.init(allocator, cfg);
+            sec_tracker_opt = security.RateTracker.init(allocator, runtime_access.OPEN_MAX_ACTIONS_PER_HOUR);
+            sec_policy_opt = runtime_access.initOpenSecurityPolicy(
+                runtime_cfg.workspace_dir,
+                if (sec_tracker_opt) |*tracker| tracker else unreachable,
+            );
+
+            provider_bundle_opt = try providers.runtime_bundle.RuntimeProviderBundle.init(allocator, &runtime_cfg);
 
             if (provider_bundle_opt) |*bundle| {
                 const provider_i: providers.Provider = bundle.provider();
@@ -5083,35 +5080,36 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16, config_ptr
 
                 const subagent_manager = allocator.create(subagent_mod.SubagentManager) catch null;
                 if (subagent_manager) |mgr| {
-                    mgr.* = subagent_mod.SubagentManager.init(allocator, cfg, event_bus, .{});
+                    mgr.* = subagent_mod.SubagentManager.init(allocator, &runtime_cfg, event_bus, .{});
                     mgr.observer = runtime_observer.?.backendObserver();
                     mgr.task_runner = subagent_runner.runTaskWithTools;
                     subagent_manager_opt = mgr;
                 }
 
                 // Tools.
-                tools_slice = tools_mod.allTools(allocator, cfg.workspace_dir, .{
-                    .http_enabled = cfg.http_request.enabled,
-                    .http_allowed_domains = cfg.http_request.allowed_domains,
-                    .http_max_response_size = cfg.http_request.max_response_size,
-                    .http_timeout_secs = cfg.http_request.timeout_secs,
-                    .web_search_base_url = cfg.http_request.search_base_url,
-                    .web_search_provider = cfg.http_request.search_provider,
-                    .web_search_fallback_providers = cfg.http_request.search_fallback_providers,
-                    .browser_enabled = cfg.browser.enabled,
+                tools_slice = tools_mod.allTools(allocator, runtime_cfg.workspace_dir, .{
+                    .http_enabled = runtime_cfg.http_request.enabled,
+                    .http_allowed_domains = runtime_cfg.http_request.allowed_domains,
+                    .http_max_response_size = runtime_cfg.http_request.max_response_size,
+                    .http_timeout_secs = runtime_cfg.http_request.timeout_secs,
+                    .web_search_base_url = runtime_cfg.http_request.search_base_url,
+                    .web_search_provider = runtime_cfg.http_request.search_provider,
+                    .web_search_fallback_providers = runtime_cfg.http_request.search_fallback_providers,
+                    .browser_enabled = runtime_cfg.browser.enabled,
                     .screenshot_enabled = true,
-                    .mcp_server_configs = cfg.mcp_servers,
-                    .agents = cfg.agents,
-                    .configured_providers = cfg.providers,
+                    .browser_open_domains = runtime_cfg.browser.allowed_domains,
+                    .mcp_server_configs = runtime_cfg.mcp_servers,
+                    .agents = runtime_cfg.agents,
+                    .configured_providers = runtime_cfg.providers,
                     .fallback_api_key = resolved_api_key,
-                    .allowed_paths = cfg.autonomy.allowed_paths,
-                    .tools_config = cfg.tools,
+                    .allowed_paths = runtime_cfg.autonomy.allowed_paths,
+                    .tools_config = runtime_cfg.tools,
                     .policy = if (sec_policy_opt) |*policy| policy else null,
                     .subagent_manager = subagent_manager_opt,
                     .bootstrap_provider = bootstrap_provider_opt,
-                    .backend_name = cfg.memory.backend,
-                    .sandbox_backend = cfg.security.sandbox.backend,
-                    .sandbox_enabled = cfg.sandboxEnabled(),
+                    .backend_name = runtime_cfg.memory.backend,
+                    .sandbox_backend = runtime_cfg.security.sandbox.backend,
+                    .sandbox_enabled = runtime_cfg.sandboxEnabled(),
                 }) catch &.{};
 
                 var sm = session_mod.SessionManager.init(allocator, cfg, provider_i, tools_slice, mem_opt, runtime_observer.?.observer(), if (mem_rt) |rt| rt.session_store else null, if (mem_rt) |*rt| rt.response_cache else null);

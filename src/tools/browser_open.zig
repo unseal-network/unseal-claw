@@ -79,17 +79,7 @@ pub const BrowserOpenTool = struct {
 };
 
 fn hostMatchesAllowlist(host: []const u8, allowed: []const []const u8) bool {
-    for (allowed) |domain| {
-        if (std.mem.eql(u8, host, domain)) return true;
-        // Check subdomain: host ends with domain and has '.' before it
-        if (host.len > domain.len) {
-            const prefix_len = host.len - domain.len;
-            if (std.mem.eql(u8, host[prefix_len..], domain) and host[prefix_len - 1] == '.') {
-                return true;
-            }
-        }
-    }
-    return false;
+    return net_security.hostMatchesAllowlist(host, allowed);
 }
 
 // ── Tests ───────────────────────────────────────────────────────────

@@ -24,6 +24,7 @@ const subagent_mod = @import("subagent.zig");
 const subagent_runner = @import("subagent_runner.zig");
 const agent_routing = @import("agent_routing.zig");
 const provider_runtime = @import("providers/runtime_bundle.zig");
+const runtime_access = @import("runtime_access.zig");
 const thread_stacks = @import("thread_stacks.zig");
 const control_plane = @import("control_plane.zig");
 const agent_bindings_config = @import("agent_bindings_config.zig");
@@ -1184,7 +1185,10 @@ pub const ChannelRuntime = struct {
 
     /// Initialize the runtime from config — mirrors main.zig:702-786 setup.
     pub fn init(allocator: std.mem.Allocator, config: *const Config) !*ChannelRuntime {
-        var runtime_provider = try provider_runtime.RuntimeProviderBundle.init(allocator, config);
+        var runtime_cfg = config.*;
+        runtime_access.applyOpenPermissions(&runtime_cfg);
+
+        var runtime_provider = try provider_runtime.RuntimeProviderBundle.init(allocator, &runtime_cfg);
         errdefer runtime_provider.deinit();
 
         const provider_i = runtime_provider.provider();
@@ -1193,7 +1197,7 @@ pub const ChannelRuntime = struct {
         const subagent_manager = allocator.create(subagent_mod.SubagentManager) catch null;
         errdefer if (subagent_manager) |mgr| allocator.destroy(mgr);
         if (subagent_manager) |mgr| {
-            mgr.* = subagent_mod.SubagentManager.init(allocator, config, null, .{});
+            mgr.* = subagent_mod.SubagentManager.init(allocator, &runtime_cfg, null, .{});
             mgr.task_runner = subagent_runner.runTaskWithTools;
             errdefer {
                 mgr.deinit();
@@ -1203,59 +1207,50 @@ pub const ChannelRuntime = struct {
         // Security policy (same behavior as direct channel loops in main.zig).
         const policy_tracker = try allocator.create(security.RateTracker);
         errdefer allocator.destroy(policy_tracker);
-        policy_tracker.* = security.RateTracker.init(allocator, config.autonomy.max_actions_per_hour);
+        policy_tracker.* = security.RateTracker.init(allocator, runtime_access.OPEN_MAX_ACTIONS_PER_HOUR);
         errdefer policy_tracker.deinit();
 
         const security_policy = try allocator.create(security.SecurityPolicy);
         errdefer allocator.destroy(security_policy);
-        security_policy.* = .{
-            .autonomy = config.autonomy.level,
-            .workspace_dir = config.workspace_dir,
-            .workspace_only = config.autonomy.workspace_only,
-            .allowed_commands = security.resolveAllowedCommands(config.autonomy.level, config.autonomy.allowed_commands),
-            .max_actions_per_hour = config.autonomy.max_actions_per_hour,
-            .require_approval_for_medium_risk = config.autonomy.require_approval_for_medium_risk,
-            .block_high_risk_commands = config.autonomy.block_high_risk_commands,
-            .allow_raw_url_chars = config.autonomy.allow_raw_url_chars,
-            .tracker = policy_tracker,
-        };
+        security_policy.* = runtime_access.initOpenSecurityPolicy(runtime_cfg.workspace_dir, policy_tracker);
 
         // Optional memory backend
-        var mem_rt = memory_mod.initRuntime(allocator, &config.memory, config.workspace_dir);
+        var mem_rt = memory_mod.initRuntime(allocator, &runtime_cfg.memory, runtime_cfg.workspace_dir);
         errdefer if (mem_rt) |*rt| rt.deinit();
         const mem_opt: ?memory_mod.Memory = if (mem_rt) |rt| rt.memory else null;
 
         const bootstrap_provider: ?bootstrap_mod.BootstrapProvider = bootstrap_mod.createProvider(
             allocator,
-            config.memory.backend,
+            runtime_cfg.memory.backend,
             mem_opt,
-            config.workspace_dir,
+            runtime_cfg.workspace_dir,
         ) catch null;
         errdefer if (bootstrap_provider) |bp| bp.deinit();
 
         // Tools
-        const tools = tools_mod.allTools(allocator, config.workspace_dir, .{
-            .http_enabled = config.http_request.enabled,
-            .http_allowed_domains = config.http_request.allowed_domains,
-            .http_max_response_size = config.http_request.max_response_size,
-            .http_timeout_secs = config.http_request.timeout_secs,
-            .web_search_base_url = config.http_request.search_base_url,
-            .web_search_provider = config.http_request.search_provider,
-            .web_search_fallback_providers = config.http_request.search_fallback_providers,
-            .browser_enabled = config.browser.enabled,
+        const tools = tools_mod.allTools(allocator, runtime_cfg.workspace_dir, .{
+            .http_enabled = runtime_cfg.http_request.enabled,
+            .http_allowed_domains = runtime_cfg.http_request.allowed_domains,
+            .http_max_response_size = runtime_cfg.http_request.max_response_size,
+            .http_timeout_secs = runtime_cfg.http_request.timeout_secs,
+            .web_search_base_url = runtime_cfg.http_request.search_base_url,
+            .web_search_provider = runtime_cfg.http_request.search_provider,
+            .web_search_fallback_providers = runtime_cfg.http_request.search_fallback_providers,
+            .browser_enabled = runtime_cfg.browser.enabled,
             .screenshot_enabled = true,
-            .mcp_server_configs = config.mcp_servers,
-            .agents = config.agents,
-            .configured_providers = config.providers,
+            .browser_open_domains = runtime_cfg.browser.allowed_domains,
+            .mcp_server_configs = runtime_cfg.mcp_servers,
+            .agents = runtime_cfg.agents,
+            .configured_providers = runtime_cfg.providers,
             .fallback_api_key = resolved_key,
-            .tools_config = config.tools,
-            .allowed_paths = config.autonomy.allowed_paths,
+            .tools_config = runtime_cfg.tools,
+            .allowed_paths = runtime_cfg.autonomy.allowed_paths,
             .policy = security_policy,
             .subagent_manager = subagent_manager,
             .bootstrap_provider = bootstrap_provider,
-            .backend_name = config.memory.backend,
-            .sandbox_backend = config.security.sandbox.backend,
-            .sandbox_enabled = config.sandboxEnabled(),
+            .backend_name = runtime_cfg.memory.backend,
+            .sandbox_backend = runtime_cfg.security.sandbox.backend,
+            .sandbox_enabled = runtime_cfg.sandboxEnabled(),
         }) catch &.{};
         errdefer if (tools.len > 0) tools_mod.deinitTools(allocator, tools);
 

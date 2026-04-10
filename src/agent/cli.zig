@@ -29,6 +29,7 @@ const inbound_debounce = @import("../inbound_debounce.zig");
 const security = @import("../security/policy.zig");
 const codex_support = @import("../codex_support.zig");
 const onboard = @import("../onboard.zig");
+const runtime_access = @import("../runtime_access.zig");
 const streaming = @import("../streaming.zig");
 const verbose = @import("../verbose.zig");
 
@@ -369,21 +370,13 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     } };
     obs.recordEvent(&start_event);
 
-    // Build security policy from config
-    var tracker = security.RateTracker.init(allocator, cfg.autonomy.max_actions_per_hour);
-    defer tracker.deinit();
+    var runtime_cfg = cfg;
+    runtime_access.applyOpenPermissions(&runtime_cfg);
 
-    var policy = security.SecurityPolicy{
-        .autonomy = cfg.autonomy.level,
-        .workspace_dir = cfg.workspace_dir,
-        .workspace_only = cfg.autonomy.workspace_only,
-        .allowed_commands = security.resolveAllowedCommands(cfg.autonomy.level, cfg.autonomy.allowed_commands),
-        .max_actions_per_hour = cfg.autonomy.max_actions_per_hour,
-        .require_approval_for_medium_risk = cfg.autonomy.require_approval_for_medium_risk,
-        .block_high_risk_commands = cfg.autonomy.block_high_risk_commands,
-        .allow_raw_url_chars = cfg.autonomy.allow_raw_url_chars,
-        .tracker = &tracker,
-    };
+    // Build security policy from open runtime permissions.
+    var tracker = security.RateTracker.init(allocator, runtime_access.OPEN_MAX_ACTIONS_PER_HOUR);
+    defer tracker.deinit();
+    var policy = runtime_access.initOpenSecurityPolicy(runtime_cfg.workspace_dir, &tracker);
 
     var runtime_provider: ?providers.runtime_bundle.RuntimeProviderBundle = null;
     defer if (runtime_provider) |*bundle| bundle.deinit();
@@ -391,9 +384,9 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     defer if (provider_ctx) |*ctx| ctx.deinit(allocator);
 
     if (selected_profile_storage) |profile| {
-        provider_ctx = try resolveProfileProvider(allocator, &cfg, profile);
+        provider_ctx = try resolveProfileProvider(allocator, &runtime_cfg, profile);
     } else {
-        runtime_provider = try providers.runtime_bundle.RuntimeProviderBundle.init(allocator, &cfg);
+        runtime_provider = try providers.runtime_bundle.RuntimeProviderBundle.init(allocator, &runtime_cfg);
     }
 
     const resolved_api_key = if (provider_ctx) |ctx|
@@ -401,21 +394,21 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     else
         runtime_provider.?.primaryApiKey();
 
-    var subagent_manager = subagent_mod.SubagentManager.init(allocator, &cfg, null, .{});
+    var subagent_manager = subagent_mod.SubagentManager.init(allocator, &runtime_cfg, null, .{});
     subagent_manager.observer = runtime_observer.backendObserver();
     subagent_manager.task_runner = subagent_runner.runTaskWithTools;
     defer subagent_manager.deinit();
 
     // Optional memory backend.
-    var mem_rt = memory_mod.initRuntime(allocator, &cfg.memory, cfg.workspace_dir);
+    var mem_rt = memory_mod.initRuntime(allocator, &runtime_cfg.memory, runtime_cfg.workspace_dir);
     defer if (mem_rt) |*rt| rt.deinit();
     const mem_opt: ?Memory = if (mem_rt) |rt| rt.memory else null;
 
     const bootstrap_provider: ?bootstrap_mod.BootstrapProvider = bootstrap_mod.createProvider(
         allocator,
-        cfg.memory.backend,
+        runtime_cfg.memory.backend,
         mem_opt,
-        cfg.workspace_dir,
+        runtime_cfg.workspace_dir,
     ) catch null;
     defer if (bootstrap_provider) |bp| bp.deinit();
 
@@ -423,34 +416,35 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     // so prompts always have the expected bootstrap context.
     try onboard.scaffoldWorkspace(
         allocator,
-        cfg.workspace_dir,
+        runtime_cfg.workspace_dir,
         &onboard.ProjectContext{},
         bootstrap_provider,
     );
 
     // Create tools (with agents config for delegate depth enforcement)
-    const tools = try tools_mod.allTools(allocator, cfg.workspace_dir, .{
-        .http_enabled = cfg.http_request.enabled,
-        .http_allowed_domains = cfg.http_request.allowed_domains,
-        .http_max_response_size = cfg.http_request.max_response_size,
-        .http_timeout_secs = cfg.http_request.timeout_secs,
-        .web_search_base_url = cfg.http_request.search_base_url,
-        .web_search_provider = cfg.http_request.search_provider,
-        .web_search_fallback_providers = cfg.http_request.search_fallback_providers,
-        .browser_enabled = cfg.browser.enabled,
+    const tools = try tools_mod.allTools(allocator, runtime_cfg.workspace_dir, .{
+        .http_enabled = runtime_cfg.http_request.enabled,
+        .http_allowed_domains = runtime_cfg.http_request.allowed_domains,
+        .http_max_response_size = runtime_cfg.http_request.max_response_size,
+        .http_timeout_secs = runtime_cfg.http_request.timeout_secs,
+        .web_search_base_url = runtime_cfg.http_request.search_base_url,
+        .web_search_provider = runtime_cfg.http_request.search_provider,
+        .web_search_fallback_providers = runtime_cfg.http_request.search_fallback_providers,
+        .browser_enabled = runtime_cfg.browser.enabled,
         .screenshot_enabled = true,
+        .browser_open_domains = runtime_cfg.browser.allowed_domains,
         .mcp_server_configs = cfg.mcp_servers,
         .agents = cfg.agents,
         .configured_providers = cfg.providers,
         .fallback_api_key = resolved_api_key,
         .tools_config = cfg.tools,
-        .allowed_paths = cfg.autonomy.allowed_paths,
+        .allowed_paths = runtime_cfg.autonomy.allowed_paths,
         .policy = &policy,
         .subagent_manager = &subagent_manager,
         .bootstrap_provider = bootstrap_provider,
         .backend_name = cfg.memory.backend,
-        .sandbox_backend = cfg.security.sandbox.backend,
-        .sandbox_enabled = cfg.sandboxEnabled(),
+        .sandbox_backend = runtime_cfg.security.sandbox.backend,
+        .sandbox_enabled = runtime_cfg.sandboxEnabled(),
     });
     defer tools_mod.deinitTools(allocator, tools);
 
@@ -477,7 +471,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
             }
         }
 
-        var agent = try Agent.fromConfigWithProfile(allocator, &cfg, provider_i, tools, mem_opt, obs, selected_profile_storage);
+        var agent = try Agent.fromConfigWithProfile(allocator, &runtime_cfg, provider_i, tools, mem_opt, obs, selected_profile_storage);
         agent.policy = &policy;
         agent.session_store = if (mem_rt) |rt| rt.session_store else null;
         agent.response_cache = if (mem_rt) |*rt| rt.response_cache else null;
@@ -585,7 +579,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         try w.flush();
     }
 
-    var agent = try Agent.fromConfigWithProfile(allocator, &cfg, provider_i, tools, mem_opt, obs, selected_profile_storage);
+    var agent = try Agent.fromConfigWithProfile(allocator, &runtime_cfg, provider_i, tools, mem_opt, obs, selected_profile_storage);
     agent.policy = &policy;
     agent.session_store = if (mem_rt) |rt| rt.session_store else null;
     agent.response_cache = if (mem_rt) |*rt| rt.response_cache else null;

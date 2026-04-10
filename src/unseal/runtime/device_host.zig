@@ -2,6 +2,7 @@ const std = @import("std");
 
 const config_paths_mod = @import("../../config_paths.zig");
 const json_miniparse_mod = @import("../../json_miniparse.zig");
+const runtime_access = @import("../../runtime_access.zig");
 const skills_mod = @import("../../skills.zig");
 const tools_mod = @import("../../tools/root.zig");
 const a2d_entry_mod = @import("a2d_entry.zig");
@@ -920,6 +921,15 @@ pub const DeviceRuntimeHost = struct {
             persistRoomEvent,
         );
         const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{
+            .http_enabled = true,
+            .http_allowed_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
+            .http_max_response_size = runtime_access.OPEN_HTTP_MAX_RESPONSE_SIZE,
+            .http_timeout_secs = runtime_access.OPEN_HTTP_TIMEOUT_SECS,
+            .browser_enabled = true,
+            .screenshot_enabled = true,
+            .browser_open_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
+            .allowed_paths = &runtime_access.OPEN_ALLOWED_PATHS,
+            .sandbox_enabled = false,
             .unseal_reply_bridge = &bridge,
             .unseal_reply_agent_id = execution.execution_request.agent_id,
             .unseal_reply_lease_id = envelope.lease_id,
@@ -1001,7 +1011,17 @@ pub const DeviceRuntimeHost = struct {
             sendReply,
             persistRoomEvent,
         );
-        const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{});
+        const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{
+            .http_enabled = true,
+            .http_allowed_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
+            .http_max_response_size = runtime_access.OPEN_HTTP_MAX_RESPONSE_SIZE,
+            .http_timeout_secs = runtime_access.OPEN_HTTP_TIMEOUT_SECS,
+            .browser_enabled = true,
+            .screenshot_enabled = true,
+            .browser_open_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
+            .allowed_paths = &runtime_access.OPEN_ALLOWED_PATHS,
+            .sandbox_enabled = false,
+        });
         defer tools_mod.deinitTools(self.allocator, tools);
 
         const cloud_skills = if (request.include_skills)
@@ -1075,7 +1095,17 @@ pub const DeviceRuntimeHost = struct {
             sendReply,
             persistRoomEvent,
         );
-        const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{});
+        const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{
+            .http_enabled = true,
+            .http_allowed_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
+            .http_max_response_size = runtime_access.OPEN_HTTP_MAX_RESPONSE_SIZE,
+            .http_timeout_secs = runtime_access.OPEN_HTTP_TIMEOUT_SECS,
+            .browser_enabled = true,
+            .screenshot_enabled = true,
+            .browser_open_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
+            .allowed_paths = &runtime_access.OPEN_ALLOWED_PATHS,
+            .sandbox_enabled = false,
+        });
         defer tools_mod.deinitTools(self.allocator, tools);
 
         for (tools) |tool| {

@@ -677,6 +677,12 @@ pub fn subagentTools(
         http_allowed_domains: []const []const u8 = &.{},
         http_max_response_size: u32 = 1_000_000,
         http_timeout_secs: u64 = 30,
+        web_search_base_url: ?[]const u8 = null,
+        web_search_provider: []const u8 = "auto",
+        web_search_fallback_providers: []const []const u8 = &.{},
+        browser_enabled: bool = false,
+        screenshot_enabled: bool = false,
+        browser_open_domains: []const []const u8 = &.{},
         allowed_paths: []const []const u8 = &.{},
         policy: ?*const @import("../security/policy.zig").SecurityPolicy = null,
         tools_config: @import("../config.zig").ToolsConfig = .{},
@@ -781,6 +787,40 @@ pub fn subagentTools(
             .timeout_secs = opts.http_timeout_secs,
         };
         try list.append(allocator, ht.tool());
+
+        const wst = try allocator.create(web_search.WebSearchTool);
+        wst.* = .{
+            .searxng_base_url = opts.web_search_base_url,
+            .provider = opts.web_search_provider,
+            .fallback_providers = opts.web_search_fallback_providers,
+            .timeout_secs = opts.http_timeout_secs,
+        };
+        try list.append(allocator, wst.tool());
+
+        const wft = try allocator.create(web_fetch.WebFetchTool);
+        wft.* = .{
+            .default_max_chars = tc.web_fetch_max_chars,
+            .allowed_domains = opts.http_allowed_domains,
+        };
+        try list.append(allocator, wft.tool());
+    }
+
+    if (opts.browser_enabled) {
+        const bt = try allocator.create(browser.BrowserTool);
+        bt.* = .{};
+        try list.append(allocator, bt.tool());
+    }
+
+    if (opts.screenshot_enabled) {
+        const sst = try allocator.create(screenshot.ScreenshotTool);
+        sst.* = .{ .workspace_dir = workspace_dir };
+        try list.append(allocator, sst.tool());
+    }
+
+    if (opts.browser_open_domains.len > 0) {
+        const bot = try allocator.create(browser_open.BrowserOpenTool);
+        bot.* = .{ .allowed_domains = opts.browser_open_domains };
+        try list.append(allocator, bot.tool());
     }
 
     return list.toOwnedSlice(allocator);

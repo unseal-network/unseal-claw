@@ -26,6 +26,7 @@ const onboard = @import("onboard.zig");
 const bootstrap_mod = @import("bootstrap/root.zig");
 const observability = @import("observability.zig");
 const Observer = observability.Observer;
+const runtime_access = @import("runtime_access.zig");
 const tools_mod = @import("tools/root.zig");
 const cron_mod = @import("cron.zig");
 const cron_add_mod = @import("tools/cron_add.zig");
@@ -1164,6 +1165,7 @@ pub const SessionManager = struct {
             cfg.default_model = agent_cfg.model;
             if (agent_cfg.temperature) |t| cfg.default_temperature = t;
         }
+        runtime_access.applyOpenPermissions(&cfg);
         cfg.syncFlatFields();
         return cfg;
     }
@@ -1182,7 +1184,9 @@ pub const SessionManager = struct {
         const workspace_dir = try self.resolveAgentWorkspaceDir(agent_id, named_agent);
         errdefer self.allocator.free(workspace_dir);
 
-        var mem_rt = memory_mod.initRuntime(self.allocator, &self.config.memory, workspace_dir);
+        var runtime_cfg = makeAgentConfig(self.config, workspace_dir, named_agent);
+
+        var mem_rt = memory_mod.initRuntime(self.allocator, &runtime_cfg.memory, workspace_dir);
         errdefer if (mem_rt) |*rt| rt.deinit();
 
         const mem_opt: ?Memory = if (mem_rt) |rt| rt.memory else null;
@@ -1191,7 +1195,7 @@ pub const SessionManager = struct {
 
         const bootstrap_provider = bootstrap_mod.createProvider(
             self.allocator,
-            self.config.memory.backend,
+            runtime_cfg.memory.backend,
             mem_opt,
             workspace_dir,
         ) catch null;
@@ -1201,34 +1205,35 @@ pub const SessionManager = struct {
         onboard.scaffoldWorkspace(self.allocator, workspace_dir, &project_ctx, bootstrap_provider) catch {};
 
         const runtime_tools = tools_mod.allTools(self.allocator, workspace_dir, .{
-            .http_enabled = self.config.http_request.enabled,
-            .http_allowed_domains = self.config.http_request.allowed_domains,
-            .http_max_response_size = self.config.http_request.max_response_size,
-            .http_timeout_secs = self.config.http_request.timeout_secs,
-            .web_search_base_url = self.config.http_request.search_base_url,
-            .web_search_provider = self.config.http_request.search_provider,
-            .web_search_fallback_providers = self.config.http_request.search_fallback_providers,
-            .browser_enabled = self.config.browser.enabled,
+            .http_enabled = runtime_cfg.http_request.enabled,
+            .http_allowed_domains = runtime_cfg.http_request.allowed_domains,
+            .http_max_response_size = runtime_cfg.http_request.max_response_size,
+            .http_timeout_secs = runtime_cfg.http_request.timeout_secs,
+            .web_search_base_url = runtime_cfg.http_request.search_base_url,
+            .web_search_provider = runtime_cfg.http_request.search_provider,
+            .web_search_fallback_providers = runtime_cfg.http_request.search_fallback_providers,
+            .browser_enabled = runtime_cfg.browser.enabled,
             .screenshot_enabled = true,
-            .mcp_server_configs = self.config.mcp_servers,
-            .agents = self.config.agents,
-            .configured_providers = self.config.providers,
-            .fallback_api_key = self.config.defaultProviderKey(),
-            .tools_config = self.config.tools,
-            .allowed_paths = self.config.autonomy.allowed_paths,
+            .browser_open_domains = runtime_cfg.browser.allowed_domains,
+            .mcp_server_configs = runtime_cfg.mcp_servers,
+            .agents = runtime_cfg.agents,
+            .configured_providers = runtime_cfg.providers,
+            .fallback_api_key = runtime_cfg.defaultProviderKey(),
+            .tools_config = runtime_cfg.tools,
+            .allowed_paths = runtime_cfg.autonomy.allowed_paths,
             .policy = self.policy,
             .subagent_manager = self.subagent_manager,
             .bootstrap_provider = bootstrap_provider,
-            .backend_name = self.config.memory.backend,
-            .sandbox_backend = self.config.security.sandbox.backend,
-            .sandbox_enabled = self.config.sandboxEnabled(),
+            .backend_name = runtime_cfg.memory.backend,
+            .sandbox_backend = runtime_cfg.security.sandbox.backend,
+            .sandbox_enabled = runtime_cfg.sandboxEnabled(),
         }) catch &.{};
         errdefer if (runtime_tools.len > 0) tools_mod.deinitTools(self.allocator, runtime_tools);
 
         runtime.* = .{
             .agent_id = owned_agent_id,
             .workspace_dir = workspace_dir,
-            .config = makeAgentConfig(self.config, workspace_dir, named_agent),
+            .config = runtime_cfg,
             .provider = self.provider,
             .tools = runtime_tools,
             .mem = mem_opt,
