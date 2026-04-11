@@ -5,6 +5,7 @@ const json_miniparse_mod = @import("../../json_miniparse.zig");
 const runtime_access = @import("../../runtime_access.zig");
 const skills_mod = @import("../../skills.zig");
 const tools_mod = @import("../../tools/root.zig");
+const a2d_debug_mod = @import("a2d_debug.zig");
 const a2d_entry_mod = @import("a2d_entry.zig");
 const a2d_protocol_mod = @import("a2d_protocol.zig");
 const execution_request_mod = @import("execution_request.zig");
@@ -24,19 +25,26 @@ const key_manager_mod = @import("../crypto/key_manager.zig");
 const MAX_HYDRATED_ROOMS: usize = 32;
 const log = std.log.scoped(.unseal_runtime);
 
-fn openDeviceToolAccess() runtime_access.ToolAccess {
-    return runtime_access.projectToolAccess(runtime_access.OPEN_ACCESS);
-}
-
-test "device host open tool access uses shared bundle" {
-    const tool_access = openDeviceToolAccess();
-
-    try std.testing.expect(tool_access.http_enabled);
-    try std.testing.expect(tool_access.browser_enabled);
-    try std.testing.expect(tool_access.screenshot_enabled);
-    try std.testing.expect(!tool_access.sandbox_enabled);
-    try std.testing.expectEqual(runtime_access.OPEN_ALLOWED_PATHS.len, tool_access.allowed_paths.len);
-    try std.testing.expectEqual(runtime_access.OPEN_ALLOWED_DOMAINS.len, tool_access.http_allowed_domains.len);
+fn logTaskLifecycleForEnvelope(
+    allocator: std.mem.Allocator,
+    phase: []const u8,
+    sender_user_id: []const u8,
+    sender_device_id: []const u8,
+    envelope: *const a2d_protocol_mod.ParsedEnvelope,
+    task_id: ?[]const u8,
+    detail: ?[]const u8,
+) void {
+    if (envelope.msgtype != .task_execute and envelope.msgtype != .task_cancel) return;
+    a2d_debug_mod.logTaskLifecycle(
+        allocator,
+        phase,
+        sender_user_id,
+        sender_device_id,
+        envelope.id,
+        task_id,
+        envelope.lease_id,
+        detail,
+    );
 }
 
 fn buildTargetedMessagesJson(
@@ -213,6 +221,11 @@ fn makeCapabilityDescriptor(tool: tools_mod.Tool) a2d_protocol_mod.CapabilityDes
         .invoke_name = tool.name(),
         .parameters_json = tool.parametersJson(),
     };
+}
+
+fn isHiddenInternalCapabilityTool(tool_name: []const u8) bool {
+    return std.mem.eql(u8, tool_name, "unseal_a2d_reply") or
+        std.mem.eql(u8, tool_name, "unseal_skill_discovery");
 }
 
 fn makeSkillCapabilityDescriptor(
@@ -1426,6 +1439,9 @@ pub const DeviceRuntimeHost = struct {
     fn sendToDevice(self: *DeviceRuntimeHost, target: reply_bridge_mod.ReplyTarget, message_json: []const u8) !void {
         const txn_id = try self.nextTxnId("a2d");
         defer self.allocator.free(txn_id);
+        // NOTE: No unit test for this debug-only log path. It is gated by
+        // UNSEAL_A2D_DEBUG and intended for live A2D interoperability debugging.
+        a2d_debug_mod.logOutboundPayload(self.allocator, target.user_id, target.device_id, message_json);
 
         if (self.key_manager) |key_manager| {
             try key_manager.sendEncryptedToUserDevices(
@@ -1669,6 +1685,16 @@ pub const DeviceRuntimeHost = struct {
         request_json: []const u8,
     ) !void {
         const task_id = execution.execution_request.payload.conversational_turn.task_id orelse tracker_message_id orelse "task";
+        a2d_debug_mod.logTaskLifecycle(
+            self.allocator,
+            "executor_start",
+            execution.execution_request.sender_user_id,
+            execution.execution_request.sender_device_id,
+            envelope.id,
+            task_id,
+            envelope.lease_id,
+            null,
+        );
         const reply_target: reply_bridge_mod.ReplyTarget = .{
             .user_id = execution.execution_request.sender_user_id,
             .device_id = execution.execution_request.sender_device_id,
@@ -1717,11 +1743,31 @@ pub const DeviceRuntimeHost = struct {
             .eta_ms = null,
         };
         try bridge.sendTaskProgress(reply_target, progress_content);
+        a2d_debug_mod.logTaskLifecycle(
+            self.allocator,
+            "progress_sent",
+            execution.execution_request.sender_user_id,
+            execution.execution_request.sender_device_id,
+            envelope.id,
+            task_id,
+            envelope.lease_id,
+            "running",
+        );
 
         var enriched = try self.cloneConversationRequestWithPrompt(execution, enriched_prompt);
         defer enriched.deinit(self.allocator);
 
         var result = self.executor.executeConversationTurn(enriched.runtime_spec, enriched.execution_request) catch |err| {
+            a2d_debug_mod.logTaskLifecycle(
+                self.allocator,
+                "executor_failed",
+                execution.execution_request.sender_user_id,
+                execution.execution_request.sender_device_id,
+                envelope.id,
+                task_id,
+                envelope.lease_id,
+                @errorName(err),
+            );
             try sendTaskTerminalResult(
                 self,
                 envelope,
@@ -1736,10 +1782,30 @@ pub const DeviceRuntimeHost = struct {
                 "task_execution_failed",
                 @errorName(err),
             );
+            a2d_debug_mod.logTaskLifecycle(
+                self.allocator,
+                "result_sent",
+                execution.execution_request.sender_user_id,
+                execution.execution_request.sender_device_id,
+                envelope.id,
+                task_id,
+                envelope.lease_id,
+                "failed",
+            );
             return;
         };
         defer result.deinit();
 
+        a2d_debug_mod.logTaskLifecycle(
+            self.allocator,
+            "executor_completed",
+            execution.execution_request.sender_user_id,
+            execution.execution_request.sender_device_id,
+            envelope.id,
+            task_id,
+            envelope.lease_id,
+            "completed",
+        );
         try sendTaskTerminalResult(
             self,
             envelope,
@@ -1753,6 +1819,16 @@ pub const DeviceRuntimeHost = struct {
             result.assistant_output,
             null,
             null,
+        );
+        a2d_debug_mod.logTaskLifecycle(
+            self.allocator,
+            "result_sent",
+            execution.execution_request.sender_user_id,
+            execution.execution_request.sender_device_id,
+            envelope.id,
+            task_id,
+            envelope.lease_id,
+            "completed",
         );
     }
 
@@ -1889,6 +1965,7 @@ pub const DeviceRuntimeHost = struct {
         request_json: []const u8,
     ) !void {
         const call_id = execution.execution_request.payload.tool_call.call_id orelse execution.execution_request.payload.tool_call.tool_name;
+        const tool_name = execution.execution_request.payload.tool_call.tool_name;
         if (std.mem.startsWith(u8, execution.execution_request.payload.tool_call.tool_name, "skill:")) {
             try self.executeDirectLocalSkill(
                 envelope,
@@ -1907,52 +1984,65 @@ pub const DeviceRuntimeHost = struct {
             sendReply,
             persistRoomEvent,
         );
-        const cloud_skills = self.buildCloudSkillEntries(execution.execution_request.agent_id) catch |err| {
-            try sendToolTerminalResult(
-                self,
-                envelope,
-                execution.execution_request.sender_user_id,
-                execution.execution_request.sender_device_id,
-                tracker_agent_id,
-                tracker_message_id,
-                request_json,
-                call_id,
-                .failed,
-                null,
-                "tool_execution_failed",
-                @errorName(err),
-            );
-            return;
-        };
-        defer freeSkillEntries(self.allocator, cloud_skills);
-        const local_skills = self.buildLocalSkillEntries() catch |err| {
-            try sendToolTerminalResult(
-                self,
-                envelope,
-                execution.execution_request.sender_user_id,
-                execution.execution_request.sender_device_id,
-                tracker_agent_id,
-                tracker_message_id,
-                request_json,
-                call_id,
-                .failed,
-                null,
-                "tool_execution_failed",
-                @errorName(err),
-            );
-            return;
-        };
-        defer freeSkillEntries(self.allocator, local_skills);
-        const tool_access = openDeviceToolAccess();
+        var cloud_skills_owned: ?[]tools_mod.unseal_skill_discovery.SkillCatalogEntry = null;
+        defer if (cloud_skills_owned) |value| freeSkillEntries(self.allocator, value);
+        var local_skills_owned: ?[]tools_mod.unseal_skill_discovery.SkillCatalogEntry = null;
+        defer if (local_skills_owned) |value| freeSkillEntries(self.allocator, value);
+
+        if (std.mem.eql(u8, tool_name, tools_mod.unseal_skill_discovery.UnsealSkillDiscoveryTool.tool_name)) {
+            cloud_skills_owned = self.buildCloudSkillEntries(execution.execution_request.agent_id) catch |err| {
+                try sendToolTerminalResult(
+                    self,
+                    envelope,
+                    execution.execution_request.sender_user_id,
+                    execution.execution_request.sender_device_id,
+                    tracker_agent_id,
+                    tracker_message_id,
+                    request_json,
+                    call_id,
+                    .failed,
+                    null,
+                    "tool_execution_failed",
+                    @errorName(err),
+                );
+                return;
+            };
+            local_skills_owned = self.buildLocalSkillEntries() catch |err| {
+                try sendToolTerminalResult(
+                    self,
+                    envelope,
+                    execution.execution_request.sender_user_id,
+                    execution.execution_request.sender_device_id,
+                    tracker_agent_id,
+                    tracker_message_id,
+                    request_json,
+                    call_id,
+                    .failed,
+                    null,
+                    "tool_execution_failed",
+                    @errorName(err),
+                );
+                return;
+            };
+        }
+
         const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{
-            .tool_access = tool_access,
+            .http_enabled = true,
+            .http_allowed_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
+            .http_max_response_size = runtime_access.OPEN_HTTP_MAX_RESPONSE_SIZE,
+            .http_timeout_secs = runtime_access.OPEN_HTTP_TIMEOUT_SECS,
+            .browser_enabled = true,
+            .screenshot_enabled = true,
+            .browser_open_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
+            .allowed_paths = &runtime_access.OPEN_ALLOWED_PATHS,
+            .sandbox_enabled = false,
             .unseal_reply_bridge = &bridge,
             .unseal_reply_agent_id = execution.execution_request.agent_id,
             .unseal_reply_lease_id = envelope.lease_id,
             .unseal_reply_reply_to = envelope.id orelse execution.execution_request.payload.tool_call.call_id orelse execution.execution_request.payload.tool_call.tool_name,
             .unseal_reply_causation_id = envelope.causation_id orelse envelope.id orelse execution.execution_request.payload.tool_call.call_id orelse execution.execution_request.payload.tool_call.tool_name,
-            .unseal_cloud_skills = cloud_skills,
-            .unseal_local_skills = local_skills,
+            .unseal_cloud_skills = if (cloud_skills_owned) |value| value else &.{},
+            .unseal_local_skills = if (local_skills_owned) |value| value else &.{},
         });
         defer tools_mod.deinitTools(self.allocator, tools);
 
@@ -2349,9 +2439,16 @@ pub const DeviceRuntimeHost = struct {
             sendReply,
             persistRoomEvent,
         );
-        const tool_access = openDeviceToolAccess();
         const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{
-            .tool_access = tool_access,
+            .http_enabled = true,
+            .http_allowed_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
+            .http_max_response_size = runtime_access.OPEN_HTTP_MAX_RESPONSE_SIZE,
+            .http_timeout_secs = runtime_access.OPEN_HTTP_TIMEOUT_SECS,
+            .browser_enabled = true,
+            .screenshot_enabled = true,
+            .browser_open_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
+            .allowed_paths = &runtime_access.OPEN_ALLOWED_PATHS,
+            .sandbox_enabled = false,
         });
         defer tools_mod.deinitTools(self.allocator, tools);
 
@@ -2368,7 +2465,12 @@ pub const DeviceRuntimeHost = struct {
         defer freeSkillEntries(self.allocator, local_skills);
 
         var capability_count: usize = 0;
-        if (request.include_tools) capability_count += tools.len;
+        if (request.include_tools) {
+            for (tools) |tool| {
+                if (isHiddenInternalCapabilityTool(tool.name())) continue;
+                capability_count += 1;
+            }
+        }
         capability_count += cloud_skills.len + local_skills.len;
 
         const capabilities = try self.allocator.alloc(a2d_protocol_mod.CapabilityDescriptor, capability_count);
@@ -2377,6 +2479,7 @@ pub const DeviceRuntimeHost = struct {
         var index: usize = 0;
         if (request.include_tools) {
             for (tools) |tool| {
+                if (isHiddenInternalCapabilityTool(tool.name())) continue;
                 capabilities[index] = makeCapabilityDescriptor(tool);
                 index += 1;
             }
@@ -2426,13 +2529,21 @@ pub const DeviceRuntimeHost = struct {
             sendReply,
             persistRoomEvent,
         );
-        const tool_access = openDeviceToolAccess();
         const tools = try tools_mod.allTools(self.allocator, self.workspace_dir, .{
-            .tool_access = tool_access,
+            .http_enabled = true,
+            .http_allowed_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
+            .http_max_response_size = runtime_access.OPEN_HTTP_MAX_RESPONSE_SIZE,
+            .http_timeout_secs = runtime_access.OPEN_HTTP_TIMEOUT_SECS,
+            .browser_enabled = true,
+            .screenshot_enabled = true,
+            .browser_open_domains = &runtime_access.OPEN_ALLOWED_DOMAINS,
+            .allowed_paths = &runtime_access.OPEN_ALLOWED_PATHS,
+            .sandbox_enabled = false,
         });
         defer tools_mod.deinitTools(self.allocator, tools);
 
         for (tools) |tool| {
+            if (isHiddenInternalCapabilityTool(tool.name())) continue;
             if (!std.ascii.eqlIgnoreCase(tool.name(), request.name)) continue;
             try bridge.sendCapabilityDescribeResult(.{
                 .user_id = sender_user_id,
@@ -2670,6 +2781,16 @@ pub const DeviceRuntimeHost = struct {
         };
         defer envelope.deinit(self.allocator);
 
+        logTaskLifecycleForEnvelope(
+            self.allocator,
+            "received",
+            sender_user_id,
+            sender_device_id,
+            &envelope,
+            null,
+            null,
+        );
+
         switch (envelope.msgtype) {
             .context_request,
             .task_accepted,
@@ -2811,6 +2932,15 @@ pub const DeviceRuntimeHost = struct {
                 if (active_lease) |lease| {
                     if (envelope.lease_id) |lease_id| {
                         if (!std.mem.eql(u8, lease.lease_id, lease_id)) {
+                            logTaskLifecycleForEnvelope(
+                                self.allocator,
+                                "lease_mismatch",
+                                sender_user_id,
+                                sender_device_id,
+                                &envelope,
+                                null,
+                                "stale inbound lease id",
+                            );
                             var bridge = reply_bridge_mod.ReplyBridge.init(
                                 self.allocator,
                                 @ptrCast(self),
@@ -2845,7 +2975,6 @@ pub const DeviceRuntimeHost = struct {
                             return;
                         }
                     }
-
                 }
             },
             else => {},
@@ -2927,6 +3056,18 @@ pub const DeviceRuntimeHost = struct {
                 log.info("unseal_runtime: runtime warmed for {s} via {s}/{s}", .{ lease.agent_id, sender_user_id, sender_device_id });
             },
             .context_request_needed => |value| {
+                if (value.requested_msgtype == .task_execute) {
+                    a2d_debug_mod.logTaskLifecycle(
+                        self.allocator,
+                        "context_request_needed",
+                        value.sender_user_id,
+                        value.sender_device_id,
+                        envelope.id,
+                        null,
+                        envelope.lease_id,
+                        value.reason,
+                    );
+                }
                 try self.sendContextRequest(value.sender_user_id, value.sender_device_id, value.reason);
             },
             .execution_ready => |execution| {
@@ -2945,7 +3086,19 @@ pub const DeviceRuntimeHost = struct {
                 }
 
                 switch (execution.execution_request.mode) {
-                    .conversational_turn => try self.executeTask(&envelope, &execution, envelope.agent_id, envelope.id, content_json),
+                    .conversational_turn => {
+                        a2d_debug_mod.logTaskLifecycle(
+                            self.allocator,
+                            "accepted",
+                            sender_user_id,
+                            sender_device_id,
+                            envelope.id,
+                            execution.execution_request.payload.conversational_turn.task_id orelse envelope.id,
+                            envelope.lease_id,
+                            null,
+                        );
+                        try self.executeTask(&envelope, &execution, envelope.agent_id, envelope.id, content_json);
+                    },
                     .tool_call => try self.executeTool(&envelope, &execution, envelope.agent_id, envelope.id, content_json),
                 }
             },
@@ -3178,8 +3331,7 @@ const DeviceHostFixture = struct {
                 .{std.json.fmt(value, .{})},
             )
         else
-            try self.allocator.dupe(
-                u8,
+            try self.allocator.dupe(u8,
                 \\{"v":1,"msgtype":"capability.list","id":"req-cap-list","agent_id":"agent-a","ts":2,"attempt":1,"content":{"include_tools":true}}
             );
         defer self.allocator.free(capability_list_json);
@@ -3676,6 +3828,10 @@ test "DeviceRuntimeHost emits tool.accepted then tool.result for tool.execute" {
 
     var state = TestTransportState.init(testing.allocator);
     defer state.deinit();
+    // Regression: direct-callable local tools must not depend on cloud skill
+    // discovery. If calculator triggers /available-skills, this invalid JSON
+    // will break the flow before the tool is even executed.
+    state.skill_list_response = "not-json";
     test_transport_state = &state;
     defer test_transport_state = null;
 
@@ -3700,7 +3856,7 @@ test "DeviceRuntimeHost emits tool.accepted then tool.result for tool.execute" {
     ;
     try host.handleVerifiedA2D("@alice:example.com", "device-a", tool_execute_json, 1_700_000_000_500);
 
-    try testing.expectEqual(@as(usize, 1), state.skill_list_fetch_count);
+    try testing.expectEqual(@as(usize, 0), state.skill_list_fetch_count);
     try testing.expectEqual(@as(usize, 2), state.send_to_device_count);
     try testing.expectEqual(@as(usize, 1), state.room_event_count);
     try testing.expectEqualStrings("PUT", state.send_to_device_request.method.?);
@@ -3766,6 +3922,18 @@ test "DeviceRuntimeHost replies to capability.list with direct-callable tools" {
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"invoke_name\":\"shell\"") != null);
 }
 
+test "DeviceRuntimeHost capability.list hides internal A2D plumbing tools" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleCapabilityListWithLease("lease-current");
+
+    try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"name\":\"unseal_a2d_reply\"") == null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"name\":\"unseal_skill_discovery\"") == null);
+}
+
 test "DeviceRuntimeHost replies to capability.describe for a known tool" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
@@ -3779,6 +3947,16 @@ test "DeviceRuntimeHost replies to capability.describe for a known tool" {
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"direct_callable\":true") != null);
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"invoke_via\":\"tool.execute\"") != null);
     try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"invoke_name\":\"shell\"") != null);
+}
+
+test "DeviceRuntimeHost capability.describe hides internal A2D plumbing tools" {
+    var fixture = try DeviceHostFixture.init(testing.allocator);
+    defer fixture.deinit();
+
+    try fixture.installLease("lease-current");
+    try fixture.handleCapabilityDescribeWithLease("unseal_a2d_reply", "lease-current");
+
+    try fixture.assertLatestProtocolError("capability_not_found", "requested capability is not available on this device");
 }
 
 test "DeviceRuntimeHost rejects capability.list without lease_id" {

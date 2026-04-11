@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const client_mod = @import("client.zig");
 const events_mod = @import("events.zig");
+const a2d_debug_mod = @import("../runtime/a2d_debug.zig");
 const runtime_read_mod = @import("../runtime/read.zig");
 const store_mod = @import("store.zig");
 const log = std.log.scoped(.matrix_daemon);
@@ -1119,12 +1120,14 @@ pub const MatrixDaemon = struct {
                         sender_device,
                         session_id.?,
                     });
+                    a2d_debug_mod.logInboundPayload(allocator, event.sender, sender_device, dispatch_content);
 
                     try appendA2DDispatch(allocator, pending_dispatches, event.sender, sender_device, dispatch_content);
                     continue;
                 }
 
                 log.info("dispatch plaintext a2d from {s}", .{event.sender});
+                a2d_debug_mod.logInboundPayload(allocator, event.sender, event.sender_device orelse "", event.content_json);
                 try appendA2DDispatch(allocator, pending_dispatches, event.sender, event.sender_device orelse "", event.content_json);
                 continue;
             }

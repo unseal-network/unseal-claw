@@ -312,6 +312,10 @@ pub const UnsealApiClient = struct {
     }
 };
 
+pub fn looksLikeMatrixUserId(selector: []const u8) bool {
+    return selector.len > 0 and selector[0] == '@' and std.mem.indexOfScalar(u8, selector, ':') != null;
+}
+
 pub fn selectAgentUserId(
     allocator: std.mem.Allocator,
     agents_json: []const u8,

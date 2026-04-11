@@ -1,10 +1,12 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 const api_unseal_mod = @import("../matrix/api_unseal.zig");
 const channel_mod = @import("../channel.zig");
 const config_bridge = @import("../config_bridge.zig");
 const config_mod = @import("../../config.zig");
 const client_mod = @import("../matrix/client.zig");
+const platform = @import("../../platform.zig");
 const setup_mod = @import("../setup.zig");
 const log = std.log.scoped(.unseal_ingress);
 
@@ -546,6 +548,100 @@ test "IngressRuntime.initFromLogin overlays live identity for first-task approva
     try std.testing.expect(state.sawRequest("PUT", "/sendToDevice/io.unseal.d2d/"));
     try std.testing.expect(state.sawRequestBodySubstring("/sendToDevice/io.unseal.d2d/", "@me:hs.example"));
     try std.testing.expect(state.sawRequestBodySubstring("/sendToDevice/io.unseal.d2d/", "\"request_id\""));
+}
+
+test "IngressRuntime.start reuses a live sync owner lock instead of failing" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const creds_path = try makeIngressCredentialsPath(allocator, &tmp);
+    defer allocator.free(creds_path);
+
+    var state = TestTransportState{ .allocator = allocator };
+    test_transport_state = &state;
+    defer {
+        state.deinit();
+        test_transport_state = null;
+    }
+
+    const config = config_mod.Config{
+        .workspace_dir = "/tmp/nullclaw-unseal-runtime",
+        .config_path = "/tmp/nullclaw-unseal-runtime/config.json",
+        .allocator = allocator,
+        .default_provider = "openrouter",
+        .default_model = null,
+        .default_temperature = 0.7,
+        .providers = &.{},
+        .channels = .{
+            .unseal = &.{
+                .{
+                    .account_id = "default",
+                    .homeserver = "https://hs.example",
+                    .device_id = "DEV",
+                    .user_id = "@me:hs.example",
+                    .credentials_path = creds_path,
+                    .approval_mode = "off",
+                    .approval_timeout_s = 300,
+                    .context_request_timeout_s = 60,
+                    .poll_interval_ms = 1000,
+                },
+            },
+        },
+    };
+
+    const session = try setup_mod.startMatrixRuntimeSession(
+        allocator,
+        testTransport,
+        "https://hs.example",
+        "tok",
+        "DEV",
+        "@me:hs.example",
+        creds_path,
+    );
+
+    var owner = std.process.Child.init(&.{ platform.getShell(), platform.getShellFlag(), "sleep 30" }, allocator);
+    owner.stdin_behavior = .Ignore;
+    owner.stdout_behavior = .Ignore;
+    owner.stderr_behavior = .Ignore;
+    try owner.spawn();
+    defer {
+        _ = owner.kill() catch {};
+        _ = owner.wait() catch {};
+    }
+
+    const lock_path = try setup_mod.syncLoopLockPath(
+        allocator,
+        "https://hs.example",
+        "@me:hs.example",
+        "DEV",
+        creds_path,
+    );
+    defer {
+        std.fs.deleteFileAbsolute(lock_path) catch {};
+        allocator.free(lock_path);
+    }
+
+    const lock_dir = std.fs.path.dirname(lock_path) orelse return error.TestUnexpectedResult;
+    try std.fs.cwd().makePath(lock_dir);
+    {
+        var file = try std.fs.createFileAbsolute(lock_path, .{ .truncate = true });
+        defer file.close();
+        const payload = try std.fmt.allocPrint(
+            allocator,
+            "{{\"pid\":{},\"started_at_ms\":{}}}",
+            .{ owner.id, std.time.milliTimestamp() },
+        );
+        defer allocator.free(payload);
+        try file.writeAll(payload);
+    }
+
+    var runtime = try IngressRuntime.attach(allocator, config, session);
+    defer runtime.deinit();
+
+    try runtime.start();
+    try std.testing.expect(runtime.session.daemon_thread == null);
 }
 
 test "IngressRuntime.attach releases owned config and session when unseal channel is missing" {

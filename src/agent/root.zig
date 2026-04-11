@@ -28,6 +28,7 @@ const Observer = observability.Observer;
 const ObserverEvent = observability.ObserverEvent;
 const SecurityPolicy = @import("../security/policy.zig").SecurityPolicy;
 const verbose_mod = @import("../verbose.zig");
+const a2d_debug_mod = @import("../unseal/runtime/a2d_debug.zig");
 
 const cache = memory_mod.cache;
 pub const dispatcher = @import("dispatcher.zig");
@@ -1821,6 +1822,14 @@ pub const Agent = struct {
             var response_attempt: u32 = 1;
             providers.clearLastApiErrorDetail();
             if (is_streaming) {
+                // NOTE: No unit test for this debug-only log path. It is gated
+                // by UNSEAL_A2D_DEBUG and intended for live A2D crash isolation.
+                if (a2d_debug_mod.isA2DDebugEnabled()) {
+                    log.info(
+                        "a2d exec agent phase=provider_request iteration={d} attempt={d} model={s} streaming=true native_tools=false messages={d}",
+                        .{ iteration + 1, 1, turn_model_name, messages.len },
+                    );
+                }
                 self.recordLlmRequestEvent(turn_model_name, messages);
                 self.logLlmRequest(iteration + 1, 1, turn_model_name, messages, native_tools_enabled, true);
                 const stream_result = self.provider.streamChat(
@@ -1893,6 +1902,14 @@ pub const Agent = struct {
                     .model = stream_result.model,
                 };
             } else {
+                // NOTE: No unit test for this debug-only log path. It is gated
+                // by UNSEAL_A2D_DEBUG and intended for live A2D crash isolation.
+                if (a2d_debug_mod.isA2DDebugEnabled()) {
+                    log.info(
+                        "a2d exec agent phase=provider_request iteration={d} attempt={d} model={s} streaming=false native_tools={} messages={d}",
+                        .{ iteration + 1, 1, turn_model_name, native_tools_enabled, messages.len },
+                    );
+                }
                 self.recordLlmRequestEvent(turn_model_name, messages);
                 self.logLlmRequest(iteration + 1, 1, turn_model_name, messages, native_tools_enabled, false);
                 response = self.provider.chat(
@@ -1948,8 +1965,22 @@ pub const Agent = struct {
                             if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_err);
                             self.emitUsageFailure(turn_model_name);
                             return retry_err;
-                        };
-                    }
+                    };
+            }
+
+            // NOTE: No unit test for this debug-only log path. It is gated by
+            // UNSEAL_A2D_DEBUG and intended for live A2D crash isolation.
+            if (a2d_debug_mod.isA2DDebugEnabled()) {
+                log.info(
+                    "a2d exec agent phase=provider_response iteration={d} model={s} content_bytes={d} tool_calls={d}",
+                    .{
+                        iteration + 1,
+                        if (response.model.len > 0) response.model else turn_model_name,
+                        response.contentOrEmpty().len,
+                        response.tool_calls.len,
+                    },
+                );
+            }
 
                     // Context exhaustion: compact immediately before first retry
                     const err_name = @errorName(err);
@@ -2303,6 +2334,14 @@ pub const Agent = struct {
                         .{ session_hash, idx + 1, call.name, call.tool_call_id orelse "-" },
                     );
                 }
+                if (a2d_debug_mod.isA2DDebugEnabled()) {
+                    // NOTE: No unit test for this debug-only log path. It is
+                    // gated by UNSEAL_A2D_DEBUG and intended for live A2D crash isolation.
+                    log.info(
+                        "a2d exec agent phase=tool_start iteration={d} index={d} name={s} id={s}",
+                        .{ iteration + 1, idx + 1, call.name, call.tool_call_id orelse "-" },
+                    );
+                }
 
                 const tool_start_event = ObserverEvent{ .tool_call_start = .{ .tool = call.name } };
                 self.observer.recordEvent(&tool_start_event);
@@ -2335,6 +2374,14 @@ pub const Agent = struct {
                     log.info(
                         "tool-call done session=0x{x} index={d} name={s} success={} duration_ms={d}",
                         .{ session_hash, idx + 1, call.name, result.success, tool_duration },
+                    );
+                }
+                if (a2d_debug_mod.isA2DDebugEnabled()) {
+                    // NOTE: No unit test for this debug-only log path. It is
+                    // gated by UNSEAL_A2D_DEBUG and intended for live A2D crash isolation.
+                    log.info(
+                        "a2d exec agent phase=tool_done iteration={d} index={d} name={s} success={} duration_ms={d}",
+                        .{ iteration + 1, idx + 1, call.name, result.success, tool_duration },
                     );
                 }
 

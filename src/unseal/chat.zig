@@ -223,8 +223,7 @@ fn testIngressTransport(
         state.list_agents_calls += 1;
         return .{
             .status = 200,
-            .body = try allocator.dupe(
-                u8,
+            .body = try allocator.dupe(u8,
                 \\[{"id":"agent-kimi","user_id":"@kimi:keepsecret.io","display_name":"Kimi"}]
             ),
         };
@@ -257,8 +256,7 @@ fn testIngressTransport(
         state.sync_calls += 1;
         return .{
             .status = 200,
-            .body = try allocator.dupe(
-                u8,
+            .body = try allocator.dupe(u8,
                 \\{"next_batch":"s1","to_device":{"events":[]},"rooms":{"join":{}},"device_lists":{"changed":[]}}
             ),
         };
@@ -320,7 +318,7 @@ pub fn parseCli(args: []const []const u8) !ParsedCli {
             }
             continue;
         }
-        if (std.mem.eql(u8, arg, "--agent")) {
+        if (std.mem.eql(u8, arg, "--agent") or std.mem.eql(u8, arg, "--aget")) {
             if (agent_selector != null or i >= args.len) return error.InvalidArguments;
             agent_selector = args[i];
             i += 1;
@@ -710,6 +708,19 @@ test "parse chat cli enables explicit repl flag" {
     try std.testing.expectEqual(ChatMode.local, parsed.mode);
     try std.testing.expect(parsed.repl);
     try std.testing.expect(parsed.message == null);
+}
+
+test "parse chat cli accepts --aget alias for agent selector" {
+    const parsed = try parseCli(&.{
+        "--aget",    "Cloud Agent",
+        "--message", "hello",
+    });
+
+    try std.testing.expectEqual(ChatMode.local, parsed.mode);
+    try std.testing.expectEqualStrings("Cloud Agent", parsed.agent_selector);
+    try std.testing.expectEqualStrings("hello", parsed.message.?);
+    try std.testing.expect(!parsed.repl);
+    try std.testing.expectEqual(OutputMode.text, parsed.output_mode);
 }
 
 test "parse chat cli rejects online repl" {

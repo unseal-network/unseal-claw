@@ -5,6 +5,9 @@ const execution_request_mod = @import("execution_request.zig");
 const live_runtime_host_mod = @import("live_runtime_host.zig");
 const runtime_mod = @import("runtime.zig");
 const runtime_spec_mod = @import("runtime_spec.zig");
+const a2d_debug_mod = @import("a2d_debug.zig");
+const thread_stacks = @import("../../thread_stacks.zig");
+const log = std.log.scoped(.unseal_runtime_manager);
 
 const MAX_CACHED_RUNTIMES: usize = 16;
 
@@ -17,6 +20,7 @@ fn updateBytes(hasher: anytype, bytes: []const u8) void {
 
 pub const RuntimeManager = struct {
     allocator: std.mem.Allocator,
+    mutex: std.Thread.Mutex = .{},
     runtimes: std.StringHashMapUnmanaged(*live_runtime_host_mod.LiveRuntimeHost) = .empty,
     runtime_order: std.ArrayListUnmanaged([]const u8) = .empty,
 
@@ -29,6 +33,8 @@ pub const RuntimeManager = struct {
     }
 
     pub fn deinit(self: *RuntimeManager) void {
+        self.mutex.lock();
+
         var iterator = self.runtimes.iterator();
         while (iterator.next()) |entry| {
             entry.value_ptr.*.deinit();
@@ -37,6 +43,7 @@ pub const RuntimeManager = struct {
         }
         self.runtimes.deinit(self.allocator);
         self.runtime_order.deinit(self.allocator);
+        self.mutex.unlock();
         self.* = undefined;
     }
 
@@ -152,6 +159,12 @@ pub const RuntimeManager = struct {
         agent_id: []const u8,
     ) !void {
         try spec.validate();
+        // Runtime hosts are replaced in-place when the spec changes. Keep the
+        // manager lock for the full warm path so an in-flight execute cannot
+        // observe a host that is concurrently deinitialized and swapped out.
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         const runtime_key = try makeRuntimeKey(
             self.allocator,
             sender_user_id,
@@ -159,7 +172,19 @@ pub const RuntimeManager = struct {
             agent_id,
         );
         defer self.allocator.free(runtime_key);
+        if (a2d_debug_mod.isA2DDebugEnabled()) {
+            log.info(
+                "a2d exec runtime_manager phase=warm_begin key={s} sender={s} device={s} agent={s}",
+                .{ runtime_key, sender_user_id, sender_device_id, agent_id },
+            );
+        }
         _ = try self.ensureRuntime(runtime_key, spec);
+        if (a2d_debug_mod.isA2DDebugEnabled()) {
+            log.info(
+                "a2d exec runtime_manager phase=warm_done key={s}",
+                .{runtime_key},
+            );
+        }
     }
 
     pub fn executeConversationTurn(
@@ -171,6 +196,12 @@ pub const RuntimeManager = struct {
         try spec.validate();
         try request.validate();
 
+        // The returned host pointer stays borrowed from the runtime cache.
+        // Hold the manager lock for the entire execution so a concurrent warm
+        // cannot replace and free the host underneath this turn.
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         const runtime_key = try makeRuntimeKey(
             self.allocator,
             request.sender_user_id,
@@ -178,9 +209,34 @@ pub const RuntimeManager = struct {
             request.agent_id,
         );
         defer self.allocator.free(runtime_key);
+        if (a2d_debug_mod.isA2DDebugEnabled()) {
+            log.info(
+                "a2d exec runtime_manager phase=execute_begin key={s} sender={s} device={s} agent={s} room={s}",
+                .{
+                    runtime_key,
+                    request.sender_user_id,
+                    request.sender_device_id,
+                    request.agent_id,
+                    request.room_id orelse "-",
+                },
+            );
+        }
 
         const runtime = try self.ensureRuntime(runtime_key, spec);
-        return try runtime.executeConversationTurn(request);
+        if (a2d_debug_mod.isA2DDebugEnabled()) {
+            log.info(
+                "a2d exec runtime_manager phase=execute_runtime_ready key={s} runtime_identity={s}",
+                .{ runtime_key, runtime.runtimeIdentity() },
+            );
+        }
+        const result = try runtime.executeConversationTurn(request);
+        if (a2d_debug_mod.isA2DDebugEnabled()) {
+            log.info(
+                "a2d exec runtime_manager phase=execute_done key={s} session_turn_index={d}",
+                .{ runtime_key, result.session_turn_index },
+            );
+        }
+        return result;
     }
 };
 
@@ -610,4 +666,112 @@ test "runtime manager touch keeps reused runtime from being evicted next" {
     var evicted_result = try manager.executeConversationTurn(spec, evicted_request);
     defer evicted_result.deinit();
     try testing.expectEqual(@as(usize, 1), evicted_result.session_turn_index);
+}
+
+test "runtime manager blocks warmRuntime while a turn is executing for the same runtime key" {
+    const testing = std.testing;
+
+    var spec_a = runtime_spec_mod.RuntimeSpec{
+        .provider = try testing.allocator.dupe(u8, "openai"),
+        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .api_key = try testing.allocator.dupe(u8, "test-key-a"),
+        .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
+        .soul = try testing.allocator.dupe(u8, "helpful"),
+    };
+    defer spec_a.deinit(testing.allocator);
+
+    var spec_b = runtime_spec_mod.RuntimeSpec{
+        .provider = try testing.allocator.dupe(u8, "anthropic"),
+        .model = try testing.allocator.dupe(u8, "claude-3-7-sonnet"),
+        .api_key = try testing.allocator.dupe(u8, "test-key-b"),
+        .base_url = try testing.allocator.dupe(u8, "https://api.other.example"),
+        .soul = try testing.allocator.dupe(u8, "precise"),
+    };
+    defer spec_b.deinit(testing.allocator);
+
+    var manager = RuntimeManager.init(testing.allocator);
+    defer manager.deinit();
+
+    live_runtime_host_mod.setTestChatDelayNs(75 * std.time.ns_per_ms);
+    defer live_runtime_host_mod.setTestChatDelayNs(0);
+
+    const sender_user_id = "@alice:example.com";
+    const sender_device_id = "device-a";
+    const agent_id = "agent-a";
+    const room_id = "!room:a";
+
+    const makeRequest = struct {
+        fn build(allocator: std.mem.Allocator, prompt: []const u8) !execution_request_mod.ExecutionRequest {
+            return .{
+                .sender_user_id = try allocator.dupe(u8, sender_user_id),
+                .sender_device_id = try allocator.dupe(u8, sender_device_id),
+                .agent_id = try allocator.dupe(u8, agent_id),
+                .mode = .conversational_turn,
+                .room_id = try allocator.dupe(u8, room_id),
+                .thread_id = null,
+                .payload = .{
+                    .conversational_turn = .{
+                        .task_id = null,
+                        .prompt = try allocator.dupe(u8, prompt),
+                    },
+                },
+            };
+        }
+    };
+
+    const RunCtx = struct {
+        manager: *RuntimeManager,
+        spec: *const runtime_spec_mod.RuntimeSpec,
+        allocator: std.mem.Allocator,
+        started: *std.atomic.Value(bool),
+        failed: *std.atomic.Value(bool),
+    };
+
+    var started = std.atomic.Value(bool).init(false);
+    var failed = std.atomic.Value(bool).init(false);
+
+    var run_ctx = RunCtx{
+        .manager = &manager,
+        .spec = &spec_a,
+        .allocator = testing.allocator,
+        .started = &started,
+        .failed = &failed,
+    };
+
+    const exec_handle = try std.Thread.spawn(.{ .stack_size = thread_stacks.SESSION_TURN_STACK_SIZE }, struct {
+        fn run(ctx: *RunCtx) void {
+            var request = makeRequest.build(ctx.allocator, "blocking-turn") catch {
+                ctx.failed.store(true, .release);
+                return;
+            };
+            defer request.deinit(ctx.allocator);
+
+            ctx.started.store(true, .release);
+            var result = ctx.manager.executeConversationTurn(ctx.spec.*, request) catch {
+                ctx.failed.store(true, .release);
+                return;
+            };
+            defer result.deinit();
+        }
+    }.run, .{&run_ctx});
+
+    while (!started.load(.acquire)) std.Thread.yield() catch {};
+    std.Thread.sleep(5 * std.time.ns_per_ms);
+
+    const warm_start_ms = std.time.milliTimestamp();
+    try manager.warmRuntime(spec_b, sender_user_id, sender_device_id, agent_id);
+    const warm_elapsed_ms = std.time.milliTimestamp() - warm_start_ms;
+
+    exec_handle.join();
+
+    try testing.expect(!failed.load(.acquire));
+    try testing.expect(warm_elapsed_ms >= 50);
+
+    var final_request = try makeRequest.build(testing.allocator, "after-blocking-warm");
+    defer final_request.deinit(testing.allocator);
+
+    var final_result = try manager.executeConversationTurn(spec_b, final_request);
+    defer final_result.deinit();
+
+    try testing.expect(std.mem.startsWith(u8, final_result.assistant_output, "local-runtime:"));
 }

@@ -1,4 +1,3 @@
-
 fn testStdoutFile() @import("std").fs.File {
     // Regression: zig test --listen=- uses stdout for the test protocol.
     return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
@@ -34,6 +33,7 @@ const USAGE =
     \\
     \\ENVIRONMENT:
     \\  UNSEAL_HOMESERVER    Override homeserver URL (default: https://unseal.network)
+    \\  UNSEAL_A2D_DEBUG     Enable sensitive A2D debug logs for decrypted payloads and task lifecycle
     \\
 ;
 
@@ -299,10 +299,7 @@ fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
         };
     }
 
-    try runtime.start();
-    runtime.bootstrapCloudAgents() catch |err| {
-        log.warn("auto agent context sync failed: {s}", .{@errorName(err)});
-    };
+    try initializeIngressRuntime(runtime);
 
     var bw_buf: [256]u8 = undefined;
     var bw = testStdoutFile().writer(&bw_buf);
@@ -311,6 +308,97 @@ fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
 
     const runtime_config = runtime.configPtr();
     try daemon.run(allocator, runtime_config, runtime_config.gateway.host, runtime_config.gateway.port);
+}
+
+fn startIngressRuntime(runtime: anytype) !void {
+    runtime.start() catch |err| switch (err) {
+        error.SyncLoopAlreadyRunning => {
+            log.warn("sync loop already running in another process; continuing with the existing owner", .{});
+            return;
+        },
+        else => return err,
+    };
+}
+
+fn bootstrapIngressRuntime(runtime: anytype) void {
+    runtime.bootstrapCloudAgents() catch |err| {
+        log.warn("auto agent context sync failed: {s}", .{@errorName(err)});
+    };
+}
+
+fn initializeIngressRuntime(runtime: anytype) !void {
+    // Bootstrap cloud contexts before starting the sync loop. This avoids
+    // racing startup context.request sends with the freshly spawned daemon.
+    bootstrapIngressRuntime(runtime);
+    try startIngressRuntime(runtime);
+}
+
+test "startIngressRuntime tolerates SyncLoopAlreadyRunning" {
+    const StubRuntime = struct {
+        started: bool = false,
+
+        fn start(self: *@This()) !void {
+            self.started = true;
+            return error.SyncLoopAlreadyRunning;
+        }
+    };
+
+    var runtime = StubRuntime{};
+    try startIngressRuntime(&runtime);
+    try std.testing.expect(runtime.started);
+}
+
+test "startIngressRuntime propagates unexpected startup errors" {
+    const StubRuntime = struct {
+        fn start(_: *@This()) !void {
+            return error.AccessDenied;
+        }
+    };
+
+    var runtime = StubRuntime{};
+    try std.testing.expectError(error.AccessDenied, startIngressRuntime(&runtime));
+}
+
+test "initializeIngressRuntime bootstraps cloud agents before starting sync" {
+    const StubRuntime = struct {
+        events: [2][]const u8 = undefined,
+        count: usize = 0,
+
+        fn bootstrapCloudAgents(self: *@This()) !void {
+            self.events[self.count] = "bootstrap";
+            self.count += 1;
+        }
+
+        fn start(self: *@This()) !void {
+            self.events[self.count] = "start";
+            self.count += 1;
+        }
+    };
+
+    var runtime = StubRuntime{};
+    try initializeIngressRuntime(&runtime);
+
+    try std.testing.expectEqual(@as(usize, 2), runtime.count);
+    try std.testing.expectEqualStrings("bootstrap", runtime.events[0]);
+    try std.testing.expectEqualStrings("start", runtime.events[1]);
+}
+
+test "initializeIngressRuntime keeps startup alive when bootstrap fails" {
+    const StubRuntime = struct {
+        started: bool = false,
+
+        fn bootstrapCloudAgents(_: *@This()) !void {
+            return error.NoTargetDevices;
+        }
+
+        fn start(self: *@This()) !void {
+            self.started = true;
+        }
+    };
+
+    var runtime = StubRuntime{};
+    try initializeIngressRuntime(&runtime);
+    try std.testing.expect(runtime.started);
 }
 
 fn runWithArgs(

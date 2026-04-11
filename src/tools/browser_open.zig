@@ -79,7 +79,20 @@ pub const BrowserOpenTool = struct {
 };
 
 fn hostMatchesAllowlist(host: []const u8, allowed: []const []const u8) bool {
-    return net_security.hostMatchesAllowlist(host, allowed);
+    if (net_security.hostMatchesAllowlist(host, allowed)) return true;
+
+    // browser_open treats a bare domain entry as allowing that domain and its
+    // subdomains so callers do not need to duplicate `example.com` and
+    // `*.example.com` in browser-specific allowlists.
+    for (allowed) |pattern| {
+        if (std.mem.eql(u8, pattern, "*")) return true;
+        if (std.mem.indexOfScalar(u8, pattern, '*') != null) continue;
+        if (host.len <= pattern.len) continue;
+        if (!std.mem.endsWith(u8, host, pattern)) continue;
+        const dot_index = host.len - pattern.len - 1;
+        if (host[dot_index] == '.') return true;
+    }
+    return false;
 }
 
 // ── Tests ───────────────────────────────────────────────────────────

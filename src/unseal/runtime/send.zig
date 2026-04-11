@@ -516,6 +516,11 @@ pub fn requestConfigForSelectedAgent(
     reason: ?[]const u8,
     sender_user_id: []const u8,
 ) !void {
+    if (api_unseal_mod.looksLikeMatrixUserId(selector)) {
+        try sendContextRequest(allocator, key_manager, sender_user_id, selector, null, reason, null);
+        return;
+    }
+
     const agents_json = try client.listAgents();
     const client_allocator = client.allocator;
     defer client_allocator.free(agents_json);

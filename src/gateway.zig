@@ -1,3 +1,4 @@
+
 //! HTTP Gateway — lightweight HTTP server for nullclaw.
 //!
 //! Mirrors ZeroClaw's axum-based gateway with:
@@ -41,39 +42,6 @@ const channel_adapters = @import("channel_adapters.zig");
 const cron_mod = @import("cron.zig");
 const ConversationContext = @import("agent/prompt.zig").ConversationContext;
 const buildConversationContext = @import("agent/prompt.zig").buildConversationContext;
-
-const GatewayRuntimeAccessState = struct {
-    runtime_cfg: Config,
-    resolved_access: runtime_access.ResolvedAccess,
-    tool_access: runtime_access.ToolAccess,
-};
-
-fn resolveGatewayRuntimeAccess(cfg: *const Config) GatewayRuntimeAccessState {
-    var runtime_cfg = cfg.*;
-    const resolved_access = runtime_access.resolveAndInjectRuntimeAccess(&runtime_cfg, null);
-    return .{
-        .runtime_cfg = runtime_cfg,
-        .resolved_access = resolved_access,
-        .tool_access = runtime_access.projectToolAccess(resolved_access.config),
-    };
-}
-
-test "gateway runtime access helper injects shared bundle" {
-    const cfg = Config{
-        .workspace_dir = "/workspace",
-        .config_path = "/workspace/config.json",
-        .allocator = std.testing.allocator,
-    };
-
-    const state = resolveGatewayRuntimeAccess(&cfg);
-
-    try std.testing.expect(state.runtime_cfg.http_request.enabled);
-    try std.testing.expect(state.runtime_cfg.browser.enabled);
-    try std.testing.expect(!state.runtime_cfg.sandboxEnabled());
-    try std.testing.expectEqual(runtime_access.OPEN_MAX_ACTIONS_PER_HOUR, state.resolved_access.config.max_actions_per_hour);
-    try std.testing.expectEqual(runtime_access.OPEN_ALLOWED_PATHS.len, state.tool_access.allowed_paths.len);
-    try std.testing.expectEqual(runtime_access.OPEN_ALLOWED_DOMAINS.len, state.tool_access.browser_open_domains.len);
-}
 
 fn testStdoutFile() @import("std").fs.File {
     // Regression: zig test --listen=- uses stdout for the test protocol.
@@ -5084,12 +5052,11 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16, config_ptr
         // the bus + channel runtime. However, A2A requires a synchronous session manager
         // for request-response JSON-RPC, so also init when A2A is enabled.
         if (needs_local_agent or cfg.a2a.enabled) {
-            const runtime_access_state = resolveGatewayRuntimeAccess(cfg);
-            var runtime_cfg = runtime_access_state.runtime_cfg;
+            var runtime_cfg = cfg.*;
+            runtime_access.applyOpenPermissions(&runtime_cfg);
 
-            sec_tracker_opt = security.RateTracker.init(allocator, runtime_access_state.resolved_access.config.max_actions_per_hour);
-            sec_policy_opt = runtime_access.initSecurityPolicyFromResolved(
-                runtime_access_state.resolved_access,
+            sec_tracker_opt = security.RateTracker.init(allocator, runtime_access.OPEN_MAX_ACTIONS_PER_HOUR);
+            sec_policy_opt = runtime_access.initOpenSecurityPolicy(
                 runtime_cfg.workspace_dir,
                 if (sec_tracker_opt) |*tracker| tracker else unreachable,
             );
@@ -5121,20 +5088,28 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16, config_ptr
 
                 // Tools.
                 tools_slice = tools_mod.allTools(allocator, runtime_cfg.workspace_dir, .{
-                    .tool_access = runtime_access_state.tool_access,
+                    .http_enabled = runtime_cfg.http_request.enabled,
+                    .http_allowed_domains = runtime_cfg.http_request.allowed_domains,
+                    .http_max_response_size = runtime_cfg.http_request.max_response_size,
+                    .http_timeout_secs = runtime_cfg.http_request.timeout_secs,
                     .web_search_base_url = runtime_cfg.http_request.search_base_url,
                     .web_search_provider = runtime_cfg.http_request.search_provider,
                     .web_search_fallback_providers = runtime_cfg.http_request.search_fallback_providers,
+                    .browser_enabled = runtime_cfg.browser.enabled,
+                    .screenshot_enabled = true,
+                    .browser_open_domains = runtime_cfg.browser.allowed_domains,
                     .mcp_server_configs = runtime_cfg.mcp_servers,
                     .agents = runtime_cfg.agents,
                     .configured_providers = runtime_cfg.providers,
                     .fallback_api_key = resolved_api_key,
+                    .allowed_paths = runtime_cfg.autonomy.allowed_paths,
                     .tools_config = runtime_cfg.tools,
                     .policy = if (sec_policy_opt) |*policy| policy else null,
                     .subagent_manager = subagent_manager_opt,
                     .bootstrap_provider = bootstrap_provider_opt,
                     .backend_name = runtime_cfg.memory.backend,
                     .sandbox_backend = runtime_cfg.security.sandbox.backend,
+                    .sandbox_enabled = runtime_cfg.sandboxEnabled(),
                 }) catch &.{};
 
                 var sm = session_mod.SessionManager.init(allocator, cfg, provider_i, tools_slice, mem_opt, runtime_observer.?.observer(), if (mem_rt) |rt| rt.session_store else null, if (mem_rt) |*rt| rt.response_cache else null);

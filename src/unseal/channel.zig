@@ -445,6 +445,11 @@ pub const UnsealChannel = struct {
         selector: []const u8,
         reason: ?[]const u8,
     ) !void {
+        if (api_unseal_mod.looksLikeMatrixUserId(selector)) {
+            try self.sendContextRequest(selector, reason);
+            return;
+        }
+
         const agents_json = try api.listAgents();
         defer api.allocator.free(agents_json);
 
@@ -797,6 +802,44 @@ test "sendContextRequest targets selected agent user_id only" {
     try std.testing.expect(std.mem.indexOf(u8, state.body.?, "@cloud-bot:hs.example") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.body.?, "@local:hs.example") == null);
     try std.testing.expect(std.mem.indexOf(u8, state.body.?, "\"*\"") != null);
+}
+
+test "requestContextFromSelectedAgent bypasses agent listing for explicit matrix user id" {
+    var state = CaptureState{ .allocator = std.testing.allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var client = client_mod.MatrixClient.init(
+        std.testing.allocator,
+        "https://hs.example",
+        "tok",
+        "LOCALDEV",
+        lookupTransport,
+    );
+    defer client.deinit();
+
+    var api = api_unseal_mod.UnsealApiClient.init(std.testing.allocator, &client);
+    var ch = UnsealChannel.initFromConfig(std.testing.allocator, .{
+        .account_id = "default",
+        .homeserver = "https://hs.example",
+        .device_id = "LOCALDEV",
+        .user_id = "@local:hs.example",
+        .credentials_path = null,
+        .approval_mode = "first_task",
+        .approval_timeout_s = 300,
+        .context_request_timeout_s = 60,
+        .poll_interval_ms = 1000,
+    });
+    defer ch.deinit();
+    ch.setMatrixClient(&client);
+
+    try ch.requestContextFromSelectedAgent(&api, "@kimi:keepsecret.io", "initial");
+
+    try std.testing.expectEqualStrings("PUT", state.method.?);
+    try std.testing.expect(std.mem.indexOf(u8, state.url.?, "/sendToDevice/io.unseal.a2d/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.body.?, "@kimi:keepsecret.io") != null);
+    try std.testing.expect(!state.sawRequest("GET", "/chatbot/v1/agents"));
 }
 
 test "sendContextRequestTargeted includes active known_lease_id for explicit target device" {

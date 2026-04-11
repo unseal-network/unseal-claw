@@ -7,12 +7,15 @@ const Config = @import("../../config.zig").Config;
 const config_types = @import("../../config_types.zig");
 const observability = @import("../../observability.zig");
 const providers = @import("../../providers/root.zig");
-const runtime_access = @import("../../runtime_access.zig");
 const session_mod = @import("../../session.zig");
+const a2d_debug_mod = @import("a2d_debug.zig");
 const execution_planner_mod = @import("execution_planner.zig");
 const execution_request_mod = @import("execution_request.zig");
 const runtime_mod = @import("runtime.zig");
 const runtime_spec_mod = @import("runtime_spec.zig");
+const log = std.log.scoped(.unseal_runtime_host);
+
+var test_chat_delay_ns = std.atomic.Value(u64).init(0);
 
 fn dupeOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
     if (value) |slice| return try allocator.dupe(u8, slice);
@@ -46,6 +49,10 @@ const TestProvider = struct {
         content: []const u8,
         _: f64,
     ) anyerror![]const u8 {
+        if (builtin.is_test) {
+            const delay_ns = test_chat_delay_ns.load(.acquire);
+            if (delay_ns > 0) std.Thread.sleep(delay_ns);
+        }
         return std.fmt.allocPrint(allocator, "local-runtime:{s}", .{content});
     }
 
@@ -56,6 +63,10 @@ const TestProvider = struct {
         _: []const u8,
         _: f64,
     ) anyerror!providers.ChatResponse {
+        if (builtin.is_test) {
+            const delay_ns = test_chat_delay_ns.load(.acquire);
+            if (delay_ns > 0) std.Thread.sleep(delay_ns);
+        }
         var last_user: []const u8 = "";
         for (request.messages) |message| {
             if (message.role == .user) last_user = message.content;
@@ -87,7 +98,6 @@ const TestBacking = struct {
     config_path: []u8,
     model: []u8,
     soul: ?[]u8,
-    config_arena: std.heap.ArenaAllocator,
     config: Config,
     provider: TestProvider = .{},
     noop: observability.NoopObserver = .{},
@@ -105,25 +115,21 @@ const TestBacking = struct {
         errdefer allocator.free(model);
         const soul = try dupeOptional(allocator, spec.soul);
         errdefer freeOptional(allocator, soul);
-        var config_arena = std.heap.ArenaAllocator.init(allocator);
-        errdefer config_arena.deinit();
 
         var cfg = Config{
             .workspace_dir = workspace_dir,
             .config_path = config_path,
             .default_provider = "test-local-runtime",
             .default_model = model,
-            .allocator = config_arena.allocator(),
+            .allocator = allocator,
         };
         cfg.syncFlatFields();
-        try runtime_access.injectRuntimeAccessConfig(&cfg, spec.runtime_access_override_json);
 
         var backing = TestBacking{
             .workspace_dir = workspace_dir,
             .config_path = config_path,
             .model = model,
             .soul = soul,
-            .config_arena = config_arena,
             .config = cfg,
             .session_mgr = session_mod.SessionManager.init(
                 allocator,
@@ -153,7 +159,6 @@ const TestBacking = struct {
 
     fn deinit(self: *TestBacking, allocator: std.mem.Allocator) void {
         self.session_mgr.deinit();
-        self.config_arena.deinit();
         freeOptional(allocator, self.soul);
         allocator.free(self.model);
         allocator.free(self.config_path);
@@ -195,7 +200,6 @@ pub const LiveRuntimeHost = struct {
         errdefer config.deinit();
 
         try applyRuntimeSpecToConfig(config.allocator, &config, owned_spec);
-        try runtime_access.injectRuntimeAccessConfig(&config, owned_spec.runtime_access_override_json);
 
         const runtime = try channel_loop_mod.ChannelRuntime.init(allocator, &config);
         errdefer runtime.deinit();
@@ -230,6 +234,12 @@ pub const LiveRuntimeHost = struct {
     }
 
     pub fn refreshInternalBindings(self: *LiveRuntimeHost) void {
+        if (self.runtime) |runtime| {
+            if (self.config) |*config| {
+                runtime.config = config;
+                runtime.session_mgr.config = config;
+            }
+        }
         if (self.test_backing) |*backing| backing.refreshSessionBindings();
     }
 
@@ -244,12 +254,36 @@ pub const LiveRuntimeHost = struct {
     ) !runtime_mod.ConversationTurnResult {
         if (request.mode != .conversational_turn) return error.UnsupportedExecutionMode;
         try request.validate();
+        if (a2d_debug_mod.isA2DDebugEnabled()) {
+            log.info(
+                "a2d exec runtime_host phase=begin runtime_identity={s} sender={s} device={s} agent={s} room={s}",
+                .{
+                    self.runtime_identity,
+                    request.sender_user_id,
+                    request.sender_device_id,
+                    request.agent_id,
+                    request.room_id orelse "-",
+                },
+            );
+        }
 
         var session_key = try execution_planner_mod.ExecutionPlanner.deriveSessionKey(self.allocator, request);
         defer session_key.deinit(self.allocator);
+        if (a2d_debug_mod.isA2DDebugEnabled()) {
+            log.info(
+                "a2d exec runtime_host phase=session_key runtime_identity={s} key={s}",
+                .{ self.runtime_identity, session_key.value },
+            );
+        }
 
         var working_memory_scope = try execution_planner_mod.ExecutionPlanner.deriveWorkingMemoryScope(self.allocator, request);
         defer working_memory_scope.deinit(self.allocator);
+        if (a2d_debug_mod.isA2DDebugEnabled()) {
+            log.info(
+                "a2d exec runtime_host phase=working_memory_scope runtime_identity={s} scope={s}",
+                .{ self.runtime_identity, working_memory_scope.value },
+            );
+        }
 
         const conversation_context = prompt_mod.buildConversationContext(.{
             .channel = "unseal",
@@ -260,16 +294,34 @@ pub const LiveRuntimeHost = struct {
             .is_group = request.room_id != null,
             .group_id = request.room_id,
         });
+        if (a2d_debug_mod.isA2DDebugEnabled()) {
+            log.info(
+                "a2d exec runtime_host phase=process_message_begin runtime_identity={s} key={s} room={s}",
+                .{ self.runtime_identity, session_key.value, request.room_id orelse "-" },
+            );
+        }
 
         const assistant_output_const = try self.sessionManager().processMessage(
             session_key.value,
             request.payload.conversational_turn.prompt,
             conversation_context,
         );
+        if (a2d_debug_mod.isA2DDebugEnabled()) {
+            log.info(
+                "a2d exec runtime_host phase=process_message_done runtime_identity={s} bytes={d}",
+                .{ self.runtime_identity, assistant_output_const.len },
+            );
+        }
         errdefer self.allocator.free(assistant_output_const);
         const assistant_output = @constCast(assistant_output_const);
 
         const session = try self.sessionManager().getOrCreate(session_key.value);
+        if (a2d_debug_mod.isA2DDebugEnabled()) {
+            log.info(
+                "a2d exec runtime_host phase=session_loaded runtime_identity={s} turn_count={d}",
+                .{ self.runtime_identity, session.turn_count },
+            );
+        }
 
         return .{
             .allocator = self.allocator,
@@ -282,6 +334,11 @@ pub const LiveRuntimeHost = struct {
         };
     }
 };
+
+pub fn setTestChatDelayNs(delay_ns: u64) void {
+    if (!builtin.is_test) return;
+    test_chat_delay_ns.store(delay_ns, .release);
+}
 
 fn applyRuntimeSpecToConfig(
     allocator: std.mem.Allocator,
@@ -342,53 +399,74 @@ fn setSessionOverrides(
         null;
 }
 
-test "LiveRuntimeHost injects open runtime access when override missing" {
+test "LiveRuntimeHost refreshInternalBindings rebinds runtime config pointers" {
     const testing = std.testing;
+
+    var config = Config{
+        .workspace_dir = try testing.allocator.dupe(u8, "/tmp/nullclaw-live-runtime-host-test"),
+        .config_path = try testing.allocator.dupe(u8, "/tmp/nullclaw-live-runtime-host-test/config.json"),
+        .default_provider = "openai",
+        .default_model = "gpt-5.4",
+        .allocator = testing.allocator,
+    };
+    defer config.deinit();
+    config.syncFlatFields();
+
+    var stale_config = config;
+    stale_config.default_model = "stale-model";
+
+    var noop: observability.NoopObserver = .{};
+    var provider = TestProvider{};
+    var session_mgr = session_mod.SessionManager.init(
+        testing.allocator,
+        &stale_config,
+        provider.provider(),
+        &.{},
+        null,
+        noop.observer(),
+        null,
+        null,
+    );
+    defer session_mgr.deinit();
+
+    var runtime = channel_loop_mod.ChannelRuntime{
+        .allocator = testing.allocator,
+        .config = &stale_config,
+        .session_mgr = session_mgr,
+        .provider_bundle = undefined,
+        .tools = &.{},
+        .mem_rt = null,
+        .bootstrap_provider = null,
+        .runtime_observer = undefined,
+        .subagent_manager = null,
+        .policy_tracker = undefined,
+        .security_policy = undefined,
+    };
 
     var spec = runtime_spec_mod.RuntimeSpec{
         .provider = try testing.allocator.dupe(u8, "openai"),
-        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
+        .model = try testing.allocator.dupe(u8, "gpt-5.4"),
         .api_key = try testing.allocator.dupe(u8, "test-key"),
-        .base_url = null,
-        .soul = null,
-        .runtime_access_override_json = null,
+        .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
+        .soul = try testing.allocator.dupe(u8, "helpful"),
     };
     defer spec.deinit(testing.allocator);
 
-    var host = try LiveRuntimeHost.init(testing.allocator, spec);
-    defer host.deinit();
-
-    const cfg = &host.test_backing.?.config;
-    try testing.expect(cfg.autonomy.level == .full);
-    try testing.expect(!cfg.autonomy.workspace_only);
-    try testing.expect(cfg.http_request.enabled);
-    try testing.expect(cfg.browser.enabled);
-    try testing.expectEqual(@as(?bool, false), cfg.security.sandbox.enabled);
-}
-
-test "LiveRuntimeHost injects runtime access override into config" {
-    const testing = std.testing;
-
-    var spec = runtime_spec_mod.RuntimeSpec{
-        .provider = try testing.allocator.dupe(u8, "openai"),
-        .model = try testing.allocator.dupe(u8, "gpt-4.1"),
-        .api_key = try testing.allocator.dupe(u8, "test-key"),
-        .base_url = null,
-        .soul = null,
-        .runtime_access_override_json = try testing.allocator.dupe(
-            u8,
-            "{\"autonomy_level\":\"read_only\",\"workspace_only\":true,\"http_enabled\":false,\"browser_enabled\":false,\"sandbox_enabled\":true}",
-        ),
+    var host = LiveRuntimeHost{
+        .allocator = testing.allocator,
+        .owned_spec = spec,
+        .runtime_identity = try testing.allocator.dupe(u8, "runtime-id"),
+        .config = config,
+        .runtime = &runtime,
+        .test_backing = null,
     };
-    defer spec.deinit(testing.allocator);
+    defer {
+        testing.allocator.free(host.runtime_identity);
+        host.config = null;
+    }
 
-    var host = try LiveRuntimeHost.init(testing.allocator, spec);
-    defer host.deinit();
+    host.refreshInternalBindings();
 
-    const cfg = &host.test_backing.?.config;
-    try testing.expect(cfg.autonomy.level == .read_only);
-    try testing.expect(cfg.autonomy.workspace_only);
-    try testing.expect(!cfg.http_request.enabled);
-    try testing.expect(!cfg.browser.enabled);
-    try testing.expectEqual(@as(?bool, true), cfg.security.sandbox.enabled);
+    try testing.expect(runtime.config == &host.config.?);
+    try testing.expect(runtime.session_mgr.config == &host.config.?);
 }
