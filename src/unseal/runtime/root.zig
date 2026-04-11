@@ -12,6 +12,8 @@ const a2d_protocol_mod = @import("a2d_protocol.zig");
 const device_host_mod = @import("device_host.zig");
 const memory_client_mod = @import("memory_client.zig");
 const skill_client_mod = @import("skill_client.zig");
+const cloud_skill_catalog_mod = @import("cloud_skill_catalog.zig");
+const cloud_skill_storage_mod = @import("cloud_skill_storage.zig");
 const ops_models_mod = @import("ops_models.zig");
 const reply_bridge_mod = @import("reply_bridge.zig");
 const compat_cases_mod = @import("compat_cases.zig");
@@ -20,6 +22,8 @@ const chat_local_mod = @import("chat_local.zig");
 const chat_online_mod = @import("chat_online.zig");
 const chat_repl_mod = @import("chat_repl.zig");
 const message_tracker_mod = @import("message_tracker.zig");
+const cloud_skill_cache_mod = @import("cloud_skill_cache.zig");
+const cloud_skill_materializer_mod = @import("cloud_skill_materializer.zig");
 
 // When `zig test src/unseal/runtime/root.zig` is run directly, this file
 // becomes the root module. Export a local `tools` module so runtime-local test
@@ -78,6 +82,15 @@ pub const SkillDetailResponse = skill_client_mod.SkillDetailResponse;
 pub const StorageStsTokenRequest = skill_client_mod.StorageStsTokenRequest;
 pub const StorageStsTokenResponse = skill_client_mod.StorageStsTokenResponse;
 pub const SkillClient = skill_client_mod.SkillClient;
+pub const CloudSkillCatalog = cloud_skill_catalog_mod.CloudSkillCatalog;
+pub const CloudSkillEntry = cloud_skill_catalog_mod.CloudSkillEntry;
+pub const CloudSkillStorage = cloud_skill_storage_mod.CloudSkillStorage;
+pub const CloudSkillDownloadRequest = cloud_skill_storage_mod.DownloadRequest;
+pub const CloudSkillDownloadedObject = cloud_skill_storage_mod.DownloadedObject;
+pub const CloudSkillCache = cloud_skill_cache_mod.CloudSkillCache;
+pub const CloudSkillVersionIdentity = cloud_skill_cache_mod.VersionIdentity;
+pub const CloudSkillMaterializer = cloud_skill_materializer_mod.CloudSkillMaterializer;
+pub const CloudSkillMaterializeRequest = cloud_skill_materializer_mod.MaterializeRequest;
 pub const ReplyTarget = reply_bridge_mod.ReplyTarget;
 pub const ReplyBridge = reply_bridge_mod.ReplyBridge;
 pub const MessageTracker = message_tracker_mod.MessageTracker;

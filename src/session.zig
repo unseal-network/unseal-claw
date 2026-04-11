@@ -1643,8 +1643,23 @@ pub const SessionManager = struct {
 
     /// Process a message within a session context.
     /// Finds or creates the session, locks it, runs agent.turn(), returns owned response.
-    pub fn processMessage(self: *SessionManager, session_key: []const u8, content: []const u8, conversation_context: ?ConversationContext) ![]const u8 {
-        return self.processMessageStreaming(session_key, content, conversation_context, null);
+    pub fn processMessage(
+        self: *SessionManager,
+        session_key: []const u8,
+        content: []const u8,
+        conversation_context: ?ConversationContext,
+    ) ![]const u8 {
+        return self.processMessageWithExtraSkillRoots(session_key, content, conversation_context, &.{});
+    }
+
+    pub fn processMessageWithExtraSkillRoots(
+        self: *SessionManager,
+        session_key: []const u8,
+        content: []const u8,
+        conversation_context: ?ConversationContext,
+        extra_skill_roots: []const []const u8,
+    ) ![]const u8 {
+        return self.processMessageStreamingWithExtraSkillRoots(session_key, content, conversation_context, null, extra_skill_roots);
     }
 
     /// Process a message within a session context and optionally forward text deltas.
@@ -1655,6 +1670,17 @@ pub const SessionManager = struct {
         content: []const u8,
         conversation_context: ?ConversationContext,
         stream_sink: ?streaming.Sink,
+    ) ![]const u8 {
+        return self.processMessageStreamingWithExtraSkillRoots(session_key, content, conversation_context, stream_sink, &.{});
+    }
+
+    pub fn processMessageStreamingWithExtraSkillRoots(
+        self: *SessionManager,
+        session_key: []const u8,
+        content: []const u8,
+        conversation_context: ?ConversationContext,
+        stream_sink: ?streaming.Sink,
+        extra_skill_roots: []const []const u8,
     ) ![]const u8 {
         const channel = if (conversation_context) |ctx| (ctx.channel orelse "unknown") else "unknown";
         const session_hash = std.hash.Wyhash.hash(0, session_key);
@@ -1706,6 +1732,8 @@ pub const SessionManager = struct {
         // Set conversation context for this turn.
         session.agent.conversation_context = conversation_context;
         defer session.agent.conversation_context = null;
+        session.agent.extra_skill_roots = extra_skill_roots;
+        defer session.agent.extra_skill_roots = &.{};
         setTurnToolContext(session.agent.tools, session_key, conversation_context);
 
         // NOTE: No unit test for this debug-only log path. It is gated by
@@ -2935,6 +2963,54 @@ test "getOrCreate preserves named agent system prompt when workspace_path is set
     try testing.expect(capture.captured_system != null);
     try testing.expect(std.mem.indexOf(u8, capture.captured_system.?, expected_prompt) != null);
     try testing.expect(std.mem.indexOf(u8, capture.captured_system.?, "Profile: Coder Agent") != null);
+}
+
+test "processMessage includes extra skill roots in the system prompt" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(base);
+    const config_path = try std.fs.path.join(testing.allocator, &.{ base, "config.json" });
+    defer testing.allocator.free(config_path);
+
+    try tmp.dir.makePath("cloud-cache/materialized-skill");
+    try tmp.dir.writeFile(.{
+        .sub_path = "cloud-cache/materialized-skill/skill.json",
+        .data = "{\"name\":\"materialized-skill\",\"description\":\"materialized cloud skill\"}",
+    });
+    try tmp.dir.writeFile(.{
+        .sub_path = "cloud-cache/materialized-skill/SKILL.md",
+        .data = "Materialized cloud skill instructions.",
+    });
+
+    const extra_root = try std.fs.path.join(testing.allocator, &.{ base, "cloud-cache", "materialized-skill" });
+    defer testing.allocator.free(extra_root);
+
+    var mock = MockProvider{ .response = "ok" };
+    var cfg = testConfig();
+    cfg.workspace_dir = base;
+    cfg.config_path = config_path;
+
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    defer sm.deinit();
+
+    const session = try sm.getOrCreate("agent:cloud-agent:telegram:group:-100123");
+    var capture = CapturePromptProvider{};
+    session.agent.provider = capture.provider();
+
+    const response = try sm.processMessageWithExtraSkillRoots(
+        "agent:cloud-agent:telegram:group:-100123",
+        "hello",
+        null,
+        &.{extra_root},
+    );
+    defer testing.allocator.free(response);
+
+    try testing.expectEqualStrings("ok", response);
+    try testing.expect(capture.captured_system != null);
+    try testing.expect(std.mem.indexOf(u8, capture.captured_system.?, "materialized-skill") != null);
+    try testing.expect(std.mem.indexOf(u8, capture.captured_system.?, "materialized cloud skill") != null);
 }
 
 test "getOrCreate auto-provisioned peer uses dedicated runtime workspace" {

@@ -205,6 +205,7 @@ pub const PromptContext = struct {
     model_name: []const u8,
     tools: []const Tool,
     timezone: []const u8 = "UTC",
+    extra_skill_roots: []const []const u8 = &.{},
     capabilities_section: ?[]const u8 = null,
     conversation_context: ?ConversationContext = null,
     bootstrap_provider: ?BootstrapProvider = null,
@@ -217,10 +218,18 @@ pub const PromptContext = struct {
 pub fn workspacePromptFingerprint(
     allocator: std.mem.Allocator,
     workspace_dir: []const u8,
+    extra_skill_roots: []const []const u8,
     bootstrap_provider: ?BootstrapProvider,
     identity_config: ?config_types.IdentityConfig,
 ) !u64 {
     var hasher = std.hash.Fnv1a_64.init();
+
+    for (extra_skill_roots) |root| {
+        hasher.update("skill-root");
+        hasher.update("\n");
+        hasher.update(root);
+        hasher.update("\n");
+    }
 
     // When a bootstrap provider is available, reuse its bootstrap-doc fingerprint.
     if (bootstrap_provider) |bp| {
@@ -403,7 +412,7 @@ pub fn buildSystemPrompt(
     try w.writeAll("- For Telegram chats, results can be auto-delivered when chat context is available\n\n");
 
     // Skills section
-    try appendSkillsSection(allocator, w, ctx.workspace_dir, ctx.observer);
+    try appendSkillsSectionWithExtraRoots(allocator, w, ctx.workspace_dir, ctx.extra_skill_roots, ctx.observer);
 
     // Workspace section
     try std.fmt.format(w, "## Workspace\n\nWorking directory: `{s}`\n\n", .{ctx.workspace_dir});
@@ -820,10 +829,19 @@ pub fn buildToolInstructions(allocator: std.mem.Allocator, tools: anytype) ![]co
 /// Allocating wrapper around appendSkillsSection for callers that need
 /// skill guidance as a standalone string (e.g. subagent runner).
 pub fn buildSkillsSection(allocator: std.mem.Allocator, workspace_dir: []const u8, observer: ?observability.Observer) ![]const u8 {
+    return buildSkillsSectionWithExtraRoots(allocator, workspace_dir, &.{}, observer);
+}
+
+pub fn buildSkillsSectionWithExtraRoots(
+    allocator: std.mem.Allocator,
+    workspace_dir: []const u8,
+    extra_roots: []const []const u8,
+    observer: ?observability.Observer,
+) ![]const u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
     const w = buf.writer(allocator);
-    try appendSkillsSection(allocator, w, workspace_dir, observer);
+    try appendSkillsSectionWithExtraRoots(allocator, w, workspace_dir, extra_roots, observer);
     return try buf.toOwnedSlice(allocator);
 }
 
@@ -850,27 +868,27 @@ fn appendSkillsSection(
     workspace_dir: []const u8,
     observer: ?observability.Observer,
 ) !void {
-    // Two-source loading: workspace skills + config directory skills/
+    try appendSkillsSectionWithExtraRoots(allocator, w, workspace_dir, &.{}, observer);
+}
+
+fn appendSkillsSectionWithExtraRoots(
+    allocator: std.mem.Allocator,
+    w: anytype,
+    workspace_dir: []const u8,
+    extra_roots: []const []const u8,
+    observer: ?observability.Observer,
+) !void {
     const community_base = config_paths.defaultConfigDir(allocator) catch null;
     defer if (community_base) |cb| allocator.free(cb);
 
-    // listSkillsMerged already calls checkRequirements on each skill.
-    // The fallback listSkills path needs explicit checkRequirements calls.
-    var used_merged = false;
-    const skill_list = if (community_base) |cb| blk: {
-        const merged = skills_mod.listSkillsMerged(allocator, cb, workspace_dir, observer) catch
-            break :blk skills_mod.listSkills(allocator, workspace_dir, observer) catch return;
-        used_merged = true;
-        break :blk merged;
-    } else skills_mod.listSkills(allocator, workspace_dir, observer) catch return;
-    defer skills_mod.freeSkills(allocator, skill_list);
+    var roots: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer roots.deinit(allocator);
+    if (community_base) |cb| try roots.append(allocator, cb);
+    try roots.append(allocator, workspace_dir);
+    try roots.appendSlice(allocator, extra_roots);
 
-    // checkRequirements only needed for the non-merged path
-    if (!used_merged) {
-        for (skill_list) |*skill| {
-            skills_mod.checkRequirements(allocator, skill);
-        }
-    }
+    const skill_list = skills_mod.listSkillsFromRoots(allocator, roots.items, observer) catch return;
+    defer skills_mod.freeSkills(allocator, skill_list);
 
     if (skill_list.len == 0) return;
 
@@ -1492,6 +1510,7 @@ test "buildSystemPrompt project context stays equivalent across markdown hybrid 
         const fingerprint = try workspacePromptFingerprint(
             std.testing.allocator,
             workspace,
+            &.{},
             bootstrap_provider,
             null,
         );
@@ -1784,8 +1803,8 @@ test "workspacePromptFingerprint is stable when files are unchanged" {
     const workspace = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(workspace);
 
-    const fp1 = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
-    const fp2 = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const fp1 = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
+    const fp2 = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
     try std.testing.expectEqual(fp1, fp2);
 }
 
@@ -1802,7 +1821,7 @@ test "workspacePromptFingerprint changes when tracked file changes" {
     const workspace = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(workspace);
 
-    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
 
     {
         const f = try tmp.dir.createFile("SOUL.md", .{ .truncate = true });
@@ -1810,7 +1829,7 @@ test "workspacePromptFingerprint changes when tracked file changes" {
         try f.writeAll("longer-content-after-change");
     }
 
-    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
     try std.testing.expect(before != after);
 }
 
@@ -1827,7 +1846,7 @@ test "workspacePromptFingerprint changes when MEMORY.md changes" {
     const workspace = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(workspace);
 
-    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
 
     {
         const f = try tmp.dir.createFile("MEMORY.md", .{ .truncate = true });
@@ -1835,7 +1854,7 @@ test "workspacePromptFingerprint changes when MEMORY.md changes" {
         try f.writeAll("memory-v2-updated");
     }
 
-    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
     try std.testing.expect(before != after);
 }
 
@@ -1852,7 +1871,7 @@ test "workspacePromptFingerprint changes when memory.md changes" {
     const workspace = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(workspace);
 
-    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
 
     {
         const f = try tmp.dir.createFile("memory.md", .{ .truncate = true });
@@ -1860,7 +1879,7 @@ test "workspacePromptFingerprint changes when memory.md changes" {
         try f.writeAll("alt-memory-v2-updated");
     }
 
-    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
     try std.testing.expect(before != after);
 }
 
@@ -1877,7 +1896,7 @@ test "workspacePromptFingerprint changes when BOOTSTRAP.md changes" {
     const workspace = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(workspace);
 
-    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
 
     {
         const f = try tmp.dir.createFile("BOOTSTRAP.md", .{ .truncate = true });
@@ -1885,7 +1904,7 @@ test "workspacePromptFingerprint changes when BOOTSTRAP.md changes" {
         try f.writeAll("bootstrap-v2-updated");
     }
 
-    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
     try std.testing.expect(before != after);
 }
 
@@ -1902,7 +1921,7 @@ test "workspacePromptFingerprint changes when HEARTBEAT.md changes" {
     const workspace = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(workspace);
 
-    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
 
     {
         const f = try tmp.dir.createFile("HEARTBEAT.md", .{ .truncate = true });
@@ -1910,7 +1929,7 @@ test "workspacePromptFingerprint changes when HEARTBEAT.md changes" {
         try f.writeAll("- check-2-updated");
     }
 
-    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
     try std.testing.expect(before != after);
 }
 
@@ -1927,7 +1946,7 @@ test "workspacePromptFingerprint changes when CONFIG.md changes" {
     const workspace = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(workspace);
 
-    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
 
     {
         const f = try tmp.dir.createFile("CONFIG.md", .{ .truncate = true });
@@ -1935,7 +1954,7 @@ test "workspacePromptFingerprint changes when CONFIG.md changes" {
         try f.writeAll("config-v2-updated");
     }
 
-    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
     try std.testing.expect(before != after);
 }
 
@@ -1952,7 +1971,7 @@ test "workspacePromptFingerprint changes when IDENTITY.md changes" {
     const workspace = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(workspace);
 
-    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
 
     {
         const f = try tmp.dir.createFile("IDENTITY.md", .{ .truncate = true });
@@ -1960,7 +1979,7 @@ test "workspacePromptFingerprint changes when IDENTITY.md changes" {
         try f.writeAll("- **Name:** v2-updated");
     }
 
-    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
     try std.testing.expect(before != after);
 }
 
@@ -1977,7 +1996,7 @@ test "workspacePromptFingerprint changes when AGENTS.md changes" {
     const workspace = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(workspace);
 
-    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
 
     {
         const f = try tmp.dir.createFile("AGENTS.md", .{ .truncate = true });
@@ -1985,7 +2004,7 @@ test "workspacePromptFingerprint changes when AGENTS.md changes" {
         try f.writeAll("startup-v2-updated");
     }
 
-    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
     try std.testing.expect(before != after);
 }
 
@@ -2002,7 +2021,7 @@ test "workspacePromptFingerprint changes when USER.md changes" {
     const workspace = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(workspace);
 
-    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
 
     {
         const f = try tmp.dir.createFile("USER.md", .{ .truncate = true });
@@ -2010,7 +2029,7 @@ test "workspacePromptFingerprint changes when USER.md changes" {
         try f.writeAll("- **Name:** v2-updated");
     }
 
-    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, null, null);
+    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, null);
     try std.testing.expect(before != after);
 }
 
@@ -2031,14 +2050,14 @@ test "workspacePromptFingerprint changes when configured AIEOS path changes" {
         .format = "aieos",
         .aieos_path = "identity/aieos.identity.json",
     };
-    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, null, identity_config);
+    const before = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, identity_config);
 
     try tmp.dir.writeFile(.{
         .sub_path = "identity/aieos.identity.json",
         .data = "{\"identity\":{\"names\":{\"first\":\"Nova V2\"}}}",
     });
 
-    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, null, identity_config);
+    const after = try workspacePromptFingerprint(std.testing.allocator, workspace, &.{}, null, identity_config);
     try std.testing.expect(before != after);
 }
 
@@ -2126,6 +2145,36 @@ test "buildSkillsSection with no skills returns empty" {
     const content = try buildSkillsSection(allocator, "/tmp/nullclaw-prompt-test-no-skills-wrapper", null);
     defer allocator.free(content);
     try std.testing.expectEqual(@as(usize, 0), content.len);
+}
+
+test "buildSkillsSectionWithExtraRoots renders skills from extra roots" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("workspace");
+    try tmp.dir.makePath("cloud-cache/skills/cloud-materialized");
+    try tmp.dir.writeFile(.{
+        .sub_path = "cloud-cache/skills/cloud-materialized/skill.json",
+        .data = "{\"name\": \"cloud-materialized\", \"description\": \"materialized from cloud\"}",
+    });
+    try tmp.dir.writeFile(.{
+        .sub_path = "cloud-cache/skills/cloud-materialized/SKILL.md",
+        .data = "Use the cached cloud skill instructions.",
+    });
+
+    const base = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const workspace_root = try std.fs.path.join(allocator, &.{ base, "workspace" });
+    defer allocator.free(workspace_root);
+    const cloud_root = try std.fs.path.join(allocator, &.{ base, "cloud-cache" });
+    defer allocator.free(cloud_root);
+
+    const content = try buildSkillsSectionWithExtraRoots(allocator, workspace_root, &.{cloud_root}, null);
+    defer allocator.free(content);
+
+    try std.testing.expect(std.mem.indexOf(u8, content, "<name>cloud-materialized</name>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "cloud-cache/skills/cloud-materialized/SKILL.md</location>") != null);
 }
 
 test "appendSkillsSection renders summary XML for always=false skill" {

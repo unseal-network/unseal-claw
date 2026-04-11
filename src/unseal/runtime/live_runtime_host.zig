@@ -301,10 +301,11 @@ pub const LiveRuntimeHost = struct {
             );
         }
 
-        const assistant_output_const = try self.sessionManager().processMessage(
+        const assistant_output_const = try self.sessionManager().processMessageWithExtraSkillRoots(
             session_key.value,
             request.payload.conversational_turn.prompt,
             conversation_context,
+            request.extra_skill_roots[0..],
         );
         if (a2d_debug_mod.isA2DDebugEnabled()) {
             log.info(
