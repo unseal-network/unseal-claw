@@ -532,6 +532,109 @@ pub const MatrixClient = struct {
         return resp.body; // caller owns
     }
 
+    pub fn getRoomKeyBackupVersion(self: *MatrixClient) ![]u8 {
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer url_buf.deinit();
+        try url_buf.writer().print(
+            "{s}/_matrix/client/v3/room_keys/version",
+            .{self.base_url},
+        );
+        const url = try url_buf.toOwnedSlice();
+        defer self.allocator.free(url);
+        const resp = try self.sendAuthorizedRequest(.{ .method = "GET", .url = url }, &.{});
+        if (resp.status != 200) {
+            self.allocator.free(resp.body);
+            return error.RoomKeyBackupVersionUnavailable;
+        }
+        return resp.body;
+    }
+
+    pub fn getRoomKeyBackupKeys(self: *MatrixClient, version: []const u8) ![]u8 {
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer url_buf.deinit();
+        const writer = url_buf.writer();
+        try writer.print(
+            "{s}/_matrix/client/v3/room_keys/keys?version=",
+            .{self.base_url},
+        );
+        try appendUrlEncoded(writer, version);
+        const url = try url_buf.toOwnedSlice();
+        defer self.allocator.free(url);
+        const resp = try self.sendAuthorizedRequest(.{ .method = "GET", .url = url }, &.{});
+        if (resp.status != 200) {
+            self.allocator.free(resp.body);
+            return error.RoomKeyBackupDownloadFailed;
+        }
+        return resp.body;
+    }
+
+    pub fn putRoomKeyBackupKey(
+        self: *MatrixClient,
+        room_id: []const u8,
+        session_id: []const u8,
+        version: []const u8,
+        key_backup_data_json: []const u8,
+    ) ![]u8 {
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer url_buf.deinit();
+        const writer = url_buf.writer();
+        try writer.print(
+            "{s}/_matrix/client/v3/room_keys/keys/",
+            .{self.base_url},
+        );
+        try appendUrlEncoded(writer, room_id);
+        try writer.writeByte('/');
+        try appendUrlEncoded(writer, session_id);
+        try writer.writeAll("?version=");
+        try appendUrlEncoded(writer, version);
+        const url = try url_buf.toOwnedSlice();
+        defer self.allocator.free(url);
+
+        var headers = [_][2][]const u8{.{ "Content-Type", "application/json" }};
+        const resp = try self.sendAuthorizedRequest(.{
+            .method = "PUT",
+            .url = url,
+            .body = key_backup_data_json,
+            .headers = headers[0..],
+        }, headers[0..]);
+        if (resp.status != 200) {
+            self.allocator.free(resp.body);
+            return error.RoomKeyBackupUploadFailed;
+        }
+        return resp.body;
+    }
+
+    pub fn createRoomKeyBackupVersion(self: *MatrixClient, auth_data_json: []const u8) ![]u8 {
+        var url_buf = std.array_list.Managed(u8).init(self.allocator);
+        defer url_buf.deinit();
+        try url_buf.writer().print(
+            "{s}/_matrix/client/v3/room_keys/version",
+            .{self.base_url},
+        );
+        const url = try url_buf.toOwnedSlice();
+        defer self.allocator.free(url);
+
+        const body = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"auth_data\":{s}}}",
+            .{auth_data_json},
+        );
+        defer self.allocator.free(body);
+
+        var headers = [_][2][]const u8{.{ "Content-Type", "application/json" }};
+        const resp = try self.sendAuthorizedRequest(.{
+            .method = "POST",
+            .url = url,
+            .body = body,
+            .headers = headers[0..],
+        }, headers[0..]);
+        if (resp.status != 200) {
+            self.allocator.free(resp.body);
+            return error.CreateRoomKeyBackupFailed;
+        }
+        return resp.body;
+    }
+
     pub fn claimKeys(self: *MatrixClient, one_time_keys_json: []const u8) ![]u8 {
         // one_time_keys_json: {"@user:hs": {"DEVICEID": "signed_curve25519"}}
         // Returns raw JSON response body (owned)
@@ -1357,6 +1460,67 @@ fn mockQueryKeysTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerr
     };
 }
 
+fn mockGetRoomKeyBackupVersionTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    try expectAuthorizedRequest(
+        req,
+        "GET",
+        "https://hs.example.com/_matrix/client/v3/room_keys/version",
+        "tok",
+    );
+    return HttpResponse{
+        .status = 200,
+        .body = try allocator.dupe(u8, "{\"version\":\"3\"}"),
+    };
+}
+
+fn mockGetRoomKeyBackupKeysTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    try expectAuthorizedRequest(
+        req,
+        "GET",
+        "https://hs.example.com/_matrix/client/v3/room_keys/keys?version=v%201%2F2%3F",
+        "tok",
+    );
+    return HttpResponse{
+        .status = 200,
+        .body = try allocator.dupe(u8, "{\"rooms\":{}}"),
+    };
+}
+
+fn mockPutRoomKeyBackupKeyTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    try expectAuthorizedRequest(
+        req,
+        "PUT",
+        "https://hs.example.com/_matrix/client/v3/room_keys/keys/%21room%3Ahs/sess%2F1%3F?version=v%201%2F2%3F",
+        "tok",
+    );
+    try expectContentTypeJson(req);
+    if (req.body == null) return error.MissingBody;
+    try std.testing.expectEqualStrings("{\"first_message_index\":1}", req.body.?);
+    return HttpResponse{
+        .status = 200,
+        .body = try allocator.dupe(u8, "{\"etag\":\"ok\"}"),
+    };
+}
+
+fn mockCreateRoomKeyBackupVersionTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    try expectAuthorizedRequest(
+        req,
+        "POST",
+        "https://hs.example.com/_matrix/client/v3/room_keys/version",
+        "tok",
+    );
+    try expectContentTypeJson(req);
+    if (req.body == null) return error.MissingBody;
+    try std.testing.expectEqualStrings(
+        "{\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"auth_data\":{\"public_key\":\"abc\"}}",
+        req.body.?,
+    );
+    return HttpResponse{
+        .status = 200,
+        .body = try allocator.dupe(u8, "{\"version\":\"3\"}"),
+    };
+}
+
 fn mockWhoamiTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
     try expectAuthorizedRequest(
         req,
@@ -1824,6 +1988,50 @@ test "MatrixClient.queryKeys returns raw response body" {
     const body = try client.queryKeys("{\"@alice:hs\":{}}");
     defer alloc.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"@alice:hs\"") != null);
+}
+
+test "MatrixClient.getRoomKeyBackupVersion calls latest backup endpoint" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockGetRoomKeyBackupVersionTransport);
+    defer client.deinit();
+
+    const body = try client.getRoomKeyBackupVersion();
+    defer alloc.free(body);
+
+    try std.testing.expectEqualStrings("{\"version\":\"3\"}", body);
+}
+
+test "MatrixClient.getRoomKeyBackupKeys calls backup keys endpoint with encoded version" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockGetRoomKeyBackupKeysTransport);
+    defer client.deinit();
+
+    const body = try client.getRoomKeyBackupKeys("v 1/2?");
+    defer alloc.free(body);
+
+    try std.testing.expectEqualStrings("{\"rooms\":{}}", body);
+}
+
+test "MatrixClient.putRoomKeyBackupKey stores one session in backup version" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockPutRoomKeyBackupKeyTransport);
+    defer client.deinit();
+
+    const body = try client.putRoomKeyBackupKey("!room:hs", "sess/1?", "v 1/2?", "{\"first_message_index\":1}");
+    defer alloc.free(body);
+
+    try std.testing.expectEqualStrings("{\"etag\":\"ok\"}", body);
+}
+
+test "MatrixClient.createRoomKeyBackupVersion posts auth data payload" {
+    const alloc = std.testing.allocator;
+    var client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockCreateRoomKeyBackupVersionTransport);
+    defer client.deinit();
+
+    const body = try client.createRoomKeyBackupVersion("{\"public_key\":\"abc\"}");
+    defer alloc.free(body);
+
+    try std.testing.expectEqualStrings("{\"version\":\"3\"}", body);
 }
 
 test "MatrixClient.whoami returns user_id" {
