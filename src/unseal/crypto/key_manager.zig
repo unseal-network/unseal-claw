@@ -998,7 +998,21 @@ pub const KeyManager = struct {
             outbound.rotation_ms,
         );
 
-        const session_key_for_backup = try outbound.session.getSessionKey(allocator);
+        const encrypted_content = try buildMegolmEncryptedRoomContentJson(
+            allocator,
+            identity_key,
+            outbound.session_id,
+            ciphertext,
+        );
+        defer allocator.free(encrypted_content);
+
+        const event_id = try self.client.sendRoomEvent(room_id, "m.room.encrypted", encrypted_content, txn_id);
+
+        const session_key_for_backup = outbound.session.getSessionKey(allocator) catch |err| {
+            self.recordRoomKeyBackupUploadError(err);
+            log.warn("room key backup upload failed: {}", .{err});
+            return event_id;
+        };
         defer allocator.free(session_key_for_backup);
         self.uploadOutboundSessionToRoomKeyBackup(allocator, .{
             .room_id = room_id,
@@ -1014,15 +1028,7 @@ pub const KeyManager = struct {
             log.warn("room key backup upload failed: {}", .{err});
         };
 
-        const encrypted_content = try buildMegolmEncryptedRoomContentJson(
-            allocator,
-            identity_key,
-            outbound.session_id,
-            ciphertext,
-        );
-        defer allocator.free(encrypted_content);
-
-        return self.client.sendRoomEvent(room_id, "m.room.encrypted", encrypted_content, txn_id);
+        return event_id;
     }
 
     fn uploadOutboundSessionToRoomKeyBackup(
@@ -1030,25 +1036,32 @@ pub const KeyManager = struct {
         allocator: std.mem.Allocator,
         input: RoomKeyBackupUploadInput,
     ) !void {
+        const local_status = try self.store.loadRoomKeyBackupStatus(allocator);
+        defer local_status.deinit(allocator);
+
+        if (!local_status.enabled or !local_status.trusted or local_status.version == null or local_status.public_key == null) {
+            return error.MissingTrustedRoomKeyBackup;
+        }
+
         const version_body = try self.client.getRoomKeyBackupVersion();
         defer self.client.allocator.free(version_body);
 
-        const backup = try room_key_backup.parseBackupVersion(allocator, version_body, true);
+        const backup = try room_key_backup.parseBackupVersion(allocator, version_body, false);
         defer backup.deinit(allocator);
 
-        try self.store.recordRoomKeyBackupStatus(.{
-            .version = backup.version,
-            .public_key = backup.public_key,
-            .trusted = backup.trusted,
-            .enabled = true,
-            .last_error = null,
-        });
+        const trusted_version = local_status.version.?;
+        const trusted_public_key = local_status.public_key.?;
 
-        if (!backup.trusted) return error.UntrustedRoomKeyBackup;
-        if (try self.store.hasRoomKeyBackupUpload(input.room_id, input.session_id, backup.version)) return;
+        if (!std.mem.eql(u8, backup.version, trusted_version)) {
+            return error.RoomKeyBackupVersionMismatch;
+        }
+        if (!std.mem.eql(u8, backup.public_key, trusted_public_key)) {
+            return error.RoomKeyBackupPublicKeyMismatch;
+        }
+        if (try self.store.hasRoomKeyBackupUpload(input.room_id, input.session_id, trusted_version)) return;
 
         const backup_payload = try room_key_backup.buildKeyBackupDataJson(allocator, .{
-            .backup_public_key = backup.public_key,
+            .backup_public_key = trusted_public_key,
             .room_id = input.room_id,
             .session_id = input.session_id,
             .session_key = input.session_key,
@@ -1063,12 +1076,12 @@ pub const KeyManager = struct {
         const response_body = try self.client.putRoomKeyBackupKey(
             input.room_id,
             input.session_id,
-            backup.version,
+            trusted_version,
             backup_payload,
         );
         defer self.client.allocator.free(response_body);
 
-        try self.store.recordRoomKeyBackupUpload(input.room_id, input.session_id, backup.version);
+        try self.store.recordRoomKeyBackupUpload(input.room_id, input.session_id, trusted_version);
     }
 
     fn recordRoomKeyBackupUploadError(self: *KeyManager, err: anyerror) void {

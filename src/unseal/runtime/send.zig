@@ -746,6 +746,13 @@ test "sendRoomEvent uploads generated megolm session to trusted room key backup"
     try store.upsertRoom("!room:hs.example", null, "m.megolm.v1.aes-sha2");
     try store.upsertRoomMember("!room:hs.example", "@local:hs.example", "join", null);
     try store.upsertRoomMember("!room:hs.example", "@target:hs.example", "join", null);
+    try store.recordRoomKeyBackupStatus(.{
+        .version = "7",
+        .public_key = backup_public_key,
+        .trusted = true,
+        .enabled = true,
+        .last_error = null,
+    });
 
     var key_manager = try key_manager_mod.KeyManager.init(
         allocator,
@@ -789,6 +796,7 @@ test "sendRoomEvent uploads generated megolm session to trusted room key backup"
     try std.testing.expect(std.mem.indexOf(u8, state.backup_body.?, "hello encrypted room") == null);
     try std.testing.expect(std.mem.indexOf(u8, state.backup_body.?, raw_session_key) == null);
     try std.testing.expect(try store.hasRoomKeyBackupUpload("!room:hs.example", outbound.session_id, "7"));
+    try std.testing.expect(state.room_send_order < state.backup_put_order);
 
     const second_event_id = try sendRoomEvent(
         allocator,
@@ -801,6 +809,100 @@ test "sendRoomEvent uploads generated megolm session to trusted room key backup"
     defer allocator.free(second_event_id);
 
     try std.testing.expectEqual(@as(usize, 1), state.backup_put_count);
+}
+
+test "sendRoomEvent skips room key backup upload without local trusted backup" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    const backup_private_key = [_]u8{8} ** 32;
+    const backup_public_key = try room_key_backup_mod.deriveBackupPublicKeyBase64(allocator, backup_private_key);
+    defer allocator.free(backup_public_key);
+    state.backup_version_response_body = try std.fmt.allocPrint(
+        allocator,
+        "{{\"version\":\"7\",\"auth_data\":{{\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"public_key\":{f}}}}}",
+        .{std.json.fmt(backup_public_key, .{})},
+    );
+
+    var remote_account = try olm_mod.OlmAccount.init(allocator);
+    defer remote_account.deinit(allocator);
+    try remote_account.generateOneTimeKeys(allocator, 1);
+    const remote_identity_keys = try remote_account.identityKeys(allocator);
+    defer allocator.free(remote_identity_keys);
+    const remote_otk_keys = try remote_account.oneTimeKeys(allocator);
+    defer allocator.free(remote_otk_keys);
+    const remote_curve25519 = olm_mod.extractCurve25519Key(remote_identity_keys);
+    const remote_one_time_key = olm_mod.extractOneTimeKey(remote_otk_keys);
+
+    var query_response: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer query_response.deinit(allocator);
+    {
+        const writer = query_response.writer(allocator);
+        try writer.writeAll("{\"device_keys\":{\"@target:hs.example\":{\"TARGETDEV\":{\"user_id\":\"@target:hs.example\",\"device_id\":\"TARGETDEV\",\"keys\":{\"curve25519:TARGETDEV\":\"");
+        try writer.writeAll(remote_curve25519);
+        try writer.writeAll("\",\"ed25519:TARGETDEV\":\"sign-target\"}}}}}");
+    }
+    state.query_response_body = try query_response.toOwnedSlice(allocator);
+
+    var claim_response: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer claim_response.deinit(allocator);
+    {
+        const writer = claim_response.writer(allocator);
+        try writer.writeAll("{\"one_time_keys\":{\"@target:hs.example\":{\"TARGETDEV\":{\"signed_curve25519:AAAA\":{\"key\":\"");
+        try writer.writeAll(remote_one_time_key);
+        try writer.writeAll("\"}}}}}");
+    }
+    state.claim_response_body = try claim_response.toOwnedSlice(allocator);
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+    try store.upsertRoom("!room:hs.example", null, "m.megolm.v1.aes-sha2");
+    try store.upsertRoomMember("!room:hs.example", "@local:hs.example", "join", null);
+    try store.upsertRoomMember("!room:hs.example", "@target:hs.example", "join", null);
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const event_id = try sendRoomEvent(
+        allocator,
+        &key_manager,
+        "@local:hs.example",
+        "!room:hs.example",
+        "m.room.message",
+        "{\"msgtype\":\"m.text\",\"body\":\"hello encrypted room\"}",
+    );
+    defer allocator.free(event_id);
+
+    try std.testing.expect(state.last_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/rooms/%21room%3Ahs.example/send/m.room.encrypted/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, event_id, "$") != null);
+    try std.testing.expectEqual(@as(usize, 0), state.backup_put_count);
+
+    const status = try store.loadRoomKeyBackupStatus(allocator);
+    defer status.deinit(allocator);
+    try std.testing.expect(status.last_error != null);
 }
 
 test "sendRoomEvent builds message-only room content" {
@@ -1536,6 +1638,9 @@ const CaptureState = struct {
     last_to_device_url: ?[]u8 = null,
     last_to_device_body: ?[]u8 = null,
     backup_put_count: usize = 0,
+    request_sequence: usize = 0,
+    room_send_order: usize = 0,
+    backup_put_order: usize = 0,
     send_to_device_count: usize = 0,
     members_request_count: usize = 0,
     sync_request_count: usize = 0,
@@ -1604,6 +1709,8 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
 
     if (std.mem.indexOf(u8, req.url, "/room_keys/keys/") != null) {
         state.backup_put_count += 1;
+        state.request_sequence += 1;
+        state.backup_put_order = state.request_sequence;
         if (state.backup_url) |value| allocator.free(value);
         state.backup_url = try allocator.dupe(u8, req.url);
         if (state.backup_body) |value| allocator.free(value);
@@ -1639,6 +1746,8 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
     }
 
     if (std.mem.indexOf(u8, req.url, "/rooms/") != null) {
+        state.request_sequence += 1;
+        state.room_send_order = state.request_sequence;
         return .{
             .status = 200,
             .body = try allocator.dupe(u8, "{\"event_id\":\"$event\"}"),
