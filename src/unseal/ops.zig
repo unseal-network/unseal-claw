@@ -3651,6 +3651,146 @@ test "repair restore-room-key-backup json imports backup session and retries rep
     }
 }
 
+test "repair restore-room-key-backup json rejects mismatched recovery key without overwriting backup status" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const recovery_key_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "backup-private-key.txt" });
+    defer std.testing.allocator.free(recovery_key_path);
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    const active_backup_private_key = [_]u8{9} ** 32;
+    const mismatched_backup_private_key = [_]u8{8} ** 32;
+    const active_backup_public_key = try room_key_backup_mod.deriveBackupPublicKeyBase64(std.testing.allocator, active_backup_private_key);
+    defer std.testing.allocator.free(active_backup_public_key);
+
+    const mismatched_backup_private_key_b64 = blk: {
+        const encoder = std.base64.standard_no_pad.Encoder;
+        const out = try std.testing.allocator.alloc(u8, encoder.calcSize(mismatched_backup_private_key.len));
+        errdefer std.testing.allocator.free(out);
+        _ = encoder.encode(out, &mismatched_backup_private_key);
+        break :blk out;
+    };
+    defer std.testing.allocator.free(mismatched_backup_private_key_b64);
+
+    {
+        var file = try std.fs.cwd().createFile(recovery_key_path, .{ .truncate = true });
+        defer file.close();
+        try file.writeAll(mismatched_backup_private_key_b64);
+        try file.writeAll("\n");
+    }
+
+    const version_body = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{{\"version\":\"7\",\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"auth_data\":{{\"public_key\":\"{s}\"}}}}",
+        .{active_backup_public_key},
+    );
+    defer std.testing.allocator.free(version_body);
+
+    restore_room_key_backup_version_body = version_body;
+    restore_room_key_backup_keys_body = "{}";
+    ops_test_transport = restoreRoomKeyBackupTransport;
+    defer {
+        restore_room_key_backup_version_body = null;
+        restore_room_key_backup_keys_body = null;
+        ops_test_transport = null;
+    }
+
+    {
+        var store = try openStoreForCredentials(std.testing.allocator, creds_path);
+        defer store.close();
+        try store.recordRoomKeyBackupStatus(.{
+            .version = "old-version",
+            .public_key = "old-public-key",
+            .trusted = false,
+            .enabled = false,
+            .last_error = "existing-failure",
+        });
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try std.testing.expectError(
+        error.InvalidRecoveryKeyInput,
+        run(
+            std.testing.allocator,
+            &.{ "repair", "restore-room-key-backup", "--recovery-key-file", recovery_key_path, "--json" },
+            stdout_buf.writer(std.testing.allocator),
+            stderr_buf.writer(std.testing.allocator),
+        ),
+    );
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings("restore-room-key-backup", root.get("repair").?.string);
+    try std.testing.expectEqualStrings("invalid", root.get("status").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, root.get("reason").?.string, "does not derive the active backup public key") != null);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+
+    {
+        var store = try openStoreForCredentials(std.testing.allocator, creds_path);
+        defer store.close();
+        const status = try store.loadRoomKeyBackupStatus(std.testing.allocator);
+        defer status.deinit(std.testing.allocator);
+
+        try std.testing.expectEqualStrings("old-version", status.version.?);
+        try std.testing.expectEqualStrings("old-public-key", status.public_key.?);
+        try std.testing.expect(!status.trusted);
+        try std.testing.expect(!status.enabled);
+        try std.testing.expectEqualStrings("existing-failure", status.last_error.?);
+    }
+}
+
 test "repair create-room-key-backup creates matrix backup version" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
