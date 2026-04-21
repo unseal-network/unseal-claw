@@ -1306,6 +1306,13 @@ fn restoreRoomKeyBackup(
     }
 
     if (result.imported_sessions > 0) try store.recordRoomKeyImport();
+    try store.recordRoomKeyBackupStatus(.{
+        .version = backup_version.version,
+        .public_key = backup_version.public_key,
+        .trusted = true,
+        .enabled = true,
+        .last_error = null,
+    });
     return result;
 }
 
@@ -3633,6 +3640,14 @@ test "repair restore-room-key-backup json imports backup session and retries rep
         var store = try openStoreForCredentials(std.testing.allocator, creds_path);
         defer store.close();
         try std.testing.expectEqual(@as(u32, 0), try countRows(&store, "SELECT COUNT(*) FROM room_key_repairs"));
+
+        const status = try store.loadRoomKeyBackupStatus(std.testing.allocator);
+        defer status.deinit(std.testing.allocator);
+        try std.testing.expect(status.enabled);
+        try std.testing.expect(status.trusted);
+        try std.testing.expectEqualStrings("7", status.version.?);
+        try std.testing.expectEqualStrings(backup_public_key, status.public_key.?);
+        try std.testing.expect(status.last_error == null);
     }
 }
 
