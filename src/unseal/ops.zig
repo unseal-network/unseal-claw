@@ -77,6 +77,7 @@ pub const RepairCommand = union(enum) {
     refresh_device_keys,
     request_room_key,
     export_keys,
+    create_room_key_backup,
     import_keys: struct {
         source: []const u8,
     },
@@ -158,6 +159,11 @@ pub fn parseCli(allocator: std.mem.Allocator, args: []const []const u8) !ParsedC
             const parsed = parseOutputModeArgs(args[2..]);
             if (parsed.args.len != 0) return error.InvalidArguments;
             return .{ .command = .{ .repair = .export_keys }, .output_mode = parsed.output_mode };
+        }
+        if (std.mem.eql(u8, repair_cmd, "create-room-key-backup")) {
+            const parsed = parseOutputModeArgs(args[2..]);
+            if (parsed.args.len != 0) return error.InvalidArguments;
+            return .{ .command = .{ .repair = .create_room_key_backup }, .output_mode = parsed.output_mode };
         }
         if (std.mem.eql(u8, repair_cmd, "import-keys")) {
             const parsed = parseOutputModeArgs(args[2..]);
@@ -694,6 +700,7 @@ fn repairCommandName(repair: RepairCommand) []const u8 {
         .refresh_device_keys => "refresh-device-keys",
         .request_room_key => "request-room-key",
         .export_keys => "export-keys",
+        .create_room_key_backup => "create-room-key-backup",
         .import_keys => "import-keys",
         .restore_secret_storage => "restore-secret-storage",
         .restore_room_key_backup => "restore-room-key-backup",
@@ -1098,6 +1105,66 @@ const RoomKeyBackupRestoreResult = struct {
     repaired_events: u32,
 };
 
+const CreatedRoomKeyBackupVersion = struct {
+    version: []u8,
+
+    pub fn deinit(self: CreatedRoomKeyBackupVersion, allocator: std.mem.Allocator) void {
+        allocator.free(self.version);
+    }
+};
+
+fn parseCreatedRoomKeyBackupVersion(allocator: std.mem.Allocator, json: []const u8) !CreatedRoomKeyBackupVersion {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.CreateRoomKeyBackupFailed,
+    };
+    const version = switch (root.get("version") orelse return error.CreateRoomKeyBackupFailed) {
+        .string => |value| value,
+        else => return error.CreateRoomKeyBackupFailed,
+    };
+
+    return .{ .version = try allocator.dupe(u8, version) };
+}
+
+fn renderCreateRoomKeyBackupOk(
+    stdout: anytype,
+    repair: RepairCommand,
+    mode: ops_render_mod.OutputMode,
+    version: []const u8,
+    public_key: []const u8,
+    recovery_key: []const u8,
+) !void {
+    switch (mode) {
+        .text => {
+            try stdout.print("repair\t{s}\tok\n", .{repairCommandName(repair)});
+            try stdout.print("backup.version\t{s}\n", .{version});
+            try stdout.print("backup.public_key\t{s}\n", .{public_key});
+            try stdout.print("backup.recovery_key_format\t{s}\n", .{room_key_backup_mod.RAW_BACKUP_PRIVATE_KEY_FORMAT});
+            try stdout.print("backup.recovery_key\t{s}\n", .{recovery_key});
+        },
+        .json => {
+            try stdout.writeByte('{');
+            try stdout.writeAll("\"repair\":");
+            try writeJsonString(stdout, repairCommandName(repair));
+            try stdout.writeAll(",\"status\":");
+            try writeJsonString(stdout, "ok");
+            try stdout.writeAll(",\"version\":");
+            try writeJsonString(stdout, version);
+            try stdout.writeAll(",\"public_key\":");
+            try writeJsonString(stdout, public_key);
+            try stdout.writeAll(",\"recovery_key_format\":");
+            try writeJsonString(stdout, room_key_backup_mod.RAW_BACKUP_PRIVATE_KEY_FORMAT);
+            try stdout.writeAll(",\"recovery_key\":");
+            try writeJsonString(stdout, recovery_key);
+            try stdout.writeByte('}');
+            try stdout.writeByte('\n');
+        },
+    }
+}
+
 fn renderRoomKeyBackupRestoreResult(
     stdout: anytype,
     repair: RepairCommand,
@@ -1308,6 +1375,52 @@ fn runRepairCommand(
                 .device_key_count = summary.device_key_count,
                 .trust_payloads_present = summary.trust_payloads_present,
             }, recovery_mode);
+        },
+        .create_room_key_backup => {
+            var ops_client = try loadOpsClient(allocator, creds_path);
+            defer ops_client.deinit(allocator);
+            var store = try openStoreForCredentials(allocator, creds_path);
+            defer store.close();
+
+            const existing_body = ops_client.matrix.getRoomKeyBackupVersion() catch |err| switch (err) {
+                error.RoomKeyBackupVersionUnavailable => null,
+                else => return err,
+            };
+            if (existing_body) |body| {
+                allocator.free(body);
+                try renderRepairNoTarget(stdout, stderr, repair, mode, "server room key backup already exists");
+                return;
+            }
+
+            var created = try room_key_backup_mod.createRoomKeyBackup(allocator);
+            defer {
+                @memset(created.private_key[0..], 0);
+                @memset(created.recovery_key, 0);
+                created.deinit(allocator);
+            }
+
+            const response_body = try ops_client.matrix.createRoomKeyBackupVersion(created.auth_data_json);
+            defer allocator.free(response_body);
+
+            const created_version = try parseCreatedRoomKeyBackupVersion(allocator, response_body);
+            defer created_version.deinit(allocator);
+
+            try store.recordRoomKeyBackupStatus(.{
+                .version = created_version.version,
+                .public_key = created.public_key,
+                .trusted = true,
+                .enabled = true,
+                .last_error = null,
+            });
+
+            try renderCreateRoomKeyBackupOk(
+                stdout,
+                repair,
+                mode,
+                created_version.version,
+                created.public_key,
+                created.recovery_key,
+            );
         },
         .restore_secret_storage => |restore_secret_storage| {
             var ops_client = try loadOpsClient(allocator, creds_path);
@@ -1761,6 +1874,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  repair refresh-device-keys refreshes the current profile user plus joined-room members only
         \\  repair request-room-key reserves the oldest eligible repair candidate locally, then sends one Matrix room-key request, or reports no-target
         \\  repair export-keys writes a deterministic local recovery bundle to stdout; no Matrix request is sent
+        \\  repair create-room-key-backup creates a server-side room-key backup only when none exists and prints the raw 32-byte backup private key encoded as standard base64 without padding
         \\  repair import-keys <bundle-json-or-path> restores a bounded local recovery bundle and updates local recovery state
         \\  repair restore-secret-storage --recovery-key-file <path> restores cross-signing state from secret storage when available and may be partial
         \\  repair restore-room-key-backup --recovery-key-file <path> downloads server-side room-key backup using a raw 32-byte Matrix backup private key encoded as standard base64 without padding; full Matrix recovery-key derivation is not implemented yet
@@ -1768,6 +1882,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  unseal ops repair refresh-device-keys [--json]
         \\  unseal ops repair request-room-key [--json]
         \\  unseal ops repair export-keys [--json]
+        \\  unseal ops repair create-room-key-backup [--json]
         \\  unseal ops repair import-keys <bundle-json-or-path> [--json]
         \\  unseal ops repair restore-secret-storage --recovery-key-file <path> [--json]
         \\  unseal ops repair restore-room-key-backup --recovery-key-file <path> [--json]
@@ -2062,6 +2177,47 @@ fn restoreRoomKeyBackupTransport(allocator: std.mem.Allocator, req: client_mod.H
         .status = 500,
         .body = try allocator.dupe(u8, "unexpected room key backup transport call"),
     };
+}
+
+const CreateRoomKeyBackupTransportMode = enum {
+    missing,
+    existing,
+};
+
+var create_room_key_backup_transport_mode: CreateRoomKeyBackupTransportMode = .missing;
+var create_room_key_backup_post_count: u32 = 0;
+var create_room_key_backup_last_post_body: ?[]u8 = null;
+
+fn createRoomKeyBackupTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !client_mod.HttpResponse {
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/room_keys/version") == null) {
+        return error.UnexpectedRequest;
+    }
+
+    if (std.mem.eql(u8, req.method, "GET")) {
+        return switch (create_room_key_backup_transport_mode) {
+            .missing => .{
+                .status = 404,
+                .body = try allocator.dupe(u8, "{}"),
+            },
+            .existing => .{
+                .status = 200,
+                .body = try allocator.dupe(u8, "{\"version\":\"7\",\"auth_data\":{\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"public_key\":\"existing-public-key\"}}"),
+            },
+        };
+    }
+
+    if (std.mem.eql(u8, req.method, "POST")) {
+        create_room_key_backup_post_count += 1;
+        const body = req.body orelse return error.MissingRequestBody;
+        if (create_room_key_backup_last_post_body) |previous| allocator.free(previous);
+        create_room_key_backup_last_post_body = try allocator.dupe(u8, body);
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{\"version\":\"1\"}"),
+        };
+    }
+
+    return error.UnexpectedRequest;
 }
 
 fn loadOpsClient(allocator: std.mem.Allocator, creds_path: []const u8) !LoadedOpsClient {
@@ -2462,6 +2618,17 @@ test "parseCli parses repair commands" {
         else => return error.UnexpectedCommand,
     }
     try std.testing.expectEqual(ops_render_mod.OutputMode.text, export_keys.output_mode);
+
+    var create_backup = try parseCli(std.testing.allocator, &.{ "repair", "create-room-key-backup", "--json" });
+    defer create_backup.deinit(std.testing.allocator);
+    switch (create_backup.command) {
+        .repair => |repair| switch (repair) {
+            .create_room_key_backup => {},
+            else => return error.UnexpectedCommand,
+        },
+        else => return error.UnexpectedCommand,
+    }
+    try std.testing.expectEqual(ops_render_mod.OutputMode.json, create_backup.output_mode);
 
     var import_keys = try parseCli(std.testing.allocator, &.{ "repair", "import-keys", "{\"format\":\"nullclaw.matrix.recovery-keys\"}", "--json" });
     defer import_keys.deinit(std.testing.allocator);
@@ -3437,6 +3604,199 @@ test "repair restore-room-key-backup json imports backup session and retries rep
     }
 }
 
+test "repair create-room-key-backup creates matrix backup version" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    create_room_key_backup_transport_mode = .missing;
+    create_room_key_backup_post_count = 0;
+    ops_test_transport = createRoomKeyBackupTransport;
+    defer {
+        ops_test_transport = null;
+        create_room_key_backup_post_count = 0;
+        if (create_room_key_backup_last_post_body) |body| {
+            std.testing.allocator.free(body);
+            create_room_key_backup_last_post_body = null;
+        }
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(
+        std.testing.allocator,
+        &.{ "repair", "create-room-key-backup", "--json" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+
+    try std.testing.expectEqualStrings("create-room-key-backup", root.get("repair").?.string);
+    try std.testing.expectEqualStrings("ok", root.get("status").?.string);
+    try std.testing.expectEqualStrings("1", root.get("version").?.string);
+    try std.testing.expect(root.get("public_key").?.string.len > 0);
+    try std.testing.expect(root.get("recovery_key").?.string.len > 0);
+    try std.testing.expectEqualStrings(
+        "raw-base64-no-pad-32-byte-backup-private-key",
+        root.get("recovery_key_format").?.string,
+    );
+    try std.testing.expectEqual(@as(u32, 1), create_room_key_backup_post_count);
+    try std.testing.expect(create_room_key_backup_last_post_body != null);
+    try std.testing.expect(std.mem.indexOf(u8, create_room_key_backup_last_post_body.?, "\"public_key\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+
+    {
+        var store = try openStoreForCredentials(std.testing.allocator, creds_path);
+        defer store.close();
+        const status = try store.loadRoomKeyBackupStatus(std.testing.allocator);
+        defer status.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("1", status.version.?);
+        try std.testing.expectEqualStrings(root.get("public_key").?.string, status.public_key.?);
+        try std.testing.expect(status.trusted);
+        try std.testing.expect(status.enabled);
+        try std.testing.expect(status.last_error == null);
+    }
+}
+
+test "repair create-room-key-backup does not post when backup exists" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    create_room_key_backup_transport_mode = .existing;
+    create_room_key_backup_post_count = 0;
+    ops_test_transport = createRoomKeyBackupTransport;
+    defer {
+        ops_test_transport = null;
+        create_room_key_backup_transport_mode = .missing;
+        create_room_key_backup_post_count = 0;
+        if (create_room_key_backup_last_post_body) |body| {
+            std.testing.allocator.free(body);
+            create_room_key_backup_last_post_body = null;
+        }
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(
+        std.testing.allocator,
+        &.{ "repair", "create-room-key-backup", "--json" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+
+    try std.testing.expectEqualStrings("create-room-key-backup", root.get("repair").?.string);
+    try std.testing.expectEqualStrings("no-target", root.get("status").?.string);
+    try std.testing.expectEqual(@as(u32, 0), create_room_key_backup_post_count);
+    try std.testing.expect(create_room_key_backup_last_post_body == null);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
 test "repair restore-secret-storage render exposes partial success fields explicitly" {
     const allocator = std.testing.allocator;
 
@@ -3864,6 +4224,7 @@ test "ops bare command prints grouped help" {
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair refresh-device-keys refreshes the current profile user plus joined-room members only"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair request-room-key reserves the oldest eligible repair candidate locally, then sends one Matrix room-key request, or reports no-target"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair export-keys writes a deterministic local recovery bundle to stdout; no Matrix request is sent"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair create-room-key-backup creates a server-side room-key backup only when none exists and prints the raw 32-byte backup private key encoded as standard base64 without padding"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair import-keys <bundle-json-or-path> restores a bounded local recovery bundle and updates local recovery state"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair restore-secret-storage --recovery-key-file <path> restores cross-signing state from secret storage when available and may be partial"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair restore-room-key-backup --recovery-key-file <path> downloads server-side room-key backup using a raw 32-byte Matrix backup private key encoded as standard base64 without padding; full Matrix recovery-key derivation is not implemented yet"));
@@ -3871,6 +4232,7 @@ test "ops bare command prints grouped help" {
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "retry-pending-a2d") == null);
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair refresh-device-keys [--json]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair export-keys [--json]"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair create-room-key-backup [--json]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair import-keys <bundle-json-or-path> [--json]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair restore-secret-storage --recovery-key-file <path> [--json]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair restore-room-key-backup --recovery-key-file <path> [--json]"));

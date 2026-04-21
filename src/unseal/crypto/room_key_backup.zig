@@ -6,6 +6,8 @@ const BACKUP_HKDF_LEN: usize = 80;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const X25519 = std.crypto.dh.X25519;
 
+pub const RAW_BACKUP_PRIVATE_KEY_FORMAT = "raw-base64-no-pad-32-byte-backup-private-key";
+
 threadlocal var test_ephemeral_seed: ?[32]u8 = null;
 
 pub const RoomKeyBackupError = error{
@@ -35,6 +37,22 @@ pub const BackupVersion = struct {
     pub fn deinit(self: BackupVersion, allocator: std.mem.Allocator) void {
         allocator.free(self.version);
         allocator.free(self.public_key);
+    }
+};
+
+pub const CreatedBackup = struct {
+    private_key: [32]u8,
+    public_key: []u8,
+    auth_data_json: []u8,
+    /// Raw 32-byte Matrix backup private key encoded as standard base64 without padding.
+    /// This is intentionally not a standard Matrix recovery key.
+    recovery_key: []u8,
+
+    pub fn deinit(self: CreatedBackup, allocator: std.mem.Allocator) void {
+        allocator.free(self.public_key);
+        allocator.free(self.auth_data_json);
+        @memset(self.recovery_key, 0);
+        allocator.free(self.recovery_key);
     }
 };
 
@@ -303,6 +321,34 @@ pub fn deriveBackupPublicKeyBase64(allocator: std.mem.Allocator, private_key: [3
     return base64NoPadEncode(allocator, &public_key);
 }
 
+pub fn createRoomKeyBackup(allocator: std.mem.Allocator) !CreatedBackup {
+    var key_pair = X25519.KeyPair.generate();
+    errdefer @memset(key_pair.secret_key[0..], 0);
+
+    const public_key = try base64NoPadEncode(allocator, &key_pair.public_key);
+    errdefer allocator.free(public_key);
+
+    const auth_data_json = try std.json.Stringify.valueAlloc(allocator, struct {
+        public_key: []const u8,
+    }{
+        .public_key = public_key,
+    }, .{});
+    errdefer allocator.free(auth_data_json);
+
+    const recovery_key = try base64NoPadEncode(allocator, &key_pair.secret_key);
+    errdefer {
+        @memset(recovery_key, 0);
+        allocator.free(recovery_key);
+    }
+
+    return .{
+        .private_key = key_pair.secret_key,
+        .public_key = public_key,
+        .auth_data_json = auth_data_json,
+        .recovery_key = recovery_key,
+    };
+}
+
 fn makeEphemeralKeyPair() !X25519.KeyPair {
     if (builtin.is_test) {
         if (test_ephemeral_seed) |seed| {
@@ -526,6 +572,34 @@ test "RoomKeyBackup parses supported backup version" {
     try std.testing.expectEqualStrings("7", backup.version);
     try std.testing.expectEqualStrings("test-public-key", backup.public_key);
     try std.testing.expect(backup.trusted);
+}
+
+test "RoomKeyBackup creates backup auth data and raw private key recovery material" {
+    const allocator = std.testing.allocator;
+    const created = try createRoomKeyBackup(allocator);
+    defer created.deinit(allocator);
+
+    const derived_public_key = try deriveBackupPublicKeyBase64(allocator, created.private_key);
+    defer allocator.free(derived_public_key);
+
+    try std.testing.expectEqualStrings(derived_public_key, created.public_key);
+    try std.testing.expectEqual(@as(usize, 43), created.recovery_key.len);
+
+    const decoder = std.base64.standard_no_pad.Decoder;
+    const decoded_len = try decoder.calcSizeForSlice(created.recovery_key);
+    try std.testing.expectEqual(@as(usize, 32), decoded_len);
+    var decoded_private_key: [32]u8 = undefined;
+    decoder.decode(&decoded_private_key, created.recovery_key) catch return error.InvalidRecoveryKey;
+    defer @memset(decoded_private_key[0..], 0);
+    try std.testing.expectEqualSlices(u8, &created.private_key, &decoded_private_key);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, created.auth_data_json, .{});
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+    try std.testing.expectEqualStrings(created.public_key, root.get("public_key").?.string);
 }
 
 test "RoomKeyBackup rejects unsupported backup algorithm" {
