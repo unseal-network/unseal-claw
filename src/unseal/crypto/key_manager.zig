@@ -942,13 +942,21 @@ pub const KeyManager = struct {
         const room_state = try self.store.loadRoomState(allocator, room_id, "m.room.encryption", "");
         defer if (room_state) |*row| row.deinit(allocator);
 
-        const algorithm = if (room_state) |state|
-            try extractMegolmAlgorithm(allocator, state.content_json)
+        const state_algorithm = if (room_state) |state|
+            extractMegolmAlgorithm(allocator, state.content_json) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => null,
+            }
         else
-            try self.store.loadRoomEncryptionAlgorithm(allocator, room_id);
-        defer if (algorithm) |value| allocator.free(value);
+            null;
+        defer if (state_algorithm) |value| allocator.free(value);
 
-        if (algorithm == null or !std.mem.eql(u8, algorithm.?, "m.megolm.v1.aes-sha2")) {
+        const room_algorithm = try self.store.loadRoomEncryptionAlgorithm(allocator, room_id);
+        defer if (room_algorithm) |value| allocator.free(value);
+
+        const state_uses_megolm = state_algorithm != null and std.mem.eql(u8, state_algorithm.?, "m.megolm.v1.aes-sha2");
+        const room_uses_megolm = room_algorithm != null and std.mem.eql(u8, room_algorithm.?, "m.megolm.v1.aes-sha2");
+        if (!state_uses_megolm and !room_uses_megolm) {
             return self.client.sendRoomEvent(room_id, event_type, content_json, txn_id);
         }
 
@@ -980,6 +988,14 @@ pub const KeyManager = struct {
         );
         defer allocator.free(plaintext);
 
+        const first_message_index = outbound.session.getMessageIndex();
+        const session_key_for_backup = outbound.session.getSessionKey(allocator) catch |err| blk: {
+            self.recordRoomKeyBackupUploadError(err);
+            log.warn("room key backup upload failed: {}", .{err});
+            break :blk null;
+        };
+        defer if (session_key_for_backup) |value| allocator.free(value);
+
         const ciphertext = try outbound.session.encrypt(allocator, plaintext);
         defer allocator.free(ciphertext);
 
@@ -1008,19 +1024,14 @@ pub const KeyManager = struct {
 
         const event_id = try self.client.sendRoomEvent(room_id, "m.room.encrypted", encrypted_content, txn_id);
 
-        const session_key_for_backup = outbound.session.getSessionKey(allocator) catch |err| {
-            self.recordRoomKeyBackupUploadError(err);
-            log.warn("room key backup upload failed: {}", .{err});
-            return event_id;
-        };
-        defer allocator.free(session_key_for_backup);
+        const backup_session_key = session_key_for_backup orelse return event_id;
         self.uploadOutboundSessionToRoomKeyBackup(allocator, .{
             .room_id = room_id,
             .session_id = outbound.session_id,
-            .session_key = session_key_for_backup,
+            .session_key = backup_session_key,
             .sender_key = identity_key,
             .sender_signing_key = signing_key,
-            .first_message_index = 0,
+            .first_message_index = first_message_index,
             .is_verified = false,
             .forwarded_count = 0,
         }) catch |err| {

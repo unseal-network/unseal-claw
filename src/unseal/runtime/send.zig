@@ -4,6 +4,7 @@ const api_unseal_mod = @import("../matrix/api_unseal.zig");
 const client_mod = @import("../matrix/client.zig");
 const events_mod = @import("../matrix/events.zig");
 const key_manager_mod = @import("../crypto/key_manager.zig");
+const megolm_mod = @import("../crypto/megolm.zig");
 const olm_mod = @import("../crypto/olm.zig");
 const room_key_backup_mod = @import("../crypto/room_key_backup.zig");
 const ops_models_mod = @import("ops_models.zig");
@@ -647,6 +648,8 @@ test "sendRoomEvent encrypts messages for rooms table megolm rooms" {
     var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
     defer store.close();
     try store.upsertRoom("!room:hs.example", null, "m.megolm.v1.aes-sha2");
+    // Regression: malformed encryption state must not downgrade rooms-table megolm metadata to plaintext.
+    try store.upsertRoomState("!room:hs.example", "m.room.encryption", "", "{\"algorithm\":42}");
     try store.upsertRoomMember("!room:hs.example", "@local:hs.example", "join", null);
     try store.upsertRoomMember("!room:hs.example", "@target:hs.example", "join", null);
 
@@ -746,13 +749,6 @@ test "sendRoomEvent uploads generated megolm session to trusted room key backup"
     try store.upsertRoom("!room:hs.example", null, "m.megolm.v1.aes-sha2");
     try store.upsertRoomMember("!room:hs.example", "@local:hs.example", "join", null);
     try store.upsertRoomMember("!room:hs.example", "@target:hs.example", "join", null);
-    try store.recordRoomKeyBackupStatus(.{
-        .version = "7",
-        .public_key = backup_public_key,
-        .trusted = true,
-        .enabled = true,
-        .last_error = null,
-    });
 
     var key_manager = try key_manager_mod.KeyManager.init(
         allocator,
@@ -763,6 +759,25 @@ test "sendRoomEvent uploads generated megolm session to trusted room key backup"
     );
     defer key_manager.deinit();
     try key_manager.loadFromStore();
+
+    const first_event_id = try sendRoomEvent(
+        allocator,
+        &key_manager,
+        "@local:hs.example",
+        "!room:hs.example",
+        "m.room.message",
+        "{\"msgtype\":\"m.text\",\"body\":\"warmup encrypted room\"}",
+    );
+    defer allocator.free(first_event_id);
+    try std.testing.expectEqual(@as(usize, 0), state.backup_put_count);
+
+    try store.recordRoomKeyBackupStatus(.{
+        .version = "7",
+        .public_key = backup_public_key,
+        .trusted = true,
+        .enabled = true,
+        .last_error = null,
+    });
 
     const event_id = try sendRoomEvent(
         allocator,
@@ -795,6 +810,39 @@ test "sendRoomEvent uploads generated megolm session to trusted room key backup"
     try std.testing.expect(std.mem.indexOf(u8, state.backup_body.?, "\"session_data\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.backup_body.?, "hello encrypted room") == null);
     try std.testing.expect(std.mem.indexOf(u8, state.backup_body.?, raw_session_key) == null);
+
+    const backup_response_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"rooms\":{{{f}:{{\"sessions\":{{{f}:{s}}}}}}}}}",
+        .{
+            std.json.fmt("!room:hs.example", .{}),
+            std.json.fmt(outbound.session_id, .{}),
+            state.backup_body.?,
+        },
+    );
+    defer allocator.free(backup_response_json);
+    const restored_sessions = try room_key_backup_mod.parseRoomKeyBackupKeysJson(allocator, backup_private_key, backup_response_json);
+    defer {
+        for (restored_sessions) |restored| restored.deinit(allocator);
+        allocator.free(restored_sessions);
+    }
+    try std.testing.expectEqual(@as(usize, 1), restored_sessions.len);
+    try std.testing.expectEqual(@as(u32, 1), restored_sessions[0].first_message_index);
+
+    const sent_content = try std.json.parseFromSlice(std.json.Value, allocator, state.send_body.?, .{});
+    defer sent_content.deinit();
+    const sent_ciphertext = switch (sent_content.value.object.get("ciphertext") orelse return error.MissingCiphertext) {
+        .string => |value| value,
+        else => return error.ExpectedJsonString,
+    };
+
+    var inbound = try megolm_mod.MegolmInboundSession.initFromKey(allocator, restored_sessions[0].session_key);
+    defer inbound.deinit(allocator);
+    // Regression: the uploaded backup key must decrypt the already-sent message index, not only future messages.
+    const decrypted = try inbound.decrypt(allocator, sent_ciphertext);
+    defer allocator.free(decrypted);
+    try std.testing.expect(std.mem.indexOf(u8, decrypted, "hello encrypted room") != null);
+
     try std.testing.expect(try store.hasRoomKeyBackupUpload("!room:hs.example", outbound.session_id, "7"));
     try std.testing.expect(state.room_send_order < state.backup_put_order);
 

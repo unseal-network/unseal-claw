@@ -10,6 +10,8 @@ const c = @cImport({
     @cInclude("stdlib.h");
 });
 
+const ROOM_KEY_BACKUP_PRIVATE_KEY_FILENAME = "room-key-backup-private-key.raw-base64";
+
 const api_unseal_mod = @import("matrix/api_unseal.zig");
 const client_mod = @import("matrix/client.zig");
 const matrix_daemon_mod = @import("matrix/daemon.zig");
@@ -1135,7 +1137,7 @@ fn renderCreateRoomKeyBackupResult(
     mode: ops_render_mod.OutputMode,
     version: []const u8,
     public_key: []const u8,
-    recovery_key: []const u8,
+    recovery_key_path: []const u8,
     local_state_persisted: bool,
     persist_error: ?anyerror,
 ) !void {
@@ -1146,7 +1148,7 @@ fn renderCreateRoomKeyBackupResult(
             try stdout.print("backup.version\t{s}\n", .{version});
             try stdout.print("backup.public_key\t{s}\n", .{public_key});
             try stdout.print("backup.recovery_key_format\t{s}\n", .{room_key_backup_mod.RAW_BACKUP_PRIVATE_KEY_FORMAT});
-            try stdout.print("backup.recovery_key\t{s}\n", .{recovery_key});
+            try stdout.print("backup.recovery_key_path\t{s}\n", .{recovery_key_path});
             try stdout.print("backup.local_state_persisted\t{}\n", .{local_state_persisted});
             if (persist_error) |err| {
                 try stdout.print("backup.local_state_error\t{s}\n", .{@errorName(err)});
@@ -1166,8 +1168,8 @@ fn renderCreateRoomKeyBackupResult(
             try writeJsonString(stdout, public_key);
             try stdout.writeAll(",\"recovery_key_format\":");
             try writeJsonString(stdout, room_key_backup_mod.RAW_BACKUP_PRIVATE_KEY_FORMAT);
-            try stdout.writeAll(",\"recovery_key\":");
-            try writeJsonString(stdout, recovery_key);
+            try stdout.writeAll(",\"recovery_key_path\":");
+            try writeJsonString(stdout, recovery_key_path);
             try stdout.writeAll(",\"local_state_persisted\":");
             try stdout.print("{}", .{local_state_persisted});
             try stdout.writeAll(",\"local_state_error\":");
@@ -1180,6 +1182,44 @@ fn renderCreateRoomKeyBackupResult(
             try stdout.writeByte('\n');
         },
     }
+}
+
+fn roomKeyBackupPrivateKeyPath(allocator: std.mem.Allocator, creds_path: []const u8) ![]u8 {
+    const config_dir = std.fs.path.dirname(creds_path) orelse ".";
+    return std.fs.path.join(allocator, &.{ config_dir, ROOM_KEY_BACKUP_PRIVATE_KEY_FILENAME });
+}
+
+fn createPrivateKeyFile(path: []const u8) !std.fs.File {
+    const flags: std.fs.File.CreateFlags = .{
+        .truncate = true,
+        .mode = 0o600,
+    };
+    if (std.fs.path.isAbsolute(path)) {
+        return std.fs.createFileAbsolute(path, flags);
+    }
+    return std.fs.cwd().createFile(path, flags);
+}
+
+fn deletePrivateKeyFile(path: []const u8) void {
+    if (std.fs.path.isAbsolute(path)) {
+        std.fs.deleteFileAbsolute(path) catch {};
+        return;
+    }
+    std.fs.cwd().deleteFile(path) catch {};
+}
+
+fn storeRoomKeyBackupPrivateKey(path: []const u8, recovery_key: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| {
+        try std.fs.cwd().makePath(parent);
+    }
+
+    var file = try createPrivateKeyFile(path);
+    defer file.close();
+    errdefer deletePrivateKeyFile(path);
+    if (builtin.os.tag != .windows) {
+        try file.chmod(0o600);
+    }
+    try file.writeAll(recovery_key);
 }
 
 fn renderRoomKeyBackupRestoreResult(
@@ -1425,6 +1465,23 @@ fn runRepairCommand(
             const created_version = try parseCreatedRoomKeyBackupVersion(allocator, response_body);
             defer created_version.deinit(allocator);
 
+            const recovery_key_path = try roomKeyBackupPrivateKeyPath(allocator, creds_path);
+            defer allocator.free(recovery_key_path);
+
+            storeRoomKeyBackupPrivateKey(recovery_key_path, created.recovery_key) catch |err| {
+                try renderCreateRoomKeyBackupResult(
+                    stdout,
+                    repair,
+                    mode,
+                    created_version.version,
+                    created.public_key,
+                    recovery_key_path,
+                    false,
+                    err,
+                );
+                return err;
+            };
+
             store.recordRoomKeyBackupStatus(.{
                 .version = created_version.version,
                 .public_key = created.public_key,
@@ -1438,7 +1495,7 @@ fn runRepairCommand(
                     mode,
                     created_version.version,
                     created.public_key,
-                    created.recovery_key,
+                    recovery_key_path,
                     false,
                     err,
                 );
@@ -1451,7 +1508,7 @@ fn runRepairCommand(
                 mode,
                 created_version.version,
                 created.public_key,
-                created.recovery_key,
+                recovery_key_path,
                 true,
                 null,
             );
@@ -1908,7 +1965,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  repair refresh-device-keys refreshes the current profile user plus joined-room members only
         \\  repair request-room-key reserves the oldest eligible repair candidate locally, then sends one Matrix room-key request, or reports no-target
         \\  repair export-keys writes a deterministic local recovery bundle to stdout; no Matrix request is sent
-        \\  repair create-room-key-backup creates a server-side room-key backup only when none exists and prints the raw 32-byte backup private key encoded as standard base64 without padding
+        \\  repair create-room-key-backup creates a server-side room-key backup only when none exists and stores the raw 32-byte backup private key locally with owner-only permissions
         \\  repair import-keys <bundle-json-or-path> restores a bounded local recovery bundle and updates local recovery state
         \\  repair restore-secret-storage --recovery-key-file <path> restores cross-signing state from secret storage when available and may be partial
         \\  repair restore-room-key-backup --recovery-key-file <path> downloads server-side room-key backup using a raw 32-byte Matrix backup private key encoded as standard base64 without padding; full Matrix recovery-key derivation is not implemented yet
@@ -3807,6 +3864,8 @@ test "repair create-room-key-backup creates matrix backup version" {
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
+    const expected_recovery_key_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "room-key-backup-private-key.raw-base64" });
+    defer std.testing.allocator.free(expected_recovery_key_path);
 
     const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
         error.EnvironmentVariableNotFound => null,
@@ -3874,17 +3933,29 @@ test "repair create-room-key-backup creates matrix backup version" {
     try std.testing.expectEqualStrings("ok", root.get("status").?.string);
     try std.testing.expectEqualStrings("1", root.get("version").?.string);
     try std.testing.expect(root.get("public_key").?.string.len > 0);
-    try std.testing.expect(root.get("recovery_key").?.string.len > 0);
+    try std.testing.expect(root.get("recovery_key") == null);
     try std.testing.expectEqualStrings(
         "raw-base64-no-pad-32-byte-backup-private-key",
         root.get("recovery_key_format").?.string,
     );
+    try std.testing.expectEqualStrings(expected_recovery_key_path, root.get("recovery_key_path").?.string);
     try std.testing.expect(root.get("local_state_persisted").?.bool);
     try std.testing.expect(root.get("local_state_error").? == .null);
     try std.testing.expectEqual(@as(u32, 1), create_room_key_backup_post_count);
     try std.testing.expect(create_room_key_backup_last_post_body != null);
     try std.testing.expect(std.mem.indexOf(u8, create_room_key_backup_last_post_body.?, "\"public_key\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, create_room_key_backup_last_post_body.?, root.get("recovery_key_path").?.string) == null);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+
+    const recovery_key_file = try std.fs.cwd().openFile(expected_recovery_key_path, .{});
+    defer recovery_key_file.close();
+    const recovery_key = try recovery_key_file.readToEndAlloc(std.testing.allocator, 128);
+    defer std.testing.allocator.free(recovery_key);
+    try std.testing.expectEqual(@as(usize, 43), recovery_key.len);
+    if (builtin.os.tag != .windows) {
+        const stat = try std.fs.cwd().statFile(expected_recovery_key_path);
+        try std.testing.expectEqual(@as(std.fs.File.Mode, 0o600), stat.mode & 0o777);
+    }
 
     {
         var store = try openStoreForCredentials(std.testing.allocator, creds_path);
@@ -3899,7 +3970,7 @@ test "repair create-room-key-backup creates matrix backup version" {
     }
 }
 
-test "repair create-room-key-backup emits recovery key when local persistence fails" {
+test "repair create-room-key-backup omits recovery key when local persistence fails" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -3915,6 +3986,8 @@ test "repair create-room-key-backup emits recovery key when local persistence fa
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
+    const expected_recovery_key_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "room-key-backup-private-key.raw-base64" });
+    defer std.testing.allocator.free(expected_recovery_key_path);
 
     const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
         error.EnvironmentVariableNotFound => null,
@@ -3947,21 +4020,7 @@ test "repair create-room-key-backup emits recovery key when local persistence fa
         if (previous_home) |value| std.testing.allocator.free(value);
     }
 
-    {
-        var store = try openStoreForCredentials(std.testing.allocator, creds_path);
-        defer store.close();
-        const sql =
-            \\CREATE TRIGGER fail_room_key_backup_status
-            \\BEFORE INSERT ON sync_state
-            \\WHEN NEW.key LIKE 'room_key_backup_%'
-            \\BEGIN
-            \\  SELECT RAISE(FAIL, 'test room key backup status failure');
-            \\END;
-        ;
-        if (store_mod.c.sqlite3_exec(store.db, sql, null, null, null) != store_mod.c.SQLITE_OK) {
-            return error.SqliteExecFailed;
-        }
-    }
+    try std.fs.cwd().makePath(expected_recovery_key_path);
 
     create_room_key_backup_transport_mode = .missing;
     create_room_key_backup_post_count = 0;
@@ -3981,7 +4040,7 @@ test "repair create-room-key-backup emits recovery key when local persistence fa
     defer stderr_buf.deinit(std.testing.allocator);
 
     try std.testing.expectError(
-        error.StepFailed,
+        error.IsDir,
         run(
             std.testing.allocator,
             &.{ "repair", "create-room-key-backup", "--json" },
@@ -4001,13 +4060,14 @@ test "repair create-room-key-backup emits recovery key when local persistence fa
     try std.testing.expectEqualStrings("partial-failure", root.get("status").?.string);
     try std.testing.expectEqualStrings("1", root.get("version").?.string);
     try std.testing.expect(root.get("public_key").?.string.len > 0);
-    try std.testing.expect(root.get("recovery_key").?.string.len > 0);
+    try std.testing.expect(root.get("recovery_key") == null);
     try std.testing.expectEqualStrings(
         "raw-base64-no-pad-32-byte-backup-private-key",
         root.get("recovery_key_format").?.string,
     );
+    try std.testing.expectEqualStrings(expected_recovery_key_path, root.get("recovery_key_path").?.string);
     try std.testing.expect(!root.get("local_state_persisted").?.bool);
-    try std.testing.expectEqualStrings("StepFailed", root.get("local_state_error").?.string);
+    try std.testing.expectEqualStrings("IsDir", root.get("local_state_error").?.string);
     try std.testing.expectEqual(@as(u32, 1), create_room_key_backup_post_count);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
@@ -4607,7 +4667,7 @@ test "ops bare command prints grouped help" {
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair refresh-device-keys refreshes the current profile user plus joined-room members only"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair request-room-key reserves the oldest eligible repair candidate locally, then sends one Matrix room-key request, or reports no-target"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair export-keys writes a deterministic local recovery bundle to stdout; no Matrix request is sent"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair create-room-key-backup creates a server-side room-key backup only when none exists and prints the raw 32-byte backup private key encoded as standard base64 without padding"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair create-room-key-backup creates a server-side room-key backup only when none exists and stores the raw 32-byte backup private key locally with owner-only permissions"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair import-keys <bundle-json-or-path> restores a bounded local recovery bundle and updates local recovery state"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair restore-secret-storage --recovery-key-file <path> restores cross-signing state from secret storage when available and may be partial"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair restore-room-key-backup --recovery-key-file <path> downloads server-side room-key backup using a raw 32-byte Matrix backup private key encoded as standard base64 without padding; full Matrix recovery-key derivation is not implemented yet"));
