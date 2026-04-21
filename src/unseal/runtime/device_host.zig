@@ -4743,24 +4743,27 @@ test "DeviceRuntimeHost capability.describe hides internal A2D plumbing tools" {
     try fixture.assertLatestProtocolError("capability_not_found", "requested capability is not available on this device");
 }
 
-test "DeviceRuntimeHost rejects capability.list without lease_id" {
+test "DeviceRuntimeHost replies to capability.list without lease_id" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
 
     try fixture.installLease("lease-current");
     try fixture.handleCapabilityList();
 
-    try fixture.assertLatestProtocolError("invalid_payload", "capability.list payload is invalid");
+    try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"capability.list.result\"") != null);
 }
 
-test "DeviceRuntimeHost rejects capability.describe without lease_id" {
+test "DeviceRuntimeHost replies to capability.describe without lease_id" {
     var fixture = try DeviceHostFixture.init(testing.allocator);
     defer fixture.deinit();
 
     try fixture.installLease("lease-current");
     try fixture.handleCapabilityDescribe("shell");
 
-    try fixture.assertLatestProtocolError("invalid_payload", "capability.describe payload is invalid");
+    try testing.expectEqual(@as(usize, 1), fixture.state.send_to_device_history.items.len);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"capability.describe.result\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fixture.state.send_to_device_history.items[0], "\"name\":\"shell\"") != null);
 }
 
 test "DeviceRuntimeHost rejects stale capability.list lease and refreshes context" {

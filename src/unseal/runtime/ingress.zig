@@ -110,7 +110,10 @@ pub const IngressRuntime = struct {
     }
 
     pub fn start(self: *IngressRuntime) !void {
-        try self.session.startSync();
+        self.session.startSync() catch |err| switch (err) {
+            error.SyncLoopAlreadyRunning => return,
+            else => return err,
+        };
     }
 
     pub fn bootstrapCloudAgents(self: *IngressRuntime) !void {

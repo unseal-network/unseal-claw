@@ -1089,7 +1089,9 @@ test "local ingress refresh falls back to a short lived sync loop when no owner 
         testIngressTransport,
     );
 
-    try testing.expectEqual(@as(usize, 1), state.list_agents_calls);
+    // Matrix user-id selectors are already fully resolved and bypass cloud
+    // agent discovery; display-name selectors exercise listAgents().
+    try testing.expectEqual(@as(usize, 0), state.list_agents_calls);
     try testing.expect(state.query_keys_calls >= 1);
     try testing.expect(state.claim_keys_calls >= 1);
     try testing.expectEqual(@as(usize, 2), state.send_to_device_calls);
@@ -1185,7 +1187,9 @@ test "local ingress refresh reuses the active sync owner when a live lock exists
     )) orelse return error.TestUnexpectedResult;
     defer lease.deinit(testing.allocator);
     try testing.expectEqualStrings("@kimi:keepsecret.io", lease.agent_id);
-    try testing.expectEqual(@as(usize, 1), state.list_agents_calls);
+    // Matrix user-id selectors are already fully resolved and bypass cloud
+    // agent discovery; display-name selectors exercise listAgents().
+    try testing.expectEqual(@as(usize, 0), state.list_agents_calls);
     try testing.expect(state.query_keys_calls >= 1);
     try testing.expect(state.claim_keys_calls >= 1);
     try testing.expectEqual(@as(usize, 2), state.send_to_device_calls);

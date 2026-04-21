@@ -856,28 +856,28 @@ pub const MatrixStore = struct {
         return error.StepFailed;
     }
 
-fn queryHasRow(self: *MatrixStore, sql: [*:0]const u8) !bool {
-    var stmt: ?*c.sqlite3_stmt = null;
-    const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
-    if (rc != c.SQLITE_OK) return error.PrepareFailed;
-    defer _ = c.sqlite3_finalize(stmt);
+    fn queryHasRow(self: *MatrixStore, sql: [*:0]const u8) !bool {
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
 
-    const step_rc = c.sqlite3_step(stmt);
-    if (step_rc == c.SQLITE_ROW) return true;
-    if (step_rc == c.SQLITE_DONE) return false;
-    return error.StepFailed;
-}
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc == c.SQLITE_ROW) return true;
+        if (step_rc == c.SQLITE_DONE) return false;
+        return error.StepFailed;
+    }
 
-fn queryCount(self: *MatrixStore, sql: [*:0]const u8) !u32 {
-    var stmt: ?*c.sqlite3_stmt = null;
-    const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
-    if (rc != c.SQLITE_OK) return error.PrepareFailed;
-    defer _ = c.sqlite3_finalize(stmt);
+    fn queryCount(self: *MatrixStore, sql: [*:0]const u8) !u32 {
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
 
-    const step_rc = c.sqlite3_step(stmt);
-    if (step_rc != c.SQLITE_ROW) return error.StepFailed;
-    return @as(u32, @intCast(c.sqlite3_column_int64(stmt, 0)));
-}
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_ROW) return error.StepFailed;
+        return @as(u32, @intCast(c.sqlite3_column_int64(stmt, 0)));
+    }
 
     fn toDeviceEventsNeedsMigration(self: *MatrixStore) !bool {
         const missing_sync_sql =
@@ -2556,7 +2556,6 @@ fn queryCount(self: *MatrixStore, sql: [*:0]const u8) !u32 {
         };
     }
 
-
     pub fn saveDeviceKey(
         self: *MatrixStore,
         user_id: []const u8,
@@ -3453,6 +3452,28 @@ fn queryCount(self: *MatrixStore, sql: [*:0]const u8) !u32 {
             .state_key = state_key_owned,
             .content_json = content_json_owned,
         };
+    }
+
+    pub fn loadRoomEncryptionAlgorithm(
+        self: *MatrixStore,
+        allocator: std.mem.Allocator,
+        room_id: []const u8,
+    ) !?[]u8 {
+        const sql = "SELECT encryption_algorithm FROM rooms WHERE room_id = ?1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        try bindText(stmt, 1, room_id);
+        rc = c.sqlite3_step(stmt);
+        if (rc == c.SQLITE_DONE) return null;
+        if (rc != c.SQLITE_ROW) return error.StepFailed;
+        if (c.sqlite3_column_type(stmt, 0) == c.SQLITE_NULL) return null;
+
+        const algorithm_ptr = c.sqlite3_column_text(stmt, 0);
+        const algorithm_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+        return try allocator.dupe(u8, algorithm_ptr[0..algorithm_len]);
     }
 
     pub fn getRoomStateRows(
@@ -4628,12 +4649,8 @@ test "MatrixStore: malformed recovery key imports are rejected explicitly" {
 
     try store.saveOlmAccount("baseline-pickle", "baseline-curve", "baseline-sign");
     try std.testing.expectError(error.InvalidRecoveryBundle, store.importRecoveryKeyBundleJson(std.testing.allocator, "{not-json"));
-    try std.testing.expectError(error.InvalidRecoveryBundle, store.importRecoveryKeyBundleJson(std.testing.allocator,
-        "{\"format\":\"wrong\",\"version\":1,\"olm\":{\"account\":{\"pickle\":\"p\",\"identity_key\":\"i\",\"signing_key\":\"s\"},\"sessions\":[],\"pending_sessions\":[]},\"megolm\":{\"inbound_sessions\":[],\"outbound_sessions\":[]},\"trust\":{\"device_keys\":[],\"verification\":{\"last_verified_method\":null,\"last_verified_at_ms\":null,\"ssss_default_key_present\":false,\"recovery_key_path_available\":false}}}"
-    ));
-    try std.testing.expectError(error.UnsupportedRecoveryBundleVersion, store.importRecoveryKeyBundleJson(std.testing.allocator,
-        "{\"format\":\"nullclaw.matrix.recovery-keys\",\"version\":2,\"olm\":{\"account\":{\"pickle\":\"p\",\"identity_key\":\"i\",\"signing_key\":\"s\"},\"sessions\":[],\"pending_sessions\":[]},\"megolm\":{\"inbound_sessions\":[],\"outbound_sessions\":[]},\"trust\":{\"device_keys\":[],\"verification\":{\"last_verified_method\":null,\"last_verified_at_ms\":null,\"ssss_default_key_present\":false,\"recovery_key_path_available\":false}}}"
-    ));
+    try std.testing.expectError(error.InvalidRecoveryBundle, store.importRecoveryKeyBundleJson(std.testing.allocator, "{\"format\":\"wrong\",\"version\":1,\"olm\":{\"account\":{\"pickle\":\"p\",\"identity_key\":\"i\",\"signing_key\":\"s\"},\"sessions\":[],\"pending_sessions\":[]},\"megolm\":{\"inbound_sessions\":[],\"outbound_sessions\":[]},\"trust\":{\"device_keys\":[],\"verification\":{\"last_verified_method\":null,\"last_verified_at_ms\":null,\"ssss_default_key_present\":false,\"recovery_key_path_available\":false}}}"));
+    try std.testing.expectError(error.UnsupportedRecoveryBundleVersion, store.importRecoveryKeyBundleJson(std.testing.allocator, "{\"format\":\"nullclaw.matrix.recovery-keys\",\"version\":2,\"olm\":{\"account\":{\"pickle\":\"p\",\"identity_key\":\"i\",\"signing_key\":\"s\"},\"sessions\":[],\"pending_sessions\":[]},\"megolm\":{\"inbound_sessions\":[],\"outbound_sessions\":[]},\"trust\":{\"device_keys\":[],\"verification\":{\"last_verified_method\":null,\"last_verified_at_ms\":null,\"ssss_default_key_present\":false,\"recovery_key_path_available\":false}}}"));
 
     const baseline = (try store.loadOlmAccount(std.testing.allocator)).?;
     defer baseline.deinit(std.testing.allocator);

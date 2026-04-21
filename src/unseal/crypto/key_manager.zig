@@ -930,15 +930,13 @@ pub const KeyManager = struct {
         const room_state = try self.store.loadRoomState(allocator, room_id, "m.room.encryption", "");
         defer if (room_state) |*row| row.deinit(allocator);
 
-        if (room_state == null) {
-            return self.client.sendRoomEvent(room_id, event_type, content_json, txn_id);
-        }
+        const algorithm = if (room_state) |state|
+            try extractMegolmAlgorithm(allocator, state.content_json)
+        else
+            try self.store.loadRoomEncryptionAlgorithm(allocator, room_id);
+        defer if (algorithm) |value| allocator.free(value);
 
-        const algorithm = (try extractMegolmAlgorithm(allocator, room_state.?.content_json)) orelse
-            return self.client.sendRoomEvent(room_id, event_type, content_json, txn_id);
-        defer allocator.free(algorithm);
-
-        if (!std.mem.eql(u8, algorithm, "m.megolm.v1.aes-sha2")) {
+        if (algorithm == null or !std.mem.eql(u8, algorithm.?, "m.megolm.v1.aes-sha2")) {
             return self.client.sendRoomEvent(room_id, event_type, content_json, txn_id);
         }
 
@@ -1043,7 +1041,10 @@ pub const KeyManager = struct {
                 room_key_content,
                 key_txn_id,
             ) catch |err| switch (err) {
-                KeyManagerError.NoTargetDevices => {
+                KeyManagerError.NoTargetDevices,
+                KeyManagerError.MissingOneTimeKey,
+                KeyManagerError.MissingOneTimeKeys,
+                => {
                     if (!std.mem.eql(u8, member.user_id, sender_user_id)) return err;
                 },
                 else => return err,

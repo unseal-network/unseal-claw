@@ -410,7 +410,8 @@ test "LiveRuntimeHost refreshInternalBindings rebinds runtime config pointers" {
         .default_model = "gpt-5.4",
         .allocator = testing.allocator,
     };
-    defer config.deinit();
+    defer testing.allocator.free(config.config_path);
+    defer testing.allocator.free(config.workspace_dir);
     config.syncFlatFields();
 
     var stale_config = config;
