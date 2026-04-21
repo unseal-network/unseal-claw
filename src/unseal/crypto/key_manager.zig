@@ -3,6 +3,7 @@ const client_mod = @import("../matrix/client.zig");
 const store_mod = @import("../matrix/store.zig");
 const megolm = @import("megolm.zig");
 const olm = @import("olm.zig");
+const room_key_backup = @import("room_key_backup.zig");
 const sessions = @import("sessions.zig");
 const log = std.log.scoped(.unseal_key_manager);
 
@@ -94,6 +95,17 @@ const OutboundOlmMutation = struct {
         if (self.previous_session_id) |value| allocator.free(value);
         if (self.previous_pickle) |value| allocator.free(value);
     }
+};
+
+const RoomKeyBackupUploadInput = struct {
+    room_id: []const u8,
+    session_id: []const u8,
+    session_key: []const u8,
+    sender_key: []const u8,
+    sender_signing_key: []const u8,
+    first_message_index: u32,
+    is_verified: bool,
+    forwarded_count: u32,
 };
 
 pub const KeyManager = struct {
@@ -986,6 +998,22 @@ pub const KeyManager = struct {
             outbound.rotation_ms,
         );
 
+        const session_key_for_backup = try outbound.session.getSessionKey(allocator);
+        defer allocator.free(session_key_for_backup);
+        self.uploadOutboundSessionToRoomKeyBackup(allocator, .{
+            .room_id = room_id,
+            .session_id = outbound.session_id,
+            .session_key = session_key_for_backup,
+            .sender_key = identity_key,
+            .sender_signing_key = signing_key,
+            .first_message_index = 0,
+            .is_verified = false,
+            .forwarded_count = 0,
+        }) catch |err| {
+            self.recordRoomKeyBackupUploadError(err);
+            log.warn("room key backup upload failed: {}", .{err});
+        };
+
         const encrypted_content = try buildMegolmEncryptedRoomContentJson(
             allocator,
             identity_key,
@@ -995,6 +1023,75 @@ pub const KeyManager = struct {
         defer allocator.free(encrypted_content);
 
         return self.client.sendRoomEvent(room_id, "m.room.encrypted", encrypted_content, txn_id);
+    }
+
+    fn uploadOutboundSessionToRoomKeyBackup(
+        self: *KeyManager,
+        allocator: std.mem.Allocator,
+        input: RoomKeyBackupUploadInput,
+    ) !void {
+        const version_body = try self.client.getRoomKeyBackupVersion();
+        defer self.client.allocator.free(version_body);
+
+        const backup = try room_key_backup.parseBackupVersion(allocator, version_body, true);
+        defer backup.deinit(allocator);
+
+        try self.store.recordRoomKeyBackupStatus(.{
+            .version = backup.version,
+            .public_key = backup.public_key,
+            .trusted = backup.trusted,
+            .enabled = true,
+            .last_error = null,
+        });
+
+        if (!backup.trusted) return error.UntrustedRoomKeyBackup;
+        if (try self.store.hasRoomKeyBackupUpload(input.room_id, input.session_id, backup.version)) return;
+
+        const backup_payload = try room_key_backup.buildKeyBackupDataJson(allocator, .{
+            .backup_public_key = backup.public_key,
+            .room_id = input.room_id,
+            .session_id = input.session_id,
+            .session_key = input.session_key,
+            .sender_key = input.sender_key,
+            .sender_signing_key = input.sender_signing_key,
+            .first_message_index = input.first_message_index,
+            .is_verified = input.is_verified,
+            .forwarded_count = input.forwarded_count,
+        });
+        defer allocator.free(backup_payload);
+
+        const response_body = try self.client.putRoomKeyBackupKey(
+            input.room_id,
+            input.session_id,
+            backup.version,
+            backup_payload,
+        );
+        defer self.client.allocator.free(response_body);
+
+        try self.store.recordRoomKeyBackupUpload(input.room_id, input.session_id, backup.version);
+    }
+
+    fn recordRoomKeyBackupUploadError(self: *KeyManager, err: anyerror) void {
+        const error_name = @errorName(err);
+        const status = self.store.loadRoomKeyBackupStatus(self.allocator) catch {
+            self.store.recordRoomKeyBackupStatus(.{
+                .version = null,
+                .public_key = null,
+                .trusted = false,
+                .enabled = false,
+                .last_error = error_name,
+            }) catch {};
+            return;
+        };
+        defer status.deinit(self.allocator);
+
+        self.store.recordRoomKeyBackupStatus(.{
+            .version = status.version,
+            .public_key = status.public_key,
+            .trusted = status.trusted,
+            .enabled = status.enabled,
+            .last_error = error_name,
+        }) catch {};
     }
 
     fn shareRoomKeyToJoinedMembers(

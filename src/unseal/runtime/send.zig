@@ -5,6 +5,7 @@ const client_mod = @import("../matrix/client.zig");
 const events_mod = @import("../matrix/events.zig");
 const key_manager_mod = @import("../crypto/key_manager.zig");
 const olm_mod = @import("../crypto/olm.zig");
+const room_key_backup_mod = @import("../crypto/room_key_backup.zig");
 const ops_models_mod = @import("ops_models.zig");
 const store_mod = @import("../matrix/store.zig");
 const a2d_mod = @import("a2d_protocol.zig");
@@ -680,6 +681,126 @@ test "sendRoomEvent encrypts messages for rooms table megolm rooms" {
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "\"ciphertext\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.send_body.?, "hello encrypted room") == null);
     try std.testing.expect(std.mem.indexOf(u8, event_id, "$") != null);
+}
+
+test "sendRoomEvent uploads generated megolm session to trusted room key backup" {
+    const allocator = std.testing.allocator;
+    var state = CaptureState{ .allocator = allocator };
+    defer state.deinit();
+    capture_state = &state;
+    defer capture_state = null;
+
+    var fixture = try TempStoreFixture.init(allocator);
+    defer fixture.deinit();
+
+    var matrix = client_mod.MatrixClient.init(
+        allocator,
+        "https://hs.example",
+        "token",
+        "DEVICE",
+        captureTransport,
+    );
+    defer matrix.deinit();
+
+    const backup_private_key = [_]u8{7} ** 32;
+    const backup_public_key = try room_key_backup_mod.deriveBackupPublicKeyBase64(allocator, backup_private_key);
+    defer allocator.free(backup_public_key);
+    state.backup_version_response_body = try std.fmt.allocPrint(
+        allocator,
+        "{{\"version\":\"7\",\"auth_data\":{{\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"public_key\":{f}}}}}",
+        .{std.json.fmt(backup_public_key, .{})},
+    );
+
+    var remote_account = try olm_mod.OlmAccount.init(allocator);
+    defer remote_account.deinit(allocator);
+    try remote_account.generateOneTimeKeys(allocator, 1);
+    const remote_identity_keys = try remote_account.identityKeys(allocator);
+    defer allocator.free(remote_identity_keys);
+    const remote_otk_keys = try remote_account.oneTimeKeys(allocator);
+    defer allocator.free(remote_otk_keys);
+    const remote_curve25519 = olm_mod.extractCurve25519Key(remote_identity_keys);
+    const remote_one_time_key = olm_mod.extractOneTimeKey(remote_otk_keys);
+
+    var query_response: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer query_response.deinit(allocator);
+    {
+        const writer = query_response.writer(allocator);
+        try writer.writeAll("{\"device_keys\":{\"@target:hs.example\":{\"TARGETDEV\":{\"user_id\":\"@target:hs.example\",\"device_id\":\"TARGETDEV\",\"keys\":{\"curve25519:TARGETDEV\":\"");
+        try writer.writeAll(remote_curve25519);
+        try writer.writeAll("\",\"ed25519:TARGETDEV\":\"sign-target\"}}}}}");
+    }
+    state.query_response_body = try query_response.toOwnedSlice(allocator);
+
+    var claim_response: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer claim_response.deinit(allocator);
+    {
+        const writer = claim_response.writer(allocator);
+        try writer.writeAll("{\"one_time_keys\":{\"@target:hs.example\":{\"TARGETDEV\":{\"signed_curve25519:AAAA\":{\"key\":\"");
+        try writer.writeAll(remote_one_time_key);
+        try writer.writeAll("\"}}}}}");
+    }
+    state.claim_response_body = try claim_response.toOwnedSlice(allocator);
+
+    var store = try store_mod.MatrixStore.open(allocator, fixture.db_path);
+    defer store.close();
+    try store.upsertRoom("!room:hs.example", null, "m.megolm.v1.aes-sha2");
+    try store.upsertRoomMember("!room:hs.example", "@local:hs.example", "join", null);
+    try store.upsertRoomMember("!room:hs.example", "@target:hs.example", "join", null);
+
+    var key_manager = try key_manager_mod.KeyManager.init(
+        allocator,
+        &store,
+        &matrix,
+        "DEVICE",
+        "hs.example",
+    );
+    defer key_manager.deinit();
+    try key_manager.loadFromStore();
+
+    const event_id = try sendRoomEvent(
+        allocator,
+        &key_manager,
+        "@local:hs.example",
+        "!room:hs.example",
+        "m.room.message",
+        "{\"msgtype\":\"m.text\",\"body\":\"hello encrypted room\"}",
+    );
+    defer allocator.free(event_id);
+
+    const outbound = (try store.loadMegolmOutbound(allocator, "!room:hs.example")).?;
+    defer outbound.deinit(allocator);
+    const pickle_key = key_manager.derivePickleKey();
+    var outbound_session = try @import("../crypto/megolm.zig").MegolmOutboundSession.fromPickle(
+        allocator,
+        outbound.pickle,
+        &pickle_key,
+    );
+    defer outbound_session.deinit(allocator);
+    const raw_session_key = try outbound_session.getSessionKey(allocator);
+    defer allocator.free(raw_session_key);
+
+    try std.testing.expect(state.last_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_url.?, "/rooms/%21room%3Ahs.example/send/m.room.encrypted/") != null);
+    try std.testing.expect(state.backup_url != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.backup_url.?, "/room_keys/keys/%21room%3Ahs.example/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.backup_url.?, "version=7") != null);
+    try std.testing.expect(state.backup_body != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.backup_body.?, "\"session_data\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.backup_body.?, "hello encrypted room") == null);
+    try std.testing.expect(std.mem.indexOf(u8, state.backup_body.?, raw_session_key) == null);
+    try std.testing.expect(try store.hasRoomKeyBackupUpload("!room:hs.example", outbound.session_id, "7"));
+
+    const second_event_id = try sendRoomEvent(
+        allocator,
+        &key_manager,
+        "@local:hs.example",
+        "!room:hs.example",
+        "m.room.message",
+        "{\"msgtype\":\"m.text\",\"body\":\"hello encrypted room\"}",
+    );
+    defer allocator.free(second_event_id);
+
+    try std.testing.expectEqual(@as(usize, 1), state.backup_put_count);
 }
 
 test "sendRoomEvent builds message-only room content" {
@@ -1407,10 +1528,14 @@ const CaptureState = struct {
     agents_response_body: ?[]u8 = null,
     query_response_body: ?[]u8 = null,
     claim_response_body: ?[]u8 = null,
+    backup_version_response_body: ?[]u8 = null,
     last_url: ?[]u8 = null,
     send_body: ?[]u8 = null,
+    backup_url: ?[]u8 = null,
+    backup_body: ?[]u8 = null,
     last_to_device_url: ?[]u8 = null,
     last_to_device_body: ?[]u8 = null,
+    backup_put_count: usize = 0,
     send_to_device_count: usize = 0,
     members_request_count: usize = 0,
     sync_request_count: usize = 0,
@@ -1421,8 +1546,11 @@ const CaptureState = struct {
         if (self.agents_response_body) |value| self.allocator.free(value);
         if (self.query_response_body) |value| self.allocator.free(value);
         if (self.claim_response_body) |value| self.allocator.free(value);
+        if (self.backup_version_response_body) |value| self.allocator.free(value);
         if (self.last_url) |value| self.allocator.free(value);
         if (self.send_body) |value| self.allocator.free(value);
+        if (self.backup_url) |value| self.allocator.free(value);
+        if (self.backup_body) |value| self.allocator.free(value);
         if (self.last_to_device_url) |value| self.allocator.free(value);
         if (self.last_to_device_body) |value| self.allocator.free(value);
     }
@@ -1463,6 +1591,26 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
         return .{
             .status = 200,
             .body = try allocator.dupe(u8, response_body),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/room_keys/version") != null) {
+        const response_body = state.backup_version_response_body orelse return error.MissingBackupVersionResponseBody;
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, response_body),
+        };
+    }
+
+    if (std.mem.indexOf(u8, req.url, "/room_keys/keys/") != null) {
+        state.backup_put_count += 1;
+        if (state.backup_url) |value| allocator.free(value);
+        state.backup_url = try allocator.dupe(u8, req.url);
+        if (state.backup_body) |value| allocator.free(value);
+        state.backup_body = if (req.body) |value| try allocator.dupe(u8, value) else null;
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, "{}"),
         };
     }
 
