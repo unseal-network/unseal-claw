@@ -22,7 +22,7 @@ pub const RoomKeyBackupError = error{
     InvalidBackupPublicKey,
 };
 
-pub fn setTestEphemeralSeedForBackup(seed: ?[32]u8) void {
+fn setTestEphemeralSeedForBackup(seed: ?[32]u8) void {
     if (!builtin.is_test) return;
     test_ephemeral_seed = seed;
 }
@@ -136,7 +136,7 @@ fn buildPlainSessionDataJson(allocator: std.mem.Allocator, input: BackupSessionI
     }, .{});
 }
 
-pub fn pkcs7Pad(allocator: std.mem.Allocator, plain: []const u8, block_size: u8) ![]u8 {
+fn pkcs7Pad(allocator: std.mem.Allocator, plain: []const u8, block_size: u8) ![]u8 {
     if (block_size == 0) return RoomKeyBackupError.InvalidBackupPadding;
 
     const rem = plain.len % block_size;
