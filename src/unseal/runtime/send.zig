@@ -707,7 +707,7 @@ test "sendRoomEvent uploads generated megolm session to trusted room key backup"
     defer allocator.free(backup_public_key);
     state.backup_version_response_body = try std.fmt.allocPrint(
         allocator,
-        "{{\"version\":\"7\",\"auth_data\":{{\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"public_key\":{f}}}}}",
+        "{{\"version\":\"7\",\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"auth_data\":{{\"public_key\":{f}}}}}",
         .{std.json.fmt(backup_public_key, .{})},
     );
 
@@ -835,7 +835,7 @@ test "sendRoomEvent skips room key backup upload without local trusted backup" {
     defer allocator.free(backup_public_key);
     state.backup_version_response_body = try std.fmt.allocPrint(
         allocator,
-        "{{\"version\":\"7\",\"auth_data\":{{\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"public_key\":{f}}}}}",
+        "{{\"version\":\"7\",\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"auth_data\":{{\"public_key\":{f}}}}}",
         .{std.json.fmt(backup_public_key, .{})},
     );
 

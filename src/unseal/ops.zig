@@ -2229,7 +2229,7 @@ fn createRoomKeyBackupTransport(allocator: std.mem.Allocator, req: client_mod.Ht
             },
             .existing => .{
                 .status = 200,
-                .body = try allocator.dupe(u8, "{\"version\":\"7\",\"auth_data\":{\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"public_key\":\"existing-public-key\"}}"),
+                .body = try allocator.dupe(u8, "{\"version\":\"7\",\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"auth_data\":{\"public_key\":\"existing-public-key\"}}"),
             },
             .server_error => .{
                 .status = 500,
