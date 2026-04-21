@@ -1,11 +1,31 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+const AES_BLOCK: usize = 16;
+const BACKUP_HKDF_LEN: usize = 80;
+const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+const X25519 = std.crypto.dh.X25519;
+
+threadlocal var test_ephemeral_seed: ?[32]u8 = null;
 
 pub const RoomKeyBackupError = error{
     UnsupportedBackupAlgorithm,
     MissingBackupVersion,
     MissingBackupPublicKey,
     BackupCryptoNotImplemented,
+    InvalidBackupBase64,
+    InvalidBackupCiphertext,
+    InvalidBackupMac,
+    InvalidBackupPadding,
+    InvalidBackupPayload,
+    InvalidBackupPrivateKey,
+    InvalidBackupPublicKey,
 };
+
+pub fn setTestEphemeralSeedForBackup(seed: ?[32]u8) void {
+    if (!builtin.is_test) return;
+    test_ephemeral_seed = seed;
+}
 
 pub const BackupVersion = struct {
     version: []u8,
@@ -31,12 +51,34 @@ pub const BackupSessionInput = struct {
     forwarded_count: u32,
 };
 
+pub const RestoredBackupSession = struct {
+    session_key: []u8,
+    sender_key: []u8,
+
+    pub fn deinit(self: RestoredBackupSession, allocator: std.mem.Allocator) void {
+        allocator.free(self.session_key);
+        allocator.free(self.sender_key);
+    }
+};
+
 fn getStringField(map: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const value = map.get(key) orelse return null;
     return switch (value) {
         .string => |s| s,
         else => null,
     };
+}
+
+fn getObjectField(map: std.json.ObjectMap, key: []const u8) !std.json.ObjectMap {
+    const value = map.get(key) orelse return RoomKeyBackupError.InvalidBackupPayload;
+    return switch (value) {
+        .object => |obj| obj,
+        else => RoomKeyBackupError.InvalidBackupPayload,
+    };
+}
+
+fn requiredStringField(map: std.json.ObjectMap, key: []const u8) ![]const u8 {
+    return getStringField(map, key) orelse RoomKeyBackupError.InvalidBackupPayload;
 }
 
 pub fn parseBackupVersion(allocator: std.mem.Allocator, json: []const u8, trusted: bool) !BackupVersion {
@@ -74,10 +116,289 @@ pub fn parseBackupVersion(allocator: std.mem.Allocator, json: []const u8, truste
     };
 }
 
+pub fn buildPlainSessionDataJson(allocator: std.mem.Allocator, input: BackupSessionInput) ![]u8 {
+    const SenderClaimedKeys = struct {
+        ed25519: []const u8,
+    };
+    const PlainSessionData = struct {
+        algorithm: []const u8,
+        forwarding_curve25519_key_chain: []const []const u8,
+        sender_claimed_keys: SenderClaimedKeys,
+        sender_key: []const u8,
+        session_key: []const u8,
+    };
+
+    return std.json.Stringify.valueAlloc(allocator, PlainSessionData{
+        .algorithm = "m.megolm.v1.aes-sha2",
+        .forwarding_curve25519_key_chain = &.{},
+        .sender_claimed_keys = .{ .ed25519 = input.sender_signing_key },
+        .sender_key = input.sender_key,
+        .session_key = input.session_key,
+    }, .{});
+}
+
+pub fn pkcs7Pad(allocator: std.mem.Allocator, plain: []const u8, block_size: u8) ![]u8 {
+    if (block_size == 0) return RoomKeyBackupError.InvalidBackupPadding;
+
+    const rem = plain.len % block_size;
+    const pad_len: u8 = @intCast(if (rem == 0) block_size else block_size - rem);
+    const out = try allocator.alloc(u8, plain.len + pad_len);
+    @memcpy(out[0..plain.len], plain);
+    @memset(out[plain.len..], pad_len);
+    return out;
+}
+
+fn pkcs7Unpad(data: []const u8, block_size: u8) ![]const u8 {
+    if (data.len == 0 or data.len % AES_BLOCK != 0) return RoomKeyBackupError.InvalidBackupPadding;
+
+    const pad_len = data[data.len - 1];
+    if (pad_len == 0 or pad_len > block_size or pad_len > data.len) {
+        return RoomKeyBackupError.InvalidBackupPadding;
+    }
+
+    for (data[data.len - pad_len ..]) |byte| {
+        if (byte != pad_len) return RoomKeyBackupError.InvalidBackupPadding;
+    }
+
+    return data[0 .. data.len - pad_len];
+}
+
+fn hkdfSha256ZeroSalt80(shared_secret: [32]u8) [BACKUP_HKDF_LEN]u8 {
+    const salt = [_]u8{0} ** 32;
+
+    var prk: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&prk, &shared_secret, &salt);
+
+    var out: [BACKUP_HKDF_LEN]u8 = undefined;
+    var previous: [HmacSha256.mac_length]u8 = undefined;
+    var previous_len: usize = 0;
+    var written: usize = 0;
+    var counter: u8 = 1;
+
+    while (written < out.len) : (counter += 1) {
+        var hmac = HmacSha256.init(&prk);
+        hmac.update(previous[0..previous_len]);
+        hmac.update("");
+        hmac.update(&[_]u8{counter});
+        hmac.final(&previous);
+
+        const copy_len = @min(previous.len, out.len - written);
+        @memcpy(out[written .. written + copy_len], previous[0..copy_len]);
+        written += copy_len;
+        previous_len = previous.len;
+    }
+
+    return out;
+}
+
+fn aesCbcEncrypt(allocator: std.mem.Allocator, key: [32]u8, iv: [16]u8, plain: []const u8) ![]u8 {
+    const padded = try pkcs7Pad(allocator, plain, AES_BLOCK);
+    defer allocator.free(padded);
+
+    const out = try allocator.alloc(u8, padded.len);
+    errdefer allocator.free(out);
+
+    const enc = std.crypto.core.aes.Aes256.initEnc(key);
+    var previous = iv;
+    var offset: usize = 0;
+    while (offset < padded.len) : (offset += AES_BLOCK) {
+        var block: [AES_BLOCK]u8 = padded[offset .. offset + AES_BLOCK].*;
+        for (&block, 0..) |*byte, i| {
+            byte.* ^= previous[i];
+        }
+
+        var encrypted_block: [AES_BLOCK]u8 = undefined;
+        enc.encrypt(&encrypted_block, &block);
+        @memcpy(out[offset .. offset + AES_BLOCK], &encrypted_block);
+        previous = encrypted_block;
+    }
+
+    return out;
+}
+
+fn aesCbcDecrypt(allocator: std.mem.Allocator, key: [32]u8, iv: [16]u8, ciphertext: []const u8) ![]u8 {
+    if (ciphertext.len == 0 or ciphertext.len % AES_BLOCK != 0) {
+        return RoomKeyBackupError.InvalidBackupCiphertext;
+    }
+
+    const buf = try allocator.dupe(u8, ciphertext);
+    defer allocator.free(buf);
+
+    const dec = std.crypto.core.aes.Aes256.initDec(key);
+    var previous = iv;
+    var offset: usize = 0;
+    while (offset < buf.len) : (offset += AES_BLOCK) {
+        const ciphertext_block: [AES_BLOCK]u8 = buf[offset .. offset + AES_BLOCK].*;
+
+        var plain_block: [AES_BLOCK]u8 = undefined;
+        dec.decrypt(&plain_block, &ciphertext_block);
+        for (&plain_block, 0..) |*byte, i| {
+            byte.* ^= previous[i];
+        }
+
+        @memcpy(buf[offset .. offset + AES_BLOCK], &plain_block);
+        previous = ciphertext_block;
+    }
+
+    const plain = try pkcs7Unpad(buf, AES_BLOCK);
+    return allocator.dupe(u8, plain);
+}
+
+fn base64NoPadEncode(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    const encoder = std.base64.standard_no_pad.Encoder;
+    const out = try allocator.alloc(u8, encoder.calcSize(bytes.len));
+    _ = encoder.encode(out, bytes);
+    return out;
+}
+
+fn base64NoPadDecodeAlloc(allocator: std.mem.Allocator, encoded: []const u8) ![]u8 {
+    const decoder = std.base64.standard_no_pad.Decoder;
+    const decoded_len = decoder.calcSizeForSlice(encoded) catch return RoomKeyBackupError.InvalidBackupBase64;
+    const out = try allocator.alloc(u8, decoded_len);
+    errdefer allocator.free(out);
+    decoder.decode(out, encoded) catch return RoomKeyBackupError.InvalidBackupBase64;
+    return out;
+}
+
+fn base64NoPadDecodeFixed(comptime len: usize, encoded: []const u8) ![len]u8 {
+    const decoder = std.base64.standard_no_pad.Decoder;
+    const decoded_len = decoder.calcSizeForSlice(encoded) catch return RoomKeyBackupError.InvalidBackupBase64;
+    if (decoded_len != len) return RoomKeyBackupError.InvalidBackupBase64;
+
+    var out: [len]u8 = undefined;
+    decoder.decode(&out, encoded) catch return RoomKeyBackupError.InvalidBackupBase64;
+    return out;
+}
+
+pub fn deriveBackupPublicKeyBase64(allocator: std.mem.Allocator, private_key: [32]u8) ![]u8 {
+    const public_key = X25519.recoverPublicKey(private_key) catch return RoomKeyBackupError.InvalidBackupPrivateKey;
+    return base64NoPadEncode(allocator, &public_key);
+}
+
+fn makeEphemeralKeyPair() !X25519.KeyPair {
+    if (builtin.is_test) {
+        if (test_ephemeral_seed) |seed| {
+            return X25519.KeyPair.generateDeterministic(seed) catch return RoomKeyBackupError.InvalidBackupPrivateKey;
+        }
+    }
+
+    return X25519.KeyPair.generate();
+}
+
+fn deriveBackupKeys(secret_key: [32]u8, public_key: [32]u8) !struct {
+    aes_key: [32]u8,
+    hmac_key: [32]u8,
+    iv: [16]u8,
+} {
+    const shared_secret = X25519.scalarmult(secret_key, public_key) catch return RoomKeyBackupError.InvalidBackupPublicKey;
+    const key_material = hkdfSha256ZeroSalt80(shared_secret);
+    return .{
+        .aes_key = key_material[0..32].*,
+        .hmac_key = key_material[32..64].*,
+        .iv = key_material[64..80].*,
+    };
+}
+
+fn computeTruncatedMac(hmac_key: [32]u8, ciphertext: []const u8) [8]u8 {
+    var mac: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&mac, ciphertext, &hmac_key);
+    return mac[0..8].*;
+}
+
 pub fn buildKeyBackupDataJson(allocator: std.mem.Allocator, input: BackupSessionInput) ![]u8 {
-    _ = allocator;
-    _ = input;
-    return RoomKeyBackupError.BackupCryptoNotImplemented;
+    const backup_public_key = base64NoPadDecodeFixed(32, input.backup_public_key) catch return RoomKeyBackupError.InvalidBackupPublicKey;
+    const ephemeral = try makeEphemeralKeyPair();
+    const keys = try deriveBackupKeys(ephemeral.secret_key, backup_public_key);
+
+    const plain_session_data = try buildPlainSessionDataJson(allocator, input);
+    defer allocator.free(plain_session_data);
+
+    const ciphertext = try aesCbcEncrypt(allocator, keys.aes_key, keys.iv, plain_session_data);
+    defer allocator.free(ciphertext);
+
+    const ephemeral_b64 = try base64NoPadEncode(allocator, &ephemeral.public_key);
+    defer allocator.free(ephemeral_b64);
+
+    const ciphertext_b64 = try base64NoPadEncode(allocator, ciphertext);
+    defer allocator.free(ciphertext_b64);
+
+    const mac = computeTruncatedMac(keys.hmac_key, ciphertext);
+    const mac_b64 = try base64NoPadEncode(allocator, &mac);
+    defer allocator.free(mac_b64);
+
+    const Payload = struct {
+        first_message_index: u32,
+        forwarded_count: u32,
+        is_verified: bool,
+        session_data: struct {
+            ephemeral: []const u8,
+            ciphertext: []const u8,
+            mac: []const u8,
+        },
+    };
+
+    return std.json.Stringify.valueAlloc(allocator, Payload{
+        .first_message_index = input.first_message_index,
+        .forwarded_count = input.forwarded_count,
+        .is_verified = input.is_verified,
+        .session_data = .{
+            .ephemeral = ephemeral_b64,
+            .ciphertext = ciphertext_b64,
+            .mac = mac_b64,
+        },
+    }, .{});
+}
+
+pub fn decryptKeyBackupDataJson(
+    allocator: std.mem.Allocator,
+    private_key: [32]u8,
+    payload_json: []const u8,
+) !RestoredBackupSession {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload_json, .{});
+    defer parsed.deinit();
+
+    const root = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return RoomKeyBackupError.InvalidBackupPayload,
+    };
+    const session_data = try getObjectField(root, "session_data");
+    const ephemeral_b64 = try requiredStringField(session_data, "ephemeral");
+    const ciphertext_b64 = try requiredStringField(session_data, "ciphertext");
+    const mac_b64 = try requiredStringField(session_data, "mac");
+
+    const ephemeral_public_key = base64NoPadDecodeFixed(32, ephemeral_b64) catch return RoomKeyBackupError.InvalidBackupPayload;
+    const ciphertext = try base64NoPadDecodeAlloc(allocator, ciphertext_b64);
+    defer allocator.free(ciphertext);
+    const stored_mac = base64NoPadDecodeFixed(8, mac_b64) catch return RoomKeyBackupError.InvalidBackupMac;
+
+    const keys = try deriveBackupKeys(private_key, ephemeral_public_key);
+    const computed_mac = computeTruncatedMac(keys.hmac_key, ciphertext);
+    if (!std.crypto.timing_safe.eql([8]u8, computed_mac, stored_mac)) {
+        return RoomKeyBackupError.InvalidBackupMac;
+    }
+
+    const plain_session_data = try aesCbcDecrypt(allocator, keys.aes_key, keys.iv, ciphertext);
+    defer allocator.free(plain_session_data);
+
+    const plain_parsed = try std.json.parseFromSlice(std.json.Value, allocator, plain_session_data, .{});
+    defer plain_parsed.deinit();
+
+    const plain_root = switch (plain_parsed.value) {
+        .object => |obj| obj,
+        else => return RoomKeyBackupError.InvalidBackupPayload,
+    };
+    const session_key_raw = try requiredStringField(plain_root, "session_key");
+    const sender_key_raw = try requiredStringField(plain_root, "sender_key");
+
+    const session_key = try allocator.dupe(u8, session_key_raw);
+    errdefer allocator.free(session_key);
+    const sender_key = try allocator.dupe(u8, sender_key_raw);
+    errdefer allocator.free(sender_key);
+
+    return .{
+        .session_key = session_key,
+        .sender_key = sender_key,
+    };
 }
 
 test "RoomKeyBackup parses supported backup version" {
@@ -115,23 +436,86 @@ test "RoomKeyBackup rejects unsupported backup algorithm" {
     try std.testing.expectError(RoomKeyBackupError.UnsupportedBackupAlgorithm, parseBackupVersion(allocator, json, false));
 }
 
-test "RoomKeyBackup upload payload reports crypto not implemented" {
-    const allocator = std.testing.allocator;
+fn buildTestBackupInput(backup_public_key: []const u8) BackupSessionInput {
     var private_key: [32]u8 = undefined;
     @memset(&private_key, 0);
 
-    const input = BackupSessionInput{
-        .backup_public_key = "test-public-key",
+    return .{
+        .backup_public_key = backup_public_key,
         .backup_private_key = private_key,
         .room_id = "!room:example.com",
         .session_id = "session-id",
-        .session_key = "session-key",
-        .sender_key = "sender-key",
-        .sender_signing_key = "sender-signing-key",
-        .first_message_index = 0,
-        .is_verified = false,
-        .forwarded_count = 0,
+        .session_key = "SESSION_SECRET",
+        .sender_key = "curve-sender",
+        .sender_signing_key = "sign-sender",
+        .first_message_index = 7,
+        .is_verified = true,
+        .forwarded_count = 3,
     };
+}
 
-    try std.testing.expectError(RoomKeyBackupError.BackupCryptoNotImplemented, buildKeyBackupDataJson(allocator, input));
+test "RoomKeyBackup upload payload encrypts session data" {
+    const allocator = std.testing.allocator;
+    const private_key = [_]u8{9} ** 32;
+    const public_key = try deriveBackupPublicKeyBase64(allocator, private_key);
+    defer allocator.free(public_key);
+
+    setTestEphemeralSeedForBackup([_]u8{1} ** 32);
+    defer setTestEphemeralSeedForBackup(null);
+
+    const payload = try buildKeyBackupDataJson(allocator, buildTestBackupInput(public_key));
+    defer allocator.free(payload);
+
+    try std.testing.expect(std.mem.indexOf(u8, payload, "SESSION_SECRET") == null);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    try std.testing.expectEqual(@as(i64, 7), root.get("first_message_index").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), root.get("forwarded_count").?.integer);
+    try std.testing.expect(root.get("is_verified").?.bool);
+
+    const session_data = root.get("session_data").?.object;
+    try std.testing.expect(session_data.get("ephemeral").?.string.len > 0);
+    try std.testing.expect(session_data.get("ciphertext").?.string.len > 0);
+    try std.testing.expect(session_data.get("mac").?.string.len > 0);
+}
+
+test "RoomKeyBackup decrypts uploaded session data roundtrip" {
+    const allocator = std.testing.allocator;
+    const private_key = [_]u8{9} ** 32;
+    const public_key = try deriveBackupPublicKeyBase64(allocator, private_key);
+    defer allocator.free(public_key);
+
+    setTestEphemeralSeedForBackup([_]u8{2} ** 32);
+    defer setTestEphemeralSeedForBackup(null);
+
+    const payload = try buildKeyBackupDataJson(allocator, buildTestBackupInput(public_key));
+    defer allocator.free(payload);
+
+    const restored = try decryptKeyBackupDataJson(allocator, private_key, payload);
+    defer restored.deinit(allocator);
+
+    try std.testing.expectEqualStrings("SESSION_SECRET", restored.session_key);
+    try std.testing.expectEqualStrings("curve-sender", restored.sender_key);
+}
+
+test "RoomKeyBackup decrypt rejects wrong backup private key" {
+    const allocator = std.testing.allocator;
+    const private_key = [_]u8{9} ** 32;
+    const wrong_private_key = [_]u8{8} ** 32;
+    const public_key = try deriveBackupPublicKeyBase64(allocator, private_key);
+    defer allocator.free(public_key);
+
+    setTestEphemeralSeedForBackup([_]u8{3} ** 32);
+    defer setTestEphemeralSeedForBackup(null);
+
+    const payload = try buildKeyBackupDataJson(allocator, buildTestBackupInput(public_key));
+    defer allocator.free(payload);
+
+    try std.testing.expectError(
+        RoomKeyBackupError.InvalidBackupMac,
+        decryptKeyBackupDataJson(allocator, wrong_private_key, payload),
+    );
 }
