@@ -48,7 +48,8 @@ pub const CreatedBackup = struct {
     /// This is intentionally not a standard Matrix recovery key.
     recovery_key: []u8,
 
-    pub fn deinit(self: CreatedBackup, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *CreatedBackup, allocator: std.mem.Allocator) void {
+        @memset(self.private_key[0..], 0);
         allocator.free(self.public_key);
         allocator.free(self.auth_data_json);
         @memset(self.recovery_key, 0);
@@ -141,7 +142,7 @@ pub fn parseBackupVersion(allocator: std.mem.Allocator, json: []const u8, truste
         else => return RoomKeyBackupError.MissingBackupPublicKey,
     };
 
-    const algorithm = getStringField(auth_data, "algorithm") orelse return RoomKeyBackupError.UnsupportedBackupAlgorithm;
+    const algorithm = getStringField(root, "algorithm") orelse return RoomKeyBackupError.UnsupportedBackupAlgorithm;
     if (!std.mem.eql(u8, algorithm, "m.megolm_backup.v1.curve25519-aes-sha2")) {
         return RoomKeyBackupError.UnsupportedBackupAlgorithm;
     }
@@ -559,8 +560,8 @@ test "RoomKeyBackup parses supported backup version" {
     const json =
         \\{
         \\  "version": "7",
+        \\  "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
         \\  "auth_data": {
-        \\    "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
         \\    "public_key": "test-public-key"
         \\  }
         \\}
@@ -576,8 +577,8 @@ test "RoomKeyBackup parses supported backup version" {
 
 test "RoomKeyBackup creates backup auth data and raw private key recovery material" {
     const allocator = std.testing.allocator;
-    const created = try createRoomKeyBackup(allocator);
-    defer created.deinit(allocator);
+    var created = try createRoomKeyBackup(allocator);
+    errdefer created.deinit(allocator);
 
     const derived_public_key = try deriveBackupPublicKeyBase64(allocator, created.private_key);
     defer allocator.free(derived_public_key);
@@ -600,6 +601,9 @@ test "RoomKeyBackup creates backup auth data and raw private key recovery materi
         else => return error.ExpectedJsonObject,
     };
     try std.testing.expectEqualStrings(created.public_key, root.get("public_key").?.string);
+
+    created.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 32), &created.private_key);
 }
 
 test "RoomKeyBackup rejects unsupported backup algorithm" {
@@ -607,8 +611,8 @@ test "RoomKeyBackup rejects unsupported backup algorithm" {
     const json =
         \\{
         \\  "version": "7",
+        \\  "algorithm": "m.megolm_backup.v1.invalid",
         \\  "auth_data": {
-        \\    "algorithm": "m.megolm_backup.v1.invalid",
         \\    "public_key": "test-public-key"
         \\  }
         \\}

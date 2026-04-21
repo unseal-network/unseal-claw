@@ -544,7 +544,8 @@ pub const MatrixClient = struct {
         const resp = try self.sendAuthorizedRequest(.{ .method = "GET", .url = url }, &.{});
         if (resp.status != 200) {
             self.allocator.free(resp.body);
-            return error.RoomKeyBackupVersionUnavailable;
+            if (resp.status == 404) return error.RoomKeyBackupVersionUnavailable;
+            return error.RoomKeyBackupVersionRequestFailed;
         }
         return resp.body;
     }
@@ -1473,6 +1474,32 @@ fn mockGetRoomKeyBackupVersionTransport(allocator: std.mem.Allocator, req: HttpR
     };
 }
 
+fn mockMissingRoomKeyBackupVersionTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    try expectAuthorizedRequest(
+        req,
+        "GET",
+        "https://hs.example.com/_matrix/client/v3/room_keys/version",
+        "tok",
+    );
+    return HttpResponse{
+        .status = 404,
+        .body = try allocator.dupe(u8, "{}"),
+    };
+}
+
+fn mockFailedRoomKeyBackupVersionTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
+    try expectAuthorizedRequest(
+        req,
+        "GET",
+        "https://hs.example.com/_matrix/client/v3/room_keys/version",
+        "tok",
+    );
+    return HttpResponse{
+        .status = 500,
+        .body = try allocator.dupe(u8, "{\"errcode\":\"M_UNKNOWN\"}"),
+    };
+}
+
 fn mockGetRoomKeyBackupKeysTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!HttpResponse {
     try expectAuthorizedRequest(
         req,
@@ -1999,6 +2026,18 @@ test "MatrixClient.getRoomKeyBackupVersion calls latest backup endpoint" {
     defer alloc.free(body);
 
     try std.testing.expectEqualStrings("{\"version\":\"3\"}", body);
+}
+
+test "MatrixClient.getRoomKeyBackupVersion distinguishes missing from failed response" {
+    const alloc = std.testing.allocator;
+
+    var missing_client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockMissingRoomKeyBackupVersionTransport);
+    defer missing_client.deinit();
+    try std.testing.expectError(error.RoomKeyBackupVersionUnavailable, missing_client.getRoomKeyBackupVersion());
+
+    var failed_client = MatrixClient.init(alloc, "https://hs.example.com", "tok", "DEV", mockFailedRoomKeyBackupVersionTransport);
+    defer failed_client.deinit();
+    try std.testing.expectError(error.RoomKeyBackupVersionRequestFailed, failed_client.getRoomKeyBackupVersion());
 }
 
 test "MatrixClient.getRoomKeyBackupKeys calls backup keys endpoint with encoded version" {
