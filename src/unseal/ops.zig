@@ -4215,6 +4215,13 @@ test "ops runtime status json renders consolidated runtime state" {
                 .recovery_needed = false,
                 .recovery_reason = null,
             },
+            .room_key_backup_status = .{
+                .version = null,
+                .public_key = null,
+                .trusted = false,
+                .enabled = false,
+                .last_error = null,
+            },
             .confidence = confidence_status,
             .pending_undecryptable_room_events = 2,
             .pending_to_device_key_events = 1,
@@ -4234,7 +4241,7 @@ test "ops runtime status json renders consolidated runtime state" {
     try ops_render_mod.renderRuntimeStatus(writer, status, .json);
 
     try std.testing.expectEqualStrings(
-        "{\"sync_status\":{\"sync_token\":\"s-sync-status\",\"last_successful_sync_at_ms\":1000,\"freshness_age_ms\":500},\"readiness\":{\"state\":\"ready\",\"freshness_state\":\"fresh\",\"health\":{\"state\":\"healthy\",\"last_sync_success_at\":1000,\"last_sync_failure_at\":null,\"consecutive_sync_failures\":0,\"failure_error_name\":null,\"failure_error_message\":null}},\"operator_status\":{\"verification_status\":{\"current_device_is_cross_signed\":true,\"ssss_default_key_present\":true,\"recovery_key_path_available\":false,\"last_verification_method\":\"recovery_key\",\"last_verified_at_ms\":1500},\"recovery_status\":{\"recovery_needed\":false,\"recovery_reason\":null},\"confidence\":{\"sync_token_snapshot\":\"s-sync-status\",\"last_successful_sync_at_ms\":1000,\"last_sync_failure_at_ms\":750,\"last_sync_failure_error_name\":\"TestTransientSyncFailure\",\"last_sync_failure_error_message\":\"syncOnce: TestTransientSyncFailure\",\"consecutive_sync_failures\":2,\"last_recovery_at_ms\":900,\"daemon_start_at_ms\":800,\"continuity_generation\":3},\"pending_undecryptable_room_events\":2,\"pending_to_device_key_events\":1,\"device_key_refresh_failure\":{\"last_failed_at_ms\":9876543,\"user_id\":\"@bob:example.com\",\"error_name\":\"TestRefreshFailure\",\"error_message\":\"refreshDeviceKeysForUser failed\"},\"room_key_activity\":{\"last_import_at_ms\":111,\"last_request_at_ms\":222,\"last_withheld_at_ms\":333},\"receipt_status\":{\"receipt_count\":0,\"latest_room_id\":null,\"latest_event_id\":null,\"latest_user_id\":null,\"latest_receipt_type\":null,\"latest_receipt_ts\":null}}}\n",
+        "{\"sync_status\":{\"sync_token\":\"s-sync-status\",\"last_successful_sync_at_ms\":1000,\"freshness_age_ms\":500},\"readiness\":{\"state\":\"ready\",\"freshness_state\":\"fresh\",\"health\":{\"state\":\"healthy\",\"last_sync_success_at\":1000,\"last_sync_failure_at\":null,\"consecutive_sync_failures\":0,\"failure_error_name\":null,\"failure_error_message\":null}},\"operator_status\":{\"verification_status\":{\"current_device_is_cross_signed\":true,\"ssss_default_key_present\":true,\"recovery_key_path_available\":false,\"last_verification_method\":\"recovery_key\",\"last_verified_at_ms\":1500},\"recovery_status\":{\"recovery_needed\":false,\"recovery_reason\":null},\"room_key_backup_status\":{\"enabled\":false,\"trusted\":false,\"version\":null,\"public_key\":null,\"last_error\":null},\"confidence\":{\"sync_token_snapshot\":\"s-sync-status\",\"last_successful_sync_at_ms\":1000,\"last_sync_failure_at_ms\":750,\"last_sync_failure_error_name\":\"TestTransientSyncFailure\",\"last_sync_failure_error_message\":\"syncOnce: TestTransientSyncFailure\",\"consecutive_sync_failures\":2,\"last_recovery_at_ms\":900,\"daemon_start_at_ms\":800,\"continuity_generation\":3},\"pending_undecryptable_room_events\":2,\"pending_to_device_key_events\":1,\"device_key_refresh_failure\":{\"last_failed_at_ms\":9876543,\"user_id\":\"@bob:example.com\",\"error_name\":\"TestRefreshFailure\",\"error_message\":\"refreshDeviceKeysForUser failed\"},\"room_key_activity\":{\"last_import_at_ms\":111,\"last_request_at_ms\":222,\"last_withheld_at_ms\":333},\"receipt_status\":{\"receipt_count\":0,\"latest_room_id\":null,\"latest_event_id\":null,\"latest_user_id\":null,\"latest_receipt_type\":null,\"latest_receipt_ts\":null}}}\n",
         buffer.items,
     );
 }
@@ -4802,8 +4809,7 @@ fn captureTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !
     if (std.mem.indexOf(u8, req.url, "/rooms/") != null and std.mem.endsWith(u8, req.url, "/members")) {
         return .{
             .status = 200,
-            .body = try allocator.dupe(
-                u8,
+            .body = try allocator.dupe(u8,
                 \\{"chunk":[
                 \\  {"state_key":"@local:hs.example","content":{"membership":"join"}},
                 \\  {"state_key":"@target:hs.example","content":{"membership":"join"}}
