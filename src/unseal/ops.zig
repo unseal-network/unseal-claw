@@ -1372,7 +1372,7 @@ fn runRepairCommand(
                 backup_private_key,
             ) catch |err| switch (err) {
                 error.InvalidRecoveryKeyInput => {
-                    try renderRepairInvalidInput(stdout, stderr, repair, mode, "recovery key does not match the active room-key backup");
+                    try renderRepairInvalidInput(stdout, stderr, repair, mode, "raw 32-byte backup private key does not derive the active backup public key; Matrix recovery-key derivation is unsupported");
                     return err;
                 },
                 else => return err,
@@ -1763,7 +1763,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  repair export-keys writes a deterministic local recovery bundle to stdout; no Matrix request is sent
         \\  repair import-keys <bundle-json-or-path> restores a bounded local recovery bundle and updates local recovery state
         \\  repair restore-secret-storage --recovery-key-file <path> restores cross-signing state from secret storage when available and may be partial
-        \\  repair restore-room-key-backup --recovery-key-file <path> downloads server-side room-key backup, imports backed-up Megolm sessions, and retries pending room events
+        \\  repair restore-room-key-backup --recovery-key-file <path> downloads server-side room-key backup using a raw 32-byte Matrix backup private key encoded as standard base64 without padding; full Matrix recovery-key derivation is not implemented yet
         \\  repair reset-olm-session and repair rotate-outbound-session are idempotent and may no-op if nothing matches
         \\  unseal ops repair refresh-device-keys [--json]
         \\  unseal ops repair request-room-key [--json]
@@ -3866,12 +3866,14 @@ test "ops bare command prints grouped help" {
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair export-keys writes a deterministic local recovery bundle to stdout; no Matrix request is sent"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair import-keys <bundle-json-or-path> restores a bounded local recovery bundle and updates local recovery state"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair restore-secret-storage --recovery-key-file <path> restores cross-signing state from secret storage when available and may be partial"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair restore-room-key-backup --recovery-key-file <path> downloads server-side room-key backup using a raw 32-byte Matrix backup private key encoded as standard base64 without padding; full Matrix recovery-key derivation is not implemented yet"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "repair reset-olm-session and repair rotate-outbound-session are idempotent and may no-op if nothing matches"));
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "retry-pending-a2d") == null);
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair refresh-device-keys [--json]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair export-keys [--json]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair import-keys <bundle-json-or-path> [--json]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair restore-secret-storage --recovery-key-file <path> [--json]"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops repair restore-room-key-backup --recovery-key-file <path> [--json]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops devices [--json]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout_buf.items, 1, "unseal ops verification-status [--json]"));
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
