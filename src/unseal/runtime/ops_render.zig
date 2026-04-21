@@ -85,6 +85,26 @@ fn renderRecoveryStatusText(writer: anytype, status: ops_models_mod.MatrixRuntim
     }
 }
 
+fn renderMatrixRuntimeRoomKeyBackupStatusText(writer: anytype, status: ops_models_mod.MatrixRuntimeRoomKeyBackupStatus) !void {
+    try writer.print("room_key_backup.enabled\t{}\n", .{status.enabled});
+    try writer.print("room_key_backup.trusted\t{}\n", .{status.trusted});
+    if (status.version) |value| {
+        try writer.print("room_key_backup.version\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("room_key_backup.version\t<none>\n");
+    }
+    if (status.public_key) |value| {
+        try writer.print("room_key_backup.public_key\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("room_key_backup.public_key\t<none>\n");
+    }
+    if (status.last_error) |value| {
+        try writer.print("room_key_backup.last_error\t{s}\n", .{value});
+    } else {
+        try writer.writeAll("room_key_backup.last_error\t<none>\n");
+    }
+}
+
 fn renderToDeviceSummaryText(writer: anytype, row: ops_models_mod.ToDeviceSummary) !void {
     try writer.print("{s}\t", .{row.event_type});
     if (row.inner_type) |value| {
@@ -410,6 +430,7 @@ fn renderRuntimeOperatorStatusText(writer: anytype, status: ops_models_mod.Matri
     } else {
         try writer.writeAll("recovery_status.recovery_reason\t<none>\n");
     }
+    try renderMatrixRuntimeRoomKeyBackupStatusText(writer, status.room_key_backup_status);
     try renderMatrixRuntimeConfidenceText(writer, status.confidence);
     try writer.print("pending_undecryptable_room_events\t{d}\n", .{status.pending_undecryptable_room_events});
     try writer.print("pending_to_device_key_events\t{d}\n", .{status.pending_to_device_key_events});
@@ -486,6 +507,24 @@ fn renderRecoveryStatusJson(writer: anytype, status: ops_models_mod.MatrixRuntim
     try writer.print("{}", .{status.recovery_needed});
     try writer.writeAll(",\"recovery_reason\":");
     try writeJsonOptionalString(writer, status.recovery_reason);
+    try writer.writeByte('}');
+}
+
+fn renderMatrixRuntimeRoomKeyBackupStatusJson(
+    writer: anytype,
+    status: ops_models_mod.MatrixRuntimeRoomKeyBackupStatus,
+) !void {
+    try writer.writeByte('{');
+    try writer.writeAll("\"enabled\":");
+    try writer.print("{}", .{status.enabled});
+    try writer.writeAll(",\"trusted\":");
+    try writer.print("{}", .{status.trusted});
+    try writer.writeAll(",\"version\":");
+    try writeJsonOptionalString(writer, status.version);
+    try writer.writeAll(",\"public_key\":");
+    try writeJsonOptionalString(writer, status.public_key);
+    try writer.writeAll(",\"last_error\":");
+    try writeJsonOptionalString(writer, status.last_error);
     try writer.writeByte('}');
 }
 
@@ -687,6 +726,8 @@ fn renderRuntimeOperatorStatusJson(writer: anytype, status: ops_models_mod.Matri
     try renderVerificationStatusJson(writer, status.verification_status);
     try writer.writeAll(",\"recovery_status\":");
     try renderRecoveryStatusJson(writer, status.recovery_status);
+    try writer.writeAll(",\"room_key_backup_status\":");
+    try renderMatrixRuntimeRoomKeyBackupStatusJson(writer, status.room_key_backup_status);
     try writer.writeAll(",\"confidence\":");
     try renderMatrixRuntimeConfidenceJson(writer, status.confidence);
     try writer.writeAll(",\"pending_undecryptable_room_events\":");
@@ -1011,7 +1052,7 @@ test "renderDeviceSummaries text and json render normalized device rows" {
     try renderDeviceSummaries(text_buf.writer(std.testing.allocator), &.{ device_a, device_b }, .text);
     try std.testing.expectEqualStrings(
         "@alice:hs\tDEV_A\tcurve-a\tsign-a\ttrue\ttrue\n" ++
-        "@alice:hs\tDEV_B\tcurve-b\tsign-b\tfalse\tfalse\n",
+            "@alice:hs\tDEV_B\tcurve-b\tsign-b\tfalse\tfalse\n",
         text_buf.items,
     );
 
@@ -1039,10 +1080,10 @@ test "renderVerificationStatus text and json render local markers" {
     try renderVerificationStatus(text_buf.writer(std.testing.allocator), status, .text);
     try std.testing.expectEqualStrings(
         "current_device_is_cross_signed\ttrue\n" ++
-        "ssss_default_key_present\ttrue\n" ++
-        "recovery_key_path_available\tfalse\n" ++
-        "last_verification_method\trecovery_key\n" ++
-        "last_verified_at_ms\t1234567\n",
+            "ssss_default_key_present\ttrue\n" ++
+            "recovery_key_path_available\tfalse\n" ++
+            "last_verification_method\trecovery_key\n" ++
+            "last_verified_at_ms\t1234567\n",
         text_buf.items,
     );
 
@@ -1086,6 +1127,15 @@ test "renderRuntimeStatus text and json render operator markers" {
     });
     errdefer confidence_status.deinit(std.testing.allocator);
 
+    const room_key_backup_status = try ops_models_mod.buildMatrixRuntimeRoomKeyBackupStatus(std.testing.allocator, .{
+        .version = "7",
+        .public_key = "pub",
+        .trusted = true,
+        .enabled = true,
+        .last_error = null,
+    });
+    errdefer room_key_backup_status.deinit(std.testing.allocator);
+
     const receipt_status = try ops_models_mod.buildMatrixRuntimeReceiptStatus(std.testing.allocator, .{
         .receipt_count = 1,
         .latest_room_id = "!alpha:hs",
@@ -1123,6 +1173,7 @@ test "renderRuntimeStatus text and json render operator markers" {
                 .recovery_needed = false,
                 .recovery_reason = null,
             },
+            .room_key_backup_status = room_key_backup_status,
             .confidence = confidence_status,
             .pending_undecryptable_room_events = 2,
             .pending_to_device_key_events = 1,
@@ -1156,6 +1207,11 @@ test "renderRuntimeStatus text and json render operator markers" {
     try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "runtime_confidence.last_recovery_at_ms\t900\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "runtime_confidence.daemon_start_at_ms\t800\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "runtime_confidence.continuity_generation\t3\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "room_key_backup.enabled\ttrue\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "room_key_backup.trusted\ttrue\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "room_key_backup.version\t7\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "room_key_backup.public_key\tpub\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "room_key_backup.last_error\t<none>\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "pending_undecryptable_room_events\t2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "device_key_refresh_failure.user_id\t@alice:hs\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text_buf.items, "room_key_activity.last_withheld_at_ms\t333\n") != null);
@@ -1171,6 +1227,7 @@ test "renderRuntimeStatus text and json render operator markers" {
     try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"last_recovery_at_ms\":900") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"daemon_start_at_ms\":800") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"continuity_generation\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"room_key_backup_status\":{\"enabled\":true,\"trusted\":true,\"version\":\"7\",\"public_key\":\"pub\",\"last_error\":null}") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"pending_undecryptable_room_events\":2") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"user_id\":\"@alice:hs\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"receipt_status\":{\"receipt_count\":1,\"latest_room_id\":\"!alpha:hs\",\"latest_event_id\":\"$receipt\",\"latest_user_id\":\"@bob:hs\",\"latest_receipt_type\":\"m.read\",\"latest_receipt_ts\":2500}") != null);
@@ -1193,13 +1250,13 @@ test "renderMatrixRecoveryKeyTransferSummary text and json render bounded recove
     try renderMatrixRecoveryKeyTransferSummary(text_buf.writer(std.testing.allocator), summary, .text);
     try std.testing.expectEqualStrings(
         "format_version\t1\n" ++
-        "has_olm_account\ttrue\n" ++
-        "olm_session_count\t2\n" ++
-        "pending_olm_session_count\t1\n" ++
-        "megolm_inbound_count\t3\n" ++
-        "megolm_outbound_count\t4\n" ++
-        "device_key_count\t5\n" ++
-        "trust_payloads_present\ttrue\n",
+            "has_olm_account\ttrue\n" ++
+            "olm_session_count\t2\n" ++
+            "pending_olm_session_count\t1\n" ++
+            "megolm_inbound_count\t3\n" ++
+            "megolm_outbound_count\t4\n" ++
+            "device_key_count\t5\n" ++
+            "trust_payloads_present\ttrue\n",
         text_buf.items,
     );
 
@@ -1330,8 +1387,8 @@ test "renderRoomSummaries text and json render lifecycle state labels" {
     try renderRoomSummaries(text_buf.writer(std.testing.allocator), &.{ joined, invited, left }, .text);
     try std.testing.expectEqualStrings(
         "!join:hs\tjoin\tJoin Room\t<none>\n" ++
-        "!invite:hs\tinvite\t<none>\t<none>\n" ++
-        "!leave:hs\tleave\t<none>\tm.megolm.v1.aes-sha2\n",
+            "!invite:hs\tinvite\t<none>\t<none>\n" ++
+            "!leave:hs\tleave\t<none>\tm.megolm.v1.aes-sha2\n",
         text_buf.items,
     );
 

@@ -470,6 +470,57 @@ pub fn buildMatrixRuntimeRecoveryStatus(
     };
 }
 
+pub const MatrixRuntimeRoomKeyBackupStatus = struct {
+    version: ?[]u8,
+    public_key: ?[]u8,
+    trusted: bool,
+    enabled: bool,
+    last_error: ?[]u8,
+
+    pub fn deinit(self: MatrixRuntimeRoomKeyBackupStatus, allocator: std.mem.Allocator) void {
+        if (self.version) |value| allocator.free(value);
+        if (self.public_key) |value| allocator.free(value);
+        if (self.last_error) |value| allocator.free(value);
+    }
+};
+
+pub const MatrixRuntimeRoomKeyBackupStatusInput = struct {
+    version: ?[]const u8,
+    public_key: ?[]const u8,
+    trusted: bool,
+    enabled: bool,
+    last_error: ?[]const u8,
+};
+
+pub fn buildMatrixRuntimeRoomKeyBackupStatus(
+    allocator: std.mem.Allocator,
+    input: MatrixRuntimeRoomKeyBackupStatusInput,
+) !MatrixRuntimeRoomKeyBackupStatus {
+    const version = if (input.version) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (version) |value| allocator.free(value);
+    const public_key = if (input.public_key) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (public_key) |value| allocator.free(value);
+    const last_error = if (input.last_error) |value| blk: {
+        const copy = try allocator.dupe(u8, value);
+        break :blk copy;
+    } else null;
+    errdefer if (last_error) |value| allocator.free(value);
+
+    return .{
+        .version = version,
+        .public_key = public_key,
+        .trusted = input.trusted,
+        .enabled = input.enabled,
+        .last_error = last_error,
+    };
+}
+
 pub const MatrixRuntimeDeviceKeyRefreshFailureStatus = struct {
     last_failed_at_ms: ?i64,
     user_id: ?[]u8,
@@ -663,6 +714,13 @@ pub fn buildRelationSummary(
 pub const MatrixRuntimeOperatorStatus = struct {
     verification_status: VerificationStatus,
     recovery_status: MatrixRuntimeRecoveryStatus,
+    room_key_backup_status: MatrixRuntimeRoomKeyBackupStatus = .{
+        .version = null,
+        .public_key = null,
+        .trusted = false,
+        .enabled = false,
+        .last_error = null,
+    },
     confidence: MatrixRuntimeConfidenceStatus,
     pending_undecryptable_room_events: u32,
     pending_to_device_key_events: u32,
@@ -673,6 +731,7 @@ pub const MatrixRuntimeOperatorStatus = struct {
     pub fn deinit(self: MatrixRuntimeOperatorStatus, allocator: std.mem.Allocator) void {
         self.verification_status.deinit(allocator);
         self.recovery_status.deinit(allocator);
+        self.room_key_backup_status.deinit(allocator);
         self.confidence.deinit(allocator);
         self.device_key_refresh_failure.deinit(allocator);
         self.room_key_activity.deinit(allocator);

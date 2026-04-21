@@ -43,6 +43,11 @@ const DEVICE_KEY_REFRESH_FAILURE_ERROR_MESSAGE_KEY = "device_key_refresh_failure
 const ROOM_KEY_LAST_IMPORT_AT_MS_KEY = "room_key_last_import_at_ms";
 const ROOM_KEY_LAST_REQUEST_AT_MS_KEY = "room_key_last_request_at_ms";
 const ROOM_KEY_LAST_WITHHELD_AT_MS_KEY = "room_key_last_withheld_at_ms";
+const ROOM_KEY_BACKUP_VERSION_KEY = "room_key_backup_version";
+const ROOM_KEY_BACKUP_PUBLIC_KEY_KEY = "room_key_backup_public_key";
+const ROOM_KEY_BACKUP_TRUSTED_KEY = "room_key_backup_trusted";
+const ROOM_KEY_BACKUP_ENABLED_KEY = "room_key_backup_enabled";
+const ROOM_KEY_BACKUP_LAST_ERROR_KEY = "room_key_backup_last_error";
 const ROOM_KEY_REPAIR_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const ROOM_KEY_REPAIR_REQUEST_RETRY_MS: i64 = 15 * 60 * 1000;
 const TO_DEVICE_REPLAY_KEY_CONTEXT = "nullclaw.matrix.to_device_replay_key.v1";
@@ -67,6 +72,15 @@ fn normalizeRoomLifecycleState(lifecycle_state: []const u8) []const u8 {
     if (std.mem.eql(u8, lifecycle_state, ROOM_LIFECYCLE_INVITE)) return ROOM_LIFECYCLE_INVITE;
     if (std.mem.eql(u8, lifecycle_state, ROOM_LIFECYCLE_LEAVE)) return ROOM_LIFECYCLE_LEAVE;
     return ROOM_LIFECYCLE_UNKNOWN;
+}
+
+fn parseSyncStateBoolText(value: []const u8) !bool {
+    if (std.mem.eql(u8, value, "1")) return true;
+    if (std.mem.eql(u8, value, "0")) return false;
+    if (std.ascii.eqlIgnoreCase(value, "true") or std.ascii.eqlIgnoreCase(value, "yes") or std.ascii.eqlIgnoreCase(value, "on")) return true;
+    if (std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "no") or std.ascii.eqlIgnoreCase(value, "off")) return false;
+    const parsed = std.fmt.parseInt(i64, value, 10) catch return error.InvalidSyncStateValue;
+    return parsed != 0;
 }
 
 // Row result types — all fields are owned by the caller; call deinit(allocator).
@@ -185,6 +199,27 @@ pub const RoomKeyActivityMarkers = struct {
     last_import_at_ms: ?i64,
     last_request_at_ms: ?i64,
     last_withheld_at_ms: ?i64,
+};
+// Loaded string fields are owned by the caller; call deinit(allocator).
+pub const RoomKeyBackupStatus = struct {
+    version: ?[]u8,
+    public_key: ?[]u8,
+    trusted: bool,
+    enabled: bool,
+    last_error: ?[]u8,
+
+    pub fn deinit(self: RoomKeyBackupStatus, allocator: std.mem.Allocator) void {
+        if (self.version) |value| allocator.free(value);
+        if (self.public_key) |value| allocator.free(value);
+        if (self.last_error) |value| allocator.free(value);
+    }
+};
+pub const RoomKeyBackupStatusInput = struct {
+    version: ?[]const u8,
+    public_key: ?[]const u8,
+    trusted: bool,
+    enabled: bool,
+    last_error: ?[]const u8,
 };
 const RecoveryKeyOlmAccountJson = struct {
     pickle: []const u8,
@@ -794,6 +829,13 @@ pub const MatrixStore = struct {
             \\);
             \\CREATE INDEX IF NOT EXISTS idx_room_key_repairs_state_staged ON room_key_repairs (repair_state, staged_at_ms);
             \\CREATE INDEX IF NOT EXISTS idx_room_key_repairs_session ON room_key_repairs (sender_key, session_id, repair_state);
+            \\CREATE TABLE IF NOT EXISTS room_key_backup_uploads (
+            \\  room_id TEXT NOT NULL,
+            \\  session_id TEXT NOT NULL,
+            \\  version TEXT NOT NULL,
+            \\  uploaded_at_ms INTEGER NOT NULL,
+            \\  PRIMARY KEY (room_id, session_id, version)
+            \\);
             \\-- to_device_events is a sync-batch-scoped dispatch journal for replay suppression.
             \\CREATE TABLE IF NOT EXISTS to_device_events (
             \\  id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1099,6 +1141,13 @@ pub const MatrixStore = struct {
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_ROW) return null;
         return c.sqlite3_column_int64(stmt, 0);
+    }
+
+    fn getSyncStateBool(self: *MatrixStore, allocator: std.mem.Allocator, key: []const u8) !?bool {
+        const value = try self.getSyncStateText(allocator, key);
+        if (value == null) return null;
+        defer allocator.free(value.?);
+        return try parseSyncStateBoolText(value.?);
     }
 
     fn deleteSyncStateKey(self: *MatrixStore, key: []const u8) !void {
@@ -2789,6 +2838,23 @@ pub const MatrixStore = struct {
         };
     }
 
+    pub fn loadRoomKeyBackupStatus(self: *MatrixStore, allocator: std.mem.Allocator) !RoomKeyBackupStatus {
+        const version = try self.getSyncStateText(allocator, ROOM_KEY_BACKUP_VERSION_KEY);
+        errdefer if (version) |value| allocator.free(value);
+        const public_key = try self.getSyncStateText(allocator, ROOM_KEY_BACKUP_PUBLIC_KEY_KEY);
+        errdefer if (public_key) |value| allocator.free(value);
+        const last_error = try self.getSyncStateText(allocator, ROOM_KEY_BACKUP_LAST_ERROR_KEY);
+        errdefer if (last_error) |value| allocator.free(value);
+
+        return .{
+            .version = version,
+            .public_key = public_key,
+            .trusted = (try self.getSyncStateBool(allocator, ROOM_KEY_BACKUP_TRUSTED_KEY)) orelse false,
+            .enabled = (try self.getSyncStateBool(allocator, ROOM_KEY_BACKUP_ENABLED_KEY)) orelse false,
+            .last_error = last_error,
+        };
+    }
+
     pub fn countPendingUndecryptableRoomEvents(self: *MatrixStore) !u32 {
         const sql = "SELECT COUNT(*) FROM room_events WHERE event_type = 'm.room.encrypted' AND decrypted_json IS NULL";
         return try self.queryCount(sql);
@@ -2857,6 +2923,91 @@ pub const MatrixStore = struct {
 
     pub fn recordRoomKeyWithheld(self: *MatrixStore) !void {
         try self.setSyncStateInt(ROOM_KEY_LAST_WITHHELD_AT_MS_KEY, std.time.milliTimestamp());
+    }
+
+    pub fn recordRoomKeyBackupStatus(self: *MatrixStore, status: RoomKeyBackupStatusInput) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        if (status.version) |value| {
+            try self.setSyncStateText(ROOM_KEY_BACKUP_VERSION_KEY, value);
+        } else {
+            try self.deleteSyncStateKey(ROOM_KEY_BACKUP_VERSION_KEY);
+        }
+        if (status.public_key) |value| {
+            try self.setSyncStateText(ROOM_KEY_BACKUP_PUBLIC_KEY_KEY, value);
+        } else {
+            try self.deleteSyncStateKey(ROOM_KEY_BACKUP_PUBLIC_KEY_KEY);
+        }
+        try self.setSyncStateInt(ROOM_KEY_BACKUP_TRUSTED_KEY, if (status.trusted) 1 else 0);
+        try self.setSyncStateInt(ROOM_KEY_BACKUP_ENABLED_KEY, if (status.enabled) 1 else 0);
+        if (status.last_error) |value| {
+            try self.setSyncStateText(ROOM_KEY_BACKUP_LAST_ERROR_KEY, value);
+        } else {
+            try self.deleteSyncStateKey(ROOM_KEY_BACKUP_LAST_ERROR_KEY);
+        }
+
+        try execSql(self.db, "COMMIT");
+        committed = true;
+    }
+
+    pub fn recordRoomKeyBackupUpload(
+        self: *MatrixStore,
+        room_id: []const u8,
+        session_id: []const u8,
+        version: []const u8,
+    ) !void {
+        try execSql(self.db, "BEGIN IMMEDIATE");
+        var committed = false;
+        errdefer {
+            if (!committed) {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+            }
+        }
+
+        const sql =
+            "INSERT OR REPLACE INTO room_key_backup_uploads " ++
+            "(room_id, session_id, version, uploaded_at_ms) VALUES (?1, ?2, ?3, ?4)";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, room_id);
+        try bindText(stmt, 2, session_id);
+        try bindText(stmt, 3, version);
+        try bindInt64(stmt, 4, std.time.milliTimestamp());
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_DONE) return error.StepFailed;
+
+        try execSql(self.db, "COMMIT");
+        committed = true;
+    }
+
+    pub fn hasRoomKeyBackupUpload(
+        self: *MatrixStore,
+        room_id: []const u8,
+        session_id: []const u8,
+        version: []const u8,
+    ) !bool {
+        const sql =
+            "SELECT 1 FROM room_key_backup_uploads " ++
+            "WHERE room_id = ?1 AND session_id = ?2 AND version = ?3 LIMIT 1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null);
+        if (rc != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, room_id);
+        try bindText(stmt, 2, session_id);
+        try bindText(stmt, 3, version);
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc == c.SQLITE_ROW) return true;
+        if (step_rc == c.SQLITE_DONE) return false;
+        return error.StepFailed;
     }
 
     pub fn recordVerificationSuccess(
@@ -4729,6 +4880,41 @@ test "MatrixStore: runtime operator markers round-trip and counts reflect local 
     // Regression: pending_to_device_key_events must stay a backlog signal, not a historical total.
     try std.testing.expectEqual(@as(u32, 1), try store.countPendingUndecryptableRoomEvents());
     try std.testing.expectEqual(@as(u32, 1), try store.countToDeviceKeyMaterialEvents());
+}
+
+test "MatrixStore: room key backup status persists across reopen" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
+    defer std.testing.allocator.free(db_path);
+
+    {
+        var store = try MatrixStore.open(std.testing.allocator, db_path);
+        defer store.close();
+
+        try store.recordRoomKeyBackupStatus(.{
+            .version = "7",
+            .public_key = "pub",
+            .trusted = true,
+            .enabled = true,
+            .last_error = null,
+        });
+        try store.recordRoomKeyBackupUpload("!room:hs", "SID1", "7");
+    }
+
+    var reopened = try MatrixStore.open(std.testing.allocator, db_path);
+    defer reopened.close();
+
+    const status = try reopened.loadRoomKeyBackupStatus(std.testing.allocator);
+    defer status.deinit(std.testing.allocator);
+    try std.testing.expect(status.trusted);
+    try std.testing.expect(status.enabled);
+    try std.testing.expectEqualStrings("7", status.version.?);
+    try std.testing.expectEqualStrings("pub", status.public_key.?);
+    try std.testing.expect(status.last_error == null);
+    try std.testing.expect(try reopened.hasRoomKeyBackupUpload("!room:hs", "SID1", "7"));
 }
 
 test "MatrixStore: prunes stale room key repair rows when recording candidates" {

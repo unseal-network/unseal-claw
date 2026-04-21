@@ -595,6 +595,9 @@ pub inline fn readRuntimeOperatorStatus(
     const device_key_refresh_failure_markers = try store.loadDeviceKeyRefreshFailure(allocator);
     defer device_key_refresh_failure_markers.deinit(allocator);
 
+    const room_key_backup_status_markers = try store.loadRoomKeyBackupStatus(allocator);
+    defer room_key_backup_status_markers.deinit(allocator);
+
     const room_key_activity_markers = try store.loadRoomKeyActivityMarkers();
     const pending_undecryptable_room_events = try store.countPendingUndecryptableRoomEvents();
     const pending_to_device_key_events = try store.countToDeviceKeyMaterialEvents();
@@ -618,6 +621,14 @@ pub inline fn readRuntimeOperatorStatus(
         .recovery_reason = recovery_mode_markers.recovery_reason,
     });
     errdefer recovery_status.deinit(allocator);
+    const room_key_backup_status = try ops_models_mod.buildMatrixRuntimeRoomKeyBackupStatus(allocator, .{
+        .version = room_key_backup_status_markers.version,
+        .public_key = room_key_backup_status_markers.public_key,
+        .trusted = room_key_backup_status_markers.trusted,
+        .enabled = room_key_backup_status_markers.enabled,
+        .last_error = room_key_backup_status_markers.last_error,
+    });
+    errdefer room_key_backup_status.deinit(allocator);
     const device_key_refresh_failure = try ops_models_mod.buildMatrixRuntimeDeviceKeyRefreshFailureStatus(allocator, .{
         .last_failed_at_ms = device_key_refresh_failure_markers.last_failed_at_ms,
         .user_id = device_key_refresh_failure_markers.user_id,
@@ -638,6 +649,7 @@ pub inline fn readRuntimeOperatorStatus(
     return .{
         .verification_status = verification_status,
         .recovery_status = recovery_status,
+        .room_key_backup_status = room_key_backup_status,
         .confidence = confidence,
         .pending_undecryptable_room_events = pending_undecryptable_room_events,
         .pending_to_device_key_events = pending_to_device_key_events,
@@ -757,6 +769,13 @@ const FakeRuntimeStore = struct {
         .error_name = null,
         .error_message = null,
     },
+    room_key_backup_status: store_mod.RoomKeyBackupStatus = .{
+        .version = null,
+        .public_key = null,
+        .trusted = false,
+        .enabled = false,
+        .last_error = null,
+    },
     room_key_activity: store_mod.RoomKeyActivityMarkers = .{
         .last_import_at_ms = null,
         .last_request_at_ms = null,
@@ -798,6 +817,7 @@ const FakeRuntimeStore = struct {
         self.verification_markers.deinit(self.allocator);
         self.recovery_mode_markers.deinit(self.allocator);
         self.device_key_refresh_failure.deinit(self.allocator);
+        self.room_key_backup_status.deinit(self.allocator);
         self.runtime_confidence.deinit(self.allocator);
         if (self.sync_token) |value| self.allocator.free(value);
         self.health.deinit(self.allocator);
@@ -1199,6 +1219,16 @@ const FakeRuntimeStore = struct {
             .user_id = if (self.device_key_refresh_failure.user_id) |value| try allocator.dupe(u8, value) else null,
             .error_name = if (self.device_key_refresh_failure.error_name) |value| try allocator.dupe(u8, value) else null,
             .error_message = if (self.device_key_refresh_failure.error_message) |value| try allocator.dupe(u8, value) else null,
+        };
+    }
+
+    fn loadRoomKeyBackupStatus(self: *FakeRuntimeStore, allocator: std.mem.Allocator) !store_mod.RoomKeyBackupStatus {
+        return .{
+            .version = if (self.room_key_backup_status.version) |value| try allocator.dupe(u8, value) else null,
+            .public_key = if (self.room_key_backup_status.public_key) |value| try allocator.dupe(u8, value) else null,
+            .trusted = self.room_key_backup_status.trusted,
+            .enabled = self.room_key_backup_status.enabled,
+            .last_error = if (self.room_key_backup_status.last_error) |value| try allocator.dupe(u8, value) else null,
         };
     }
 
@@ -1816,6 +1846,13 @@ test "Matrix read runtime helpers return consolidated runtime status" {
             .error_name = try allocator.dupe(u8, "TestRefreshFailure"),
             .error_message = try allocator.dupe(u8, "refreshDeviceKeysForUser failed"),
         },
+        .room_key_backup_status = .{
+            .version = try allocator.dupe(u8, "7"),
+            .public_key = try allocator.dupe(u8, "pub"),
+            .trusted = true,
+            .enabled = true,
+            .last_error = null,
+        },
         .room_key_activity = .{
             .last_import_at_ms = 4_000,
             .last_request_at_ms = 5_000,
@@ -1906,6 +1943,11 @@ test "Matrix read runtime helpers return consolidated runtime status" {
     try std.testing.expectEqual(@as(i64, 7), status.operator_status.confidence.continuity_generation.?);
     try std.testing.expect(!status.operator_status.recovery_status.recovery_needed);
     try std.testing.expect(status.operator_status.recovery_status.recovery_reason == null);
+    try std.testing.expect(status.operator_status.room_key_backup_status.enabled);
+    try std.testing.expect(status.operator_status.room_key_backup_status.trusted);
+    try std.testing.expectEqualStrings("7", status.operator_status.room_key_backup_status.version.?);
+    try std.testing.expectEqualStrings("pub", status.operator_status.room_key_backup_status.public_key.?);
+    try std.testing.expect(status.operator_status.room_key_backup_status.last_error == null);
     try std.testing.expectEqual(@as(i64, 3_000), status.operator_status.device_key_refresh_failure.last_failed_at_ms.?);
     try std.testing.expectEqualStrings("@bob:example.com", status.operator_status.device_key_refresh_failure.user_id.?);
     try std.testing.expectEqual(@as(i64, 4_000), status.operator_status.room_key_activity.last_import_at_ms.?);
