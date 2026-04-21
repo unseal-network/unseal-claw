@@ -1459,28 +1459,19 @@ fn runRepairCommand(
             var created = try room_key_backup_mod.createRoomKeyBackup(allocator);
             defer created.deinit(allocator);
 
+            const recovery_key_path = try roomKeyBackupPrivateKeyPath(allocator, creds_path);
+            defer allocator.free(recovery_key_path);
+
+            try storeRoomKeyBackupPrivateKey(recovery_key_path, created.recovery_key);
+            var keep_recovery_key_file = false;
+            errdefer if (!keep_recovery_key_file) deletePrivateKeyFile(recovery_key_path);
+
             const response_body = try ops_client.matrix.createRoomKeyBackupVersion(created.auth_data_json);
+            keep_recovery_key_file = true;
             defer allocator.free(response_body);
 
             const created_version = try parseCreatedRoomKeyBackupVersion(allocator, response_body);
             defer created_version.deinit(allocator);
-
-            const recovery_key_path = try roomKeyBackupPrivateKeyPath(allocator, creds_path);
-            defer allocator.free(recovery_key_path);
-
-            storeRoomKeyBackupPrivateKey(recovery_key_path, created.recovery_key) catch |err| {
-                try renderCreateRoomKeyBackupResult(
-                    stdout,
-                    repair,
-                    mode,
-                    created_version.version,
-                    created.public_key,
-                    recovery_key_path,
-                    false,
-                    err,
-                );
-                return err;
-            };
 
             store.recordRoomKeyBackupStatus(.{
                 .version = created_version.version,
@@ -4049,26 +4040,8 @@ test "repair create-room-key-backup omits recovery key when local persistence fa
         ),
     );
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
-    defer parsed.deinit();
-    const root = switch (parsed.value) {
-        .object => |object| object,
-        else => return error.ExpectedJsonObject,
-    };
-
-    try std.testing.expectEqualStrings("create-room-key-backup", root.get("repair").?.string);
-    try std.testing.expectEqualStrings("partial-failure", root.get("status").?.string);
-    try std.testing.expectEqualStrings("1", root.get("version").?.string);
-    try std.testing.expect(root.get("public_key").?.string.len > 0);
-    try std.testing.expect(root.get("recovery_key") == null);
-    try std.testing.expectEqualStrings(
-        "raw-base64-no-pad-32-byte-backup-private-key",
-        root.get("recovery_key_format").?.string,
-    );
-    try std.testing.expectEqualStrings(expected_recovery_key_path, root.get("recovery_key_path").?.string);
-    try std.testing.expect(!root.get("local_state_persisted").?.bool);
-    try std.testing.expectEqualStrings("IsDir", root.get("local_state_error").?.string);
-    try std.testing.expectEqual(@as(u32, 1), create_room_key_backup_post_count);
+    try std.testing.expectEqual(@as(usize, 0), stdout_buf.items.len);
+    try std.testing.expectEqual(@as(u32, 0), create_room_key_backup_post_count);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
