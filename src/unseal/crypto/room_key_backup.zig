@@ -40,7 +40,6 @@ pub const BackupVersion = struct {
 
 pub const BackupSessionInput = struct {
     backup_public_key: []const u8,
-    backup_private_key: [32]u8,
     room_id: []const u8,
     session_id: []const u8,
     session_key: []const u8,
@@ -116,7 +115,7 @@ pub fn parseBackupVersion(allocator: std.mem.Allocator, json: []const u8, truste
     };
 }
 
-pub fn buildPlainSessionDataJson(allocator: std.mem.Allocator, input: BackupSessionInput) ![]u8 {
+fn buildPlainSessionDataJson(allocator: std.mem.Allocator, input: BackupSessionInput) ![]u8 {
     const SenderClaimedKeys = struct {
         ed25519: []const u8,
     };
@@ -202,7 +201,8 @@ fn aesCbcEncrypt(allocator: std.mem.Allocator, key: [32]u8, iv: [16]u8, plain: [
     var previous = iv;
     var offset: usize = 0;
     while (offset < padded.len) : (offset += AES_BLOCK) {
-        var block: [AES_BLOCK]u8 = padded[offset .. offset + AES_BLOCK].*;
+        var block: [AES_BLOCK]u8 = undefined;
+        @memcpy(block[0..], padded[offset .. offset + AES_BLOCK]);
         for (&block, 0..) |*byte, i| {
             byte.* ^= previous[i];
         }
@@ -228,7 +228,8 @@ fn aesCbcDecrypt(allocator: std.mem.Allocator, key: [32]u8, iv: [16]u8, cipherte
     var previous = iv;
     var offset: usize = 0;
     while (offset < buf.len) : (offset += AES_BLOCK) {
-        const ciphertext_block: [AES_BLOCK]u8 = buf[offset .. offset + AES_BLOCK].*;
+        var ciphertext_block: [AES_BLOCK]u8 = undefined;
+        @memcpy(ciphertext_block[0..], buf[offset .. offset + AES_BLOCK]);
 
         var plain_block: [AES_BLOCK]u8 = undefined;
         dec.decrypt(&plain_block, &ciphertext_block);
@@ -437,12 +438,8 @@ test "RoomKeyBackup rejects unsupported backup algorithm" {
 }
 
 fn buildTestBackupInput(backup_public_key: []const u8) BackupSessionInput {
-    var private_key: [32]u8 = undefined;
-    @memset(&private_key, 0);
-
     return .{
         .backup_public_key = backup_public_key,
-        .backup_private_key = private_key,
         .room_id = "!room:example.com",
         .session_id = "session-id",
         .session_key = "SESSION_SECRET",
@@ -452,6 +449,62 @@ fn buildTestBackupInput(backup_public_key: []const u8) BackupSessionInput {
         .is_verified = true,
         .forwarded_count = 3,
     };
+}
+
+const TamperField = enum {
+    ciphertext,
+    mac,
+};
+
+fn flipBase64Char(bytes: []u8) void {
+    bytes[0] = if (bytes[0] == 'A') 'B' else 'A';
+}
+
+fn tamperSessionDataField(
+    allocator: std.mem.Allocator,
+    payload_json: []const u8,
+    field: TamperField,
+) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload_json, .{});
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    const session_data = root.get("session_data").?.object;
+    const ephemeral = session_data.get("ephemeral").?.string;
+    const ciphertext = session_data.get("ciphertext").?.string;
+    const mac = session_data.get("mac").?.string;
+
+    const tampered_ciphertext = try allocator.dupe(u8, ciphertext);
+    defer allocator.free(tampered_ciphertext);
+    const tampered_mac = try allocator.dupe(u8, mac);
+    defer allocator.free(tampered_mac);
+
+    switch (field) {
+        .ciphertext => flipBase64Char(tampered_ciphertext),
+        .mac => flipBase64Char(tampered_mac),
+    }
+
+    const Payload = struct {
+        first_message_index: i64,
+        forwarded_count: i64,
+        is_verified: bool,
+        session_data: struct {
+            ephemeral: []const u8,
+            ciphertext: []const u8,
+            mac: []const u8,
+        },
+    };
+
+    return std.json.Stringify.valueAlloc(allocator, Payload{
+        .first_message_index = root.get("first_message_index").?.integer,
+        .forwarded_count = root.get("forwarded_count").?.integer,
+        .is_verified = root.get("is_verified").?.bool,
+        .session_data = .{
+            .ephemeral = ephemeral,
+            .ciphertext = tampered_ciphertext,
+            .mac = tampered_mac,
+        },
+    }, .{});
 }
 
 test "RoomKeyBackup upload payload encrypts session data" {
@@ -518,4 +571,93 @@ test "RoomKeyBackup decrypt rejects wrong backup private key" {
         RoomKeyBackupError.InvalidBackupMac,
         decryptKeyBackupDataJson(allocator, wrong_private_key, payload),
     );
+}
+
+test "RoomKeyBackup decrypt rejects tampered ciphertext and mac" {
+    const allocator = std.testing.allocator;
+    const private_key = [_]u8{9} ** 32;
+    const public_key = try deriveBackupPublicKeyBase64(allocator, private_key);
+    defer allocator.free(public_key);
+
+    setTestEphemeralSeedForBackup([_]u8{4} ** 32);
+    defer setTestEphemeralSeedForBackup(null);
+
+    const payload = try buildKeyBackupDataJson(allocator, buildTestBackupInput(public_key));
+    defer allocator.free(payload);
+
+    const tampered_ciphertext = try tamperSessionDataField(allocator, payload, .ciphertext);
+    defer allocator.free(tampered_ciphertext);
+    try std.testing.expectError(
+        RoomKeyBackupError.InvalidBackupMac,
+        decryptKeyBackupDataJson(allocator, private_key, tampered_ciphertext),
+    );
+
+    const tampered_mac = try tamperSessionDataField(allocator, payload, .mac);
+    defer allocator.free(tampered_mac);
+    try std.testing.expectError(
+        RoomKeyBackupError.InvalidBackupMac,
+        decryptKeyBackupDataJson(allocator, private_key, tampered_mac),
+    );
+}
+
+test "RoomKeyBackup decrypt rejects malformed and invalid payload shapes" {
+    const allocator = std.testing.allocator;
+    const private_key = [_]u8{9} ** 32;
+
+    try std.testing.expectError(
+        error.SyntaxError,
+        decryptKeyBackupDataJson(allocator, private_key, "not-json"),
+    );
+    try std.testing.expectError(
+        RoomKeyBackupError.InvalidBackupPayload,
+        decryptKeyBackupDataJson(allocator, private_key, "[]"),
+    );
+    try std.testing.expectError(
+        RoomKeyBackupError.InvalidBackupPayload,
+        decryptKeyBackupDataJson(allocator, private_key, "{}"),
+    );
+    try std.testing.expectError(
+        RoomKeyBackupError.InvalidBackupPayload,
+        decryptKeyBackupDataJson(allocator, private_key, "{\"session_data\":42}"),
+    );
+    try std.testing.expectError(
+        RoomKeyBackupError.InvalidBackupPayload,
+        decryptKeyBackupDataJson(allocator, private_key, "{\"session_data\":{\"ephemeral\":42,\"ciphertext\":\"AA\",\"mac\":\"AA\"}}"),
+    );
+    try std.testing.expectError(
+        RoomKeyBackupError.InvalidBackupPayload,
+        decryptKeyBackupDataJson(allocator, private_key, "{\"session_data\":{\"ephemeral\":\"AA\",\"ciphertext\":\"AA\"}}"),
+    );
+}
+
+test "RoomKeyBackup pkcs7 padding handles empty and block boundary input" {
+    const allocator = std.testing.allocator;
+
+    const empty_padded = try pkcs7Pad(allocator, "", AES_BLOCK);
+    defer allocator.free(empty_padded);
+    try std.testing.expectEqual(@as(usize, AES_BLOCK), empty_padded.len);
+    for (empty_padded) |byte| {
+        try std.testing.expectEqual(@as(u8, AES_BLOCK), byte);
+    }
+
+    const boundary_padded = try pkcs7Pad(allocator, "1234567890123456", AES_BLOCK);
+    defer allocator.free(boundary_padded);
+    try std.testing.expectEqual(@as(usize, AES_BLOCK * 2), boundary_padded.len);
+    try std.testing.expectEqualStrings("1234567890123456", boundary_padded[0..AES_BLOCK]);
+    for (boundary_padded[AES_BLOCK..]) |byte| {
+        try std.testing.expectEqual(@as(u8, AES_BLOCK), byte);
+    }
+}
+
+test "RoomKeyBackup pkcs7 unpad rejects invalid padding" {
+    var invalid_zero = [_]u8{0} ** AES_BLOCK;
+    try std.testing.expectError(RoomKeyBackupError.InvalidBackupPadding, pkcs7Unpad(&invalid_zero, AES_BLOCK));
+
+    var invalid_value = [_]u8{1} ** AES_BLOCK;
+    invalid_value[AES_BLOCK - 1] = AES_BLOCK + 1;
+    try std.testing.expectError(RoomKeyBackupError.InvalidBackupPadding, pkcs7Unpad(&invalid_value, AES_BLOCK));
+
+    var invalid_mismatch = [_]u8{1} ** AES_BLOCK;
+    invalid_mismatch[AES_BLOCK - 1] = 2;
+    try std.testing.expectError(RoomKeyBackupError.InvalidBackupPadding, pkcs7Unpad(&invalid_mismatch, AES_BLOCK));
 }
