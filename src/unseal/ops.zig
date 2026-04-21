@@ -12,11 +12,14 @@ const c = @cImport({
 
 const api_unseal_mod = @import("matrix/api_unseal.zig");
 const client_mod = @import("matrix/client.zig");
+const matrix_daemon_mod = @import("matrix/daemon.zig");
 const events_mod = @import("matrix/events.zig");
 const store_mod = @import("matrix/store.zig");
 const device_verification_mod = @import("crypto/device_verification.zig");
 const key_manager_mod = @import("crypto/key_manager.zig");
+const megolm_mod = @import("crypto/megolm.zig");
 const olm_mod = @import("crypto/olm.zig");
+const room_key_backup_mod = @import("crypto/room_key_backup.zig");
 const ops_models_mod = @import("runtime/ops_models.zig");
 const runtime_read_mod = @import("runtime/read.zig");
 const ops_render_mod = @import("runtime/ops_render.zig");
@@ -78,6 +81,9 @@ pub const RepairCommand = union(enum) {
         source: []const u8,
     },
     restore_secret_storage: struct {
+        recovery_key_file: []const u8,
+    },
+    restore_room_key_backup: struct {
         recovery_key_file: []const u8,
     },
     reset_olm_session: struct {
@@ -178,6 +184,27 @@ pub fn parseCli(allocator: std.mem.Allocator, args: []const []const u8) !ParsedC
 
             if (recovery_key_file == null) return error.InvalidArguments;
             return .{ .command = .{ .repair = .{ .restore_secret_storage = .{ .recovery_key_file = recovery_key_file.? } } }, .output_mode = parsed.output_mode };
+        }
+        if (std.mem.eql(u8, repair_cmd, "restore-room-key-backup")) {
+            const parsed = parseOutputModeArgs(args[2..]);
+            var recovery_key_file: ?[]const u8 = null;
+            var i: usize = 0;
+            while (i < parsed.args.len) {
+                const flag = parsed.args[i];
+                i += 1;
+
+                if (std.mem.eql(u8, flag, "--recovery-key-file")) {
+                    if (recovery_key_file != null or i >= parsed.args.len) return error.InvalidArguments;
+                    recovery_key_file = parsed.args[i];
+                    i += 1;
+                    continue;
+                }
+
+                return error.InvalidArguments;
+            }
+
+            if (recovery_key_file == null) return error.InvalidArguments;
+            return .{ .command = .{ .repair = .{ .restore_room_key_backup = .{ .recovery_key_file = recovery_key_file.? } } }, .output_mode = parsed.output_mode };
         }
         if (std.mem.eql(u8, repair_cmd, "reset-olm-session")) {
             const parsed = parseOutputModeArgs(args[2..]);
@@ -669,6 +696,7 @@ fn repairCommandName(repair: RepairCommand) []const u8 {
         .export_keys => "export-keys",
         .import_keys => "import-keys",
         .restore_secret_storage => "restore-secret-storage",
+        .restore_room_key_backup => "restore-room-key-backup",
         .reset_olm_session => "reset-olm-session",
         .rotate_outbound_session => "rotate-outbound-session",
     };
@@ -1064,6 +1092,46 @@ fn renderSecretStorageRestoreResult(
     }
 }
 
+const RoomKeyBackupRestoreResult = struct {
+    downloaded_sessions: u32,
+    imported_sessions: u32,
+    repaired_events: u32,
+};
+
+fn renderRoomKeyBackupRestoreResult(
+    stdout: anytype,
+    repair: RepairCommand,
+    mode: ops_render_mod.OutputMode,
+    result: RoomKeyBackupRestoreResult,
+) !void {
+    switch (mode) {
+        .text => try stdout.print(
+            "repair\t{s}\tok\tdownloaded_sessions={d}\timported_sessions={d}\trepaired_events={d}\n",
+            .{
+                repairCommandName(repair),
+                result.downloaded_sessions,
+                result.imported_sessions,
+                result.repaired_events,
+            },
+        ),
+        .json => {
+            try stdout.writeByte('{');
+            try stdout.writeAll("\"repair\":");
+            try writeJsonString(stdout, repairCommandName(repair));
+            try stdout.writeAll(",\"status\":");
+            try writeJsonString(stdout, "ok");
+            try stdout.writeAll(",\"downloaded_sessions\":");
+            try stdout.print("{d}", .{result.downloaded_sessions});
+            try stdout.writeAll(",\"imported_sessions\":");
+            try stdout.print("{d}", .{result.imported_sessions});
+            try stdout.writeAll(",\"repaired_events\":");
+            try stdout.print("{d}", .{result.repaired_events});
+            try stdout.writeByte('}');
+            try stdout.writeByte('\n');
+        },
+    }
+}
+
 fn repairArgsWantJson(args: []const []const u8) bool {
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--json")) return true;
@@ -1089,6 +1157,72 @@ fn findDeviceIdByIdentityKey(
         }
     }
     return null;
+}
+
+fn restoreRoomKeyBackup(
+    allocator: std.mem.Allocator,
+    store: *store_mod.MatrixStore,
+    matrix: *client_mod.MatrixClient,
+    key_manager: *key_manager_mod.KeyManager,
+    backup_private_key: [32]u8,
+) !RoomKeyBackupRestoreResult {
+    const version_body = try matrix.getRoomKeyBackupVersion();
+    defer allocator.free(version_body);
+
+    const backup_version = try room_key_backup_mod.parseBackupVersion(allocator, version_body, false);
+    defer backup_version.deinit(allocator);
+
+    const derived_public_key = try room_key_backup_mod.deriveBackupPublicKeyBase64(allocator, backup_private_key);
+    defer allocator.free(derived_public_key);
+    if (!std.mem.eql(u8, backup_version.public_key, derived_public_key)) {
+        return error.InvalidRecoveryKeyInput;
+    }
+
+    const keys_body = try matrix.getRoomKeyBackupKeys(backup_version.version);
+    defer allocator.free(keys_body);
+
+    const restored_sessions = try room_key_backup_mod.parseRoomKeyBackupKeysJson(allocator, backup_private_key, keys_body);
+    defer {
+        for (restored_sessions) |session| session.deinit(allocator);
+        allocator.free(restored_sessions);
+    }
+
+    var result = RoomKeyBackupRestoreResult{
+        .downloaded_sessions = @intCast(restored_sessions.len),
+        .imported_sessions = 0,
+        .repaired_events = 0,
+    };
+
+    const pickle_key = key_manager.derivePickleKey();
+    for (restored_sessions) |restored| {
+        const inbound = try megolm_mod.MegolmInboundSession.initFromKey(allocator, restored.session_key);
+        defer inbound.deinit(allocator);
+
+        const pickled = try inbound.pickle(allocator, &pickle_key);
+        defer allocator.free(pickled);
+
+        try store.saveMegolmInbound(
+            restored.session_id,
+            restored.room_id,
+            restored.sender_key,
+            restored.sender_signing_key,
+            pickled,
+            restored.first_message_index,
+            false,
+        );
+        result.imported_sessions += 1;
+        result.repaired_events += try matrix_daemon_mod.retryPendingRoomEventDecryptions(
+            key_manager_mod.KeyManager,
+            allocator,
+            store,
+            key_manager,
+            restored.sender_key,
+            restored.session_id,
+        );
+    }
+
+    if (result.imported_sessions > 0) try store.recordRoomKeyImport();
+    return result;
 }
 
 fn renderRepairParseErrorJson(
@@ -1206,6 +1340,45 @@ fn runRepairCommand(
             defer result.deinit(allocator);
 
             try renderSecretStorageRestoreResult(stdout, repair, mode, result);
+        },
+        .restore_room_key_backup => |restore_backup| {
+            var ops_client = try loadOpsClient(allocator, creds_path);
+            defer ops_client.deinit(allocator);
+            var store = try openStoreForCredentials(allocator, creds_path);
+            defer store.close();
+            var backup_private_key = loadBackupPrivateKeyFile(allocator, restore_backup.recovery_key_file) catch |err| switch (err) {
+                error.InvalidRecoveryKeyInput => {
+                    try renderRepairInvalidInput(stdout, stderr, repair, mode, "recovery key file must contain a raw 32-byte backup private key encoded as base64 without padding");
+                    return err;
+                },
+                else => return err,
+            };
+            defer @memset(backup_private_key[0..], 0);
+
+            var key_manager = try key_manager_mod.KeyManager.init(
+                allocator,
+                &store,
+                &ops_client.matrix,
+                ops_client.creds.device_id,
+                extractServerName(ops_client.creds.user_id),
+            );
+            defer key_manager.deinit();
+
+            const result = restoreRoomKeyBackup(
+                allocator,
+                &store,
+                &ops_client.matrix,
+                &key_manager,
+                backup_private_key,
+            ) catch |err| switch (err) {
+                error.InvalidRecoveryKeyInput => {
+                    try renderRepairInvalidInput(stdout, stderr, repair, mode, "recovery key does not match the active room-key backup");
+                    return err;
+                },
+                else => return err,
+            };
+
+            try renderRoomKeyBackupRestoreResult(stdout, repair, mode, result);
         },
         .request_room_key => {
             var ops_client = try loadOpsClient(allocator, creds_path);
@@ -1590,12 +1763,14 @@ pub fn printUsage(writer: anytype) !void {
         \\  repair export-keys writes a deterministic local recovery bundle to stdout; no Matrix request is sent
         \\  repair import-keys <bundle-json-or-path> restores a bounded local recovery bundle and updates local recovery state
         \\  repair restore-secret-storage --recovery-key-file <path> restores cross-signing state from secret storage when available and may be partial
+        \\  repair restore-room-key-backup --recovery-key-file <path> downloads server-side room-key backup, imports backed-up Megolm sessions, and retries pending room events
         \\  repair reset-olm-session and repair rotate-outbound-session are idempotent and may no-op if nothing matches
         \\  unseal ops repair refresh-device-keys [--json]
         \\  unseal ops repair request-room-key [--json]
         \\  unseal ops repair export-keys [--json]
         \\  unseal ops repair import-keys <bundle-json-or-path> [--json]
         \\  unseal ops repair restore-secret-storage --recovery-key-file <path> [--json]
+        \\  unseal ops repair restore-room-key-backup --recovery-key-file <path> [--json]
         \\  unseal ops repair reset-olm-session <sender-key> [--json]
         \\  unseal ops repair rotate-outbound-session <room-id> [--json]
         \\
@@ -1866,6 +2041,29 @@ fn restoreSecretStorageTransport(allocator: std.mem.Allocator, req: client_mod.H
     };
 }
 
+var restore_room_key_backup_version_body: ?[]const u8 = null;
+var restore_room_key_backup_keys_body: ?[]const u8 = null;
+
+fn restoreRoomKeyBackupTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !client_mod.HttpResponse {
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/room_keys/version") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, restore_room_key_backup_version_body orelse return error.MissingBackupVersionBody),
+        };
+    }
+    if (std.mem.indexOf(u8, req.url, "/_matrix/client/v3/room_keys/keys?version=7") != null) {
+        return .{
+            .status = 200,
+            .body = try allocator.dupe(u8, restore_room_key_backup_keys_body orelse return error.MissingBackupKeysBody),
+        };
+    }
+
+    return .{
+        .status = 500,
+        .body = try allocator.dupe(u8, "unexpected room key backup transport call"),
+    };
+}
+
 fn loadOpsClient(allocator: std.mem.Allocator, creds_path: []const u8) !LoadedOpsClient {
     var creds = (try unseal_setup.loadCredentials(allocator, creds_path)) orelse return error.MissingCredentials;
     errdefer creds.deinit(allocator);
@@ -1947,6 +2145,31 @@ fn loadRecoveryKeyFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const trimmed = std.mem.trim(u8, key, " \t\r\n");
     if (trimmed.len == 0) return error.InvalidRecoveryKeyInput;
     return allocator.dupe(u8, trimmed);
+}
+
+fn loadBackupPrivateKeyFile(allocator: std.mem.Allocator, path: []const u8) ![32]u8 {
+    const key = std.fs.cwd().readFileAlloc(allocator, path, 8 * 1024) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidRecoveryKeyInput,
+    };
+    defer {
+        @memset(key, 0);
+        allocator.free(key);
+    }
+
+    // Direct Matrix backup recovery-key derivation is not available in this
+    // module yet. For this repair command, accept only a raw 32-byte backup
+    // private key encoded as standard base64 without padding.
+    const trimmed = std.mem.trim(u8, key, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidRecoveryKeyInput;
+
+    const decoder = std.base64.standard_no_pad.Decoder;
+    const decoded_len = decoder.calcSizeForSlice(trimmed) catch return error.InvalidRecoveryKeyInput;
+    if (decoded_len != 32) return error.InvalidRecoveryKeyInput;
+
+    var private_key: [32]u8 = undefined;
+    decoder.decode(&private_key, trimmed) catch return error.InvalidRecoveryKeyInput;
+    return private_key;
 }
 
 fn absolutePathExists(path: []const u8) bool {
@@ -3053,6 +3276,164 @@ test "repair restore-secret-storage json reports failure outcomes explicitly" {
             else => true,
         });
         try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    }
+}
+
+test "repair restore-room-key-backup json imports backup session and retries repair" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
+    defer std.testing.allocator.free(home_dir);
+    try std.fs.cwd().makePath(home_dir);
+
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
+    defer std.testing.allocator.free(config_dir);
+    try std.fs.cwd().makePath(config_dir);
+
+    const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
+    defer std.testing.allocator.free(creds_path);
+
+    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    const previous_home_z = if (previous_home) |value| try std.testing.allocator.dupeZ(u8, value) else null;
+
+    const creds = unseal_setup.Credentials{
+        .homeserver = try std.testing.allocator.dupe(u8, "https://example.com"),
+        .access_token = try std.testing.allocator.dupe(u8, "tok_abc"),
+        .device_id = try std.testing.allocator.dupe(u8, "DEVTEST"),
+        .user_id = try std.testing.allocator.dupe(u8, "@alice:example.com"),
+    };
+    defer {
+        var creds_copy = creds;
+        creds_copy.deinit(std.testing.allocator);
+    }
+    try unseal_setup.saveCredentials(std.testing.allocator, creds_path, creds);
+
+    const recovery_key_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "backup-private-key.txt" });
+    defer std.testing.allocator.free(recovery_key_path);
+
+    const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
+    defer std.testing.allocator.free(home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("HOME", home_z.ptr, 1));
+    defer {
+        if (previous_home_z) |value_z| {
+            _ = c.setenv("HOME", value_z.ptr, 1);
+            std.testing.allocator.free(value_z);
+        } else {
+            _ = c.unsetenv("HOME");
+        }
+        if (previous_home) |value| std.testing.allocator.free(value);
+    }
+
+    const backup_private_key = [_]u8{9} ** 32;
+    const backup_public_key = try room_key_backup_mod.deriveBackupPublicKeyBase64(std.testing.allocator, backup_private_key);
+    defer std.testing.allocator.free(backup_public_key);
+
+    const backup_private_key_b64 = blk: {
+        const encoder = std.base64.standard_no_pad.Encoder;
+        const out = try std.testing.allocator.alloc(u8, encoder.calcSize(backup_private_key.len));
+        errdefer std.testing.allocator.free(out);
+        _ = encoder.encode(out, &backup_private_key);
+        break :blk out;
+    };
+    defer std.testing.allocator.free(backup_private_key_b64);
+
+    {
+        var file = try std.fs.cwd().createFile(recovery_key_path, .{ .truncate = true });
+        defer file.close();
+        try file.writeAll(backup_private_key_b64);
+        try file.writeAll("\n");
+    }
+
+    const plaintext = "{\"msgtype\":\"m.text\",\"body\":\"restored from backup\"}";
+    var outbound = try megolm_mod.MegolmOutboundSession.init(std.testing.allocator);
+    defer outbound.deinit(std.testing.allocator);
+    const session_id = try outbound.getSessionId(std.testing.allocator);
+    defer std.testing.allocator.free(session_id);
+    const session_key = try outbound.getSessionKey(std.testing.allocator);
+    defer std.testing.allocator.free(session_key);
+    const ciphertext = try outbound.encrypt(std.testing.allocator, plaintext);
+    defer std.testing.allocator.free(ciphertext);
+
+    const backup_payload = try room_key_backup_mod.buildKeyBackupDataJson(std.testing.allocator, .{
+        .backup_public_key = backup_public_key,
+        .room_id = "!room:example.com",
+        .session_id = session_id,
+        .session_key = session_key,
+        .sender_key = "curve-alice",
+        .sender_signing_key = "sign-alice",
+        .first_message_index = 0,
+        .is_verified = false,
+        .forwarded_count = 0,
+    });
+    defer std.testing.allocator.free(backup_payload);
+
+    const version_body = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{{\"version\":\"7\",\"auth_data\":{{\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"public_key\":\"{s}\"}}}}",
+        .{backup_public_key},
+    );
+    defer std.testing.allocator.free(version_body);
+
+    const keys_body = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{{\"rooms\":{{\"!room:example.com\":{{\"sessions\":{{\"{s}\":{s}}}}}}}}}",
+        .{ session_id, backup_payload },
+    );
+    defer std.testing.allocator.free(keys_body);
+
+    {
+        var store = try openStoreForCredentials(std.testing.allocator, creds_path);
+        defer store.close();
+        try store.insertRoomEvent("$event1", "!room:example.com", "@alice:example.com", "m.room.encrypted", ciphertext, null, 100);
+        try store.recordRoomEventRepairCandidate("$event1", "!room:example.com", "@alice:example.com", "curve-alice", session_id);
+        try std.testing.expectEqual(@as(u32, 1), try countRows(&store, "SELECT COUNT(*) FROM room_key_repairs WHERE repair_state = 'pending'"));
+    }
+
+    restore_room_key_backup_version_body = version_body;
+    restore_room_key_backup_keys_body = keys_body;
+    ops_test_transport = restoreRoomKeyBackupTransport;
+    defer {
+        restore_room_key_backup_version_body = null;
+        restore_room_key_backup_keys_body = null;
+        ops_test_transport = null;
+    }
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(std.testing.allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(std.testing.allocator);
+
+    try run(
+        std.testing.allocator,
+        &.{ "repair", "restore-room-key-backup", "--recovery-key-file", recovery_key_path, "--json" },
+        stdout_buf.writer(std.testing.allocator),
+        stderr_buf.writer(std.testing.allocator),
+    );
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.ExpectedJsonObject,
+    };
+
+    try std.testing.expectEqualStrings("restore-room-key-backup", root.get("repair").?.string);
+    try std.testing.expectEqualStrings("ok", root.get("status").?.string);
+    try std.testing.expectEqual(@as(i64, 1), root.get("downloaded_sessions").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), root.get("imported_sessions").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), root.get("repaired_events").?.integer);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+
+    {
+        var store = try openStoreForCredentials(std.testing.allocator, creds_path);
+        defer store.close();
+        try std.testing.expectEqual(@as(u32, 0), try countRows(&store, "SELECT COUNT(*) FROM room_key_repairs"));
     }
 }
 

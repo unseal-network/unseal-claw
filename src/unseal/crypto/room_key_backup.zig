@@ -51,12 +51,21 @@ pub const BackupSessionInput = struct {
 };
 
 pub const RestoredBackupSession = struct {
+    room_id: []u8,
+    session_id: []u8,
     session_key: []u8,
     sender_key: []u8,
+    sender_signing_key: []u8,
+    first_message_index: u32,
+    forwarded_count: u32,
+    is_verified: bool,
 
     pub fn deinit(self: RestoredBackupSession, allocator: std.mem.Allocator) void {
+        allocator.free(self.room_id);
+        allocator.free(self.session_id);
         allocator.free(self.session_key);
         allocator.free(self.sender_key);
+        allocator.free(self.sender_signing_key);
     }
 };
 
@@ -78,6 +87,24 @@ fn getObjectField(map: std.json.ObjectMap, key: []const u8) !std.json.ObjectMap 
 
 fn requiredStringField(map: std.json.ObjectMap, key: []const u8) ![]const u8 {
     return getStringField(map, key) orelse RoomKeyBackupError.InvalidBackupPayload;
+}
+
+fn requiredBoolField(map: std.json.ObjectMap, key: []const u8) !bool {
+    const value = map.get(key) orelse return RoomKeyBackupError.InvalidBackupPayload;
+    return switch (value) {
+        .bool => |b| b,
+        else => RoomKeyBackupError.InvalidBackupPayload,
+    };
+}
+
+fn requiredU32Field(map: std.json.ObjectMap, key: []const u8) !u32 {
+    const value = map.get(key) orelse return RoomKeyBackupError.InvalidBackupPayload;
+    const integer = switch (value) {
+        .integer => |i| i,
+        else => return RoomKeyBackupError.InvalidBackupPayload,
+    };
+    if (integer < 0 or integer > std.math.maxInt(u32)) return RoomKeyBackupError.InvalidBackupPayload;
+    return @intCast(integer);
 }
 
 pub fn parseBackupVersion(allocator: std.mem.Allocator, json: []const u8, trusted: bool) !BackupVersion {
@@ -355,6 +382,16 @@ pub fn decryptKeyBackupDataJson(
     private_key: [32]u8,
     payload_json: []const u8,
 ) !RestoredBackupSession {
+    return decryptKeyBackupDataJsonWithIds(allocator, private_key, "", "", payload_json);
+}
+
+fn decryptKeyBackupDataJsonWithIds(
+    allocator: std.mem.Allocator,
+    private_key: [32]u8,
+    room_id_raw: []const u8,
+    session_id_raw: []const u8,
+    payload_json: []const u8,
+) !RestoredBackupSession {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload_json, .{});
     defer parsed.deinit();
 
@@ -362,6 +399,9 @@ pub fn decryptKeyBackupDataJson(
         .object => |obj| obj,
         else => return RoomKeyBackupError.InvalidBackupPayload,
     };
+    const first_message_index = try requiredU32Field(root, "first_message_index");
+    const forwarded_count = try requiredU32Field(root, "forwarded_count");
+    const is_verified = try requiredBoolField(root, "is_verified");
     const session_data = try getObjectField(root, "session_data");
     const ephemeral_b64 = try requiredStringField(session_data, "ephemeral");
     const ciphertext_b64 = try requiredStringField(session_data, "ciphertext");
@@ -390,16 +430,82 @@ pub fn decryptKeyBackupDataJson(
     };
     const session_key_raw = try requiredStringField(plain_root, "session_key");
     const sender_key_raw = try requiredStringField(plain_root, "sender_key");
+    const sender_claimed_keys = try getObjectField(plain_root, "sender_claimed_keys");
+    const sender_signing_key_raw = try requiredStringField(sender_claimed_keys, "ed25519");
 
+    const room_id = try allocator.dupe(u8, room_id_raw);
+    errdefer allocator.free(room_id);
+    const session_id = try allocator.dupe(u8, session_id_raw);
+    errdefer allocator.free(session_id);
     const session_key = try allocator.dupe(u8, session_key_raw);
     errdefer allocator.free(session_key);
     const sender_key = try allocator.dupe(u8, sender_key_raw);
     errdefer allocator.free(sender_key);
+    const sender_signing_key = try allocator.dupe(u8, sender_signing_key_raw);
+    errdefer allocator.free(sender_signing_key);
 
     return .{
+        .room_id = room_id,
+        .session_id = session_id,
         .session_key = session_key,
         .sender_key = sender_key,
+        .sender_signing_key = sender_signing_key,
+        .first_message_index = first_message_index,
+        .forwarded_count = forwarded_count,
+        .is_verified = is_verified,
     };
+}
+
+pub fn parseRoomKeyBackupKeysJson(
+    allocator: std.mem.Allocator,
+    private_key: [32]u8,
+    response_json: []const u8,
+) ![]RestoredBackupSession {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, response_json, .{});
+    defer parsed.deinit();
+
+    const root = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return RoomKeyBackupError.InvalidBackupPayload,
+    };
+    const rooms = try getObjectField(root, "rooms");
+
+    var restored_sessions: std.ArrayListUnmanaged(RestoredBackupSession) = .empty;
+    errdefer {
+        for (restored_sessions.items) |session| session.deinit(allocator);
+        restored_sessions.deinit(allocator);
+    }
+
+    var room_it = rooms.iterator();
+    while (room_it.next()) |room_entry| {
+        const room_obj = switch (room_entry.value_ptr.*) {
+            .object => |obj| obj,
+            else => return RoomKeyBackupError.InvalidBackupPayload,
+        };
+        const sessions = try getObjectField(room_obj, "sessions");
+
+        var session_it = sessions.iterator();
+        while (session_it.next()) |session_entry| {
+            const session_value = switch (session_entry.value_ptr.*) {
+                .object => session_entry.value_ptr.*,
+                else => return RoomKeyBackupError.InvalidBackupPayload,
+            };
+            const payload_json = try std.json.Stringify.valueAlloc(allocator, session_value, .{});
+            defer allocator.free(payload_json);
+
+            try restored_sessions.ensureUnusedCapacity(allocator, 1);
+            const restored = try decryptKeyBackupDataJsonWithIds(
+                allocator,
+                private_key,
+                room_entry.key_ptr.*,
+                session_entry.key_ptr.*,
+                payload_json,
+            );
+            restored_sessions.appendAssumeCapacity(restored);
+        }
+    }
+
+    return try restored_sessions.toOwnedSlice(allocator);
 }
 
 test "RoomKeyBackup parses supported backup version" {
@@ -552,6 +658,42 @@ test "RoomKeyBackup decrypts uploaded session data roundtrip" {
 
     try std.testing.expectEqualStrings("SESSION_SECRET", restored.session_key);
     try std.testing.expectEqualStrings("curve-sender", restored.sender_key);
+}
+
+test "RoomKeyBackup parses full backup keys response" {
+    const allocator = std.testing.allocator;
+    const private_key = [_]u8{9} ** 32;
+    const public_key = try deriveBackupPublicKeyBase64(allocator, private_key);
+    defer allocator.free(public_key);
+
+    setTestEphemeralSeedForBackup([_]u8{7} ** 32);
+    defer setTestEphemeralSeedForBackup(null);
+
+    const payload = try buildKeyBackupDataJson(allocator, buildTestBackupInput(public_key));
+    defer allocator.free(payload);
+
+    const response_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"rooms\":{{\"!room:example.com\":{{\"sessions\":{{\"session-id\":{s}}}}}}}}}",
+        .{payload},
+    );
+    defer allocator.free(response_json);
+
+    const restored = try parseRoomKeyBackupKeysJson(allocator, private_key, response_json);
+    defer {
+        for (restored) |session| session.deinit(allocator);
+        allocator.free(restored);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), restored.len);
+    try std.testing.expectEqualStrings("!room:example.com", restored[0].room_id);
+    try std.testing.expectEqualStrings("session-id", restored[0].session_id);
+    try std.testing.expectEqualStrings("SESSION_SECRET", restored[0].session_key);
+    try std.testing.expectEqualStrings("curve-sender", restored[0].sender_key);
+    try std.testing.expectEqualStrings("sign-sender", restored[0].sender_signing_key);
+    try std.testing.expectEqual(@as(u32, 7), restored[0].first_message_index);
+    try std.testing.expectEqual(@as(u32, 3), restored[0].forwarded_count);
+    try std.testing.expect(restored[0].is_verified);
 }
 
 test "RoomKeyBackup decrypt rejects wrong backup private key" {

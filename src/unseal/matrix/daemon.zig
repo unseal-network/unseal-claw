@@ -571,23 +571,25 @@ pub fn retryPendingA2DDispatches(
 }
 
 pub fn retryPendingRoomEventDecryptions(
+    comptime KeyManagerType: type,
     allocator: std.mem.Allocator,
     store: *store_mod.MatrixStore,
-    key_manager: *key_manager_mod.KeyManager,
+    key_manager: *KeyManagerType,
     sender_key: []const u8,
     session_id: []const u8,
-) !void {
+) !u32 {
     store.markRoomKeyMaterialAvailable(sender_key, session_id) catch |err| {
         log.warn("failed to mark room key material available for sid={s}: {}", .{ session_id, err });
-        return;
+        return 0;
     };
 
-    const pending = store.listRoomEventRepairRetries(allocator, sender_key, session_id) catch return;
+    const pending = store.listRoomEventRepairRetries(allocator, sender_key, session_id) catch return 0;
     defer {
         for (pending) |pending_event| pending_event.deinit(allocator);
         allocator.free(pending);
     }
 
+    var repaired_count: u32 = 0;
     for (pending) |pending_event| {
         const plaintext = key_manager.megolmDecryptRoomEvent(
             allocator,
@@ -599,7 +601,9 @@ pub fn retryPendingRoomEventDecryptions(
         defer allocator.free(plaintext);
 
         try store.markRoomEventRepaired(pending_event.event_id, plaintext);
+        repaired_count += 1;
     }
+    return repaired_count;
 }
 
 pub const MatrixDaemon = struct {
@@ -987,7 +991,8 @@ pub const MatrixDaemon = struct {
                         key_info.room_id,
                     });
 
-                    try retryPendingRoomEventDecryptions(
+                    _ = try retryPendingRoomEventDecryptions(
+                        key_manager_mod.KeyManager,
                         allocator,
                         self.store,
                         self.key_manager,
