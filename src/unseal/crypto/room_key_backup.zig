@@ -10,6 +10,11 @@ pub const RAW_BACKUP_PRIVATE_KEY_FORMAT = "raw-base64-no-pad-32-byte-backup-priv
 
 threadlocal var test_ephemeral_seed: ?[32]u8 = null;
 
+const BackupHkdfSaltMode = enum {
+    libolm_compat,
+    spec_zero32,
+};
+
 pub const RoomKeyBackupError = error{
     UnsupportedBackupAlgorithm,
     MissingBackupVersion,
@@ -85,6 +90,17 @@ pub const RestoredBackupSession = struct {
         allocator.free(self.session_key);
         allocator.free(self.sender_key);
         allocator.free(self.sender_signing_key);
+    }
+};
+
+pub const ParsedRoomKeyBackupKeys = struct {
+    sessions: []RestoredBackupSession,
+    total_sessions: u32,
+    skipped_sessions: u32,
+
+    pub fn deinit(self: ParsedRoomKeyBackupKeys, allocator: std.mem.Allocator) void {
+        for (self.sessions) |session| session.deinit(allocator);
+        allocator.free(self.sessions);
     }
 };
 
@@ -208,11 +224,16 @@ fn pkcs7Unpad(data: []const u8, block_size: u8) ![]const u8 {
     return data[0 .. data.len - pad_len];
 }
 
-fn hkdfSha256ZeroSalt80(shared_secret: [32]u8) [BACKUP_HKDF_LEN]u8 {
-    const salt = [_]u8{0} ** 32;
+fn hkdfSha25680(shared_secret: [32]u8, salt_mode: BackupHkdfSaltMode) [BACKUP_HKDF_LEN]u8 {
+    const libolm_salt = [_]u8{0};
+    const spec_salt = [_]u8{0} ** 32;
+    const salt: []const u8 = switch (salt_mode) {
+        .libolm_compat => libolm_salt[0..],
+        .spec_zero32 => spec_salt[0..],
+    };
 
     var prk: [HmacSha256.mac_length]u8 = undefined;
-    HmacSha256.create(&prk, &shared_secret, &salt);
+    HmacSha256.create(&prk, &shared_secret, salt);
 
     var out: [BACKUP_HKDF_LEN]u8 = undefined;
     var previous: [HmacSha256.mac_length]u8 = undefined;
@@ -365,8 +386,16 @@ fn deriveBackupKeys(secret_key: [32]u8, public_key: [32]u8) !struct {
     hmac_key: [32]u8,
     iv: [16]u8,
 } {
+    return deriveBackupKeysWithSaltMode(secret_key, public_key, .libolm_compat);
+}
+
+fn deriveBackupKeysWithSaltMode(secret_key: [32]u8, public_key: [32]u8, salt_mode: BackupHkdfSaltMode) !struct {
+    aes_key: [32]u8,
+    hmac_key: [32]u8,
+    iv: [16]u8,
+} {
     const shared_secret = X25519.scalarmult(secret_key, public_key) catch return RoomKeyBackupError.InvalidBackupPublicKey;
-    const key_material = hkdfSha256ZeroSalt80(shared_secret);
+    const key_material = hkdfSha25680(shared_secret, salt_mode);
     return .{
         .aes_key = key_material[0..32].*,
         .hmac_key = key_material[32..64].*,
@@ -380,10 +409,20 @@ fn computeTruncatedMac(hmac_key: [32]u8, ciphertext: []const u8) [8]u8 {
     return mac[0..8].*;
 }
 
+fn computeLibolmCompatMac(hmac_key: [32]u8) [8]u8 {
+    var mac: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&mac, "", &hmac_key);
+    return mac[0..8].*;
+}
+
 pub fn buildKeyBackupDataJson(allocator: std.mem.Allocator, input: BackupSessionInput) ![]u8 {
+    return buildKeyBackupDataJsonWithSaltMode(allocator, input, .libolm_compat);
+}
+
+fn buildKeyBackupDataJsonWithSaltMode(allocator: std.mem.Allocator, input: BackupSessionInput, salt_mode: BackupHkdfSaltMode) ![]u8 {
     const backup_public_key = base64NoPadDecodeFixed(32, input.backup_public_key) catch return RoomKeyBackupError.InvalidBackupPublicKey;
     const ephemeral = try makeEphemeralKeyPair();
-    const keys = try deriveBackupKeys(ephemeral.secret_key, backup_public_key);
+    const keys = try deriveBackupKeysWithSaltMode(ephemeral.secret_key, backup_public_key, salt_mode);
 
     const plain_session_data = try buildPlainSessionDataJson(allocator, input);
     defer allocator.free(plain_session_data);
@@ -397,7 +436,10 @@ pub fn buildKeyBackupDataJson(allocator: std.mem.Allocator, input: BackupSession
     const ciphertext_b64 = try base64NoPadEncode(allocator, ciphertext);
     defer allocator.free(ciphertext_b64);
 
-    const mac = computeTruncatedMac(keys.hmac_key, ciphertext);
+    const mac = switch (salt_mode) {
+        .libolm_compat => computeLibolmCompatMac(keys.hmac_key),
+        .spec_zero32 => computeTruncatedMac(keys.hmac_key, ciphertext),
+    };
     const mac_b64 = try base64NoPadEncode(allocator, &mac);
     defer allocator.free(mac_b64);
 
@@ -459,16 +501,22 @@ fn decryptKeyBackupDataJsonWithIds(
     defer allocator.free(ciphertext);
     const stored_mac = base64NoPadDecodeFixed(8, mac_b64) catch return RoomKeyBackupError.InvalidBackupMac;
 
-    const keys = try deriveBackupKeys(private_key, ephemeral_public_key);
-    const computed_mac = computeTruncatedMac(keys.hmac_key, ciphertext);
+    var keys = try deriveBackupKeysWithSaltMode(private_key, ephemeral_public_key, .libolm_compat);
+    const computed_mac = computeLibolmCompatMac(keys.hmac_key);
     if (!std.crypto.timing_safe.eql([8]u8, computed_mac, stored_mac)) {
-        return RoomKeyBackupError.InvalidBackupMac;
+        const spec_keys = try deriveBackupKeysWithSaltMode(private_key, ephemeral_public_key, .spec_zero32);
+        const spec_mac = computeTruncatedMac(spec_keys.hmac_key, ciphertext);
+        if (!std.crypto.timing_safe.eql([8]u8, spec_mac, stored_mac)) {
+            return RoomKeyBackupError.InvalidBackupMac;
+        }
+        keys = spec_keys;
     }
 
     const plain_session_data = try aesCbcDecrypt(allocator, keys.aes_key, keys.iv, ciphertext);
     defer allocator.free(plain_session_data);
 
-    const plain_parsed = try std.json.parseFromSlice(std.json.Value, allocator, plain_session_data, .{});
+    const plain_parsed = std.json.parseFromSlice(std.json.Value, allocator, plain_session_data, .{}) catch
+        return RoomKeyBackupError.InvalidBackupPayload;
     defer plain_parsed.deinit();
 
     const plain_root = switch (plain_parsed.value) {
@@ -508,6 +556,17 @@ pub fn parseRoomKeyBackupKeysJson(
     private_key: [32]u8,
     response_json: []const u8,
 ) ![]RestoredBackupSession {
+    var parsed = try parseRoomKeyBackupKeysJsonBestEffort(allocator, private_key, response_json);
+    errdefer parsed.deinit(allocator);
+    if (parsed.skipped_sessions != 0) return RoomKeyBackupError.InvalidBackupMac;
+    return parsed.sessions;
+}
+
+pub fn parseRoomKeyBackupKeysJsonBestEffort(
+    allocator: std.mem.Allocator,
+    private_key: [32]u8,
+    response_json: []const u8,
+) !ParsedRoomKeyBackupKeys {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, response_json, .{});
     defer parsed.deinit();
 
@@ -522,6 +581,8 @@ pub fn parseRoomKeyBackupKeysJson(
         for (restored_sessions.items) |session| session.deinit(allocator);
         restored_sessions.deinit(allocator);
     }
+    var total_sessions: u32 = 0;
+    var skipped_sessions: u32 = 0;
 
     var room_it = rooms.iterator();
     while (room_it.next()) |room_entry| {
@@ -533,26 +594,45 @@ pub fn parseRoomKeyBackupKeysJson(
 
         var session_it = sessions.iterator();
         while (session_it.next()) |session_entry| {
+            total_sessions += 1;
             const session_value = switch (session_entry.value_ptr.*) {
                 .object => session_entry.value_ptr.*,
-                else => return RoomKeyBackupError.InvalidBackupPayload,
+                else => {
+                    skipped_sessions += 1;
+                    continue;
+                },
             };
             const payload_json = try std.json.Stringify.valueAlloc(allocator, session_value, .{});
             defer allocator.free(payload_json);
 
             try restored_sessions.ensureUnusedCapacity(allocator, 1);
-            const restored = try decryptKeyBackupDataJsonWithIds(
+            const restored = decryptKeyBackupDataJsonWithIds(
                 allocator,
                 private_key,
                 room_entry.key_ptr.*,
                 session_entry.key_ptr.*,
                 payload_json,
-            );
+            ) catch |err| switch (err) {
+                RoomKeyBackupError.InvalidBackupBase64,
+                RoomKeyBackupError.InvalidBackupCiphertext,
+                RoomKeyBackupError.InvalidBackupMac,
+                RoomKeyBackupError.InvalidBackupPadding,
+                RoomKeyBackupError.InvalidBackupPayload,
+                => {
+                    skipped_sessions += 1;
+                    continue;
+                },
+                else => return err,
+            };
             restored_sessions.appendAssumeCapacity(restored);
         }
     }
 
-    return try restored_sessions.toOwnedSlice(allocator);
+    return .{
+        .sessions = try restored_sessions.toOwnedSlice(allocator),
+        .total_sessions = total_sessions,
+        .skipped_sessions = skipped_sessions,
+    };
 }
 
 test "RoomKeyBackup parses supported backup version" {
@@ -738,6 +818,25 @@ test "RoomKeyBackup decrypts uploaded session data roundtrip" {
     try std.testing.expectEqualStrings("curve-sender", restored.sender_key);
 }
 
+test "RoomKeyBackup decrypt accepts legacy spec zero salt payload" {
+    const allocator = std.testing.allocator;
+    const private_key = [_]u8{9} ** 32;
+    const public_key = try deriveBackupPublicKeyBase64(allocator, private_key);
+    defer allocator.free(public_key);
+
+    setTestEphemeralSeedForBackup([_]u8{7} ** 32);
+    defer setTestEphemeralSeedForBackup(null);
+
+    const payload = try buildKeyBackupDataJsonWithSaltMode(allocator, buildTestBackupInput(public_key), .spec_zero32);
+    defer allocator.free(payload);
+
+    const restored = try decryptKeyBackupDataJson(allocator, private_key, payload);
+    defer restored.deinit(allocator);
+
+    try std.testing.expectEqualStrings("SESSION_SECRET", restored.session_key);
+    try std.testing.expectEqualStrings("curve-sender", restored.sender_key);
+}
+
 test "RoomKeyBackup parses full backup keys response" {
     const allocator = std.testing.allocator;
     const private_key = [_]u8{9} ** 32;
@@ -774,6 +873,43 @@ test "RoomKeyBackup parses full backup keys response" {
     try std.testing.expect(restored[0].is_verified);
 }
 
+test "RoomKeyBackup best-effort parse skips corrupt session entries" {
+    const allocator = std.testing.allocator;
+    const private_key = [_]u8{9} ** 32;
+    const wrong_private_key = [_]u8{8} ** 32;
+    const public_key = try deriveBackupPublicKeyBase64(allocator, private_key);
+    defer allocator.free(public_key);
+    const wrong_public_key = try deriveBackupPublicKeyBase64(allocator, wrong_private_key);
+    defer allocator.free(wrong_public_key);
+
+    setTestEphemeralSeedForBackup([_]u8{7} ** 32);
+    const valid_payload = try buildKeyBackupDataJson(allocator, buildTestBackupInput(public_key));
+    defer allocator.free(valid_payload);
+    const corrupt_payload = try buildKeyBackupDataJson(allocator, buildTestBackupInput(wrong_public_key));
+    defer allocator.free(corrupt_payload);
+    setTestEphemeralSeedForBackup(null);
+
+    const response_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"rooms\":{{\"!room:example.com\":{{\"sessions\":{{\"valid-session\":{s},\"corrupt-session\":{s}}}}}}}}}",
+        .{ valid_payload, corrupt_payload },
+    );
+    defer allocator.free(response_json);
+
+    var parsed = try parseRoomKeyBackupKeysJsonBestEffort(allocator, private_key, response_json);
+    defer parsed.deinit(allocator);
+
+    try std.testing.expectEqual(@as(u32, 2), parsed.total_sessions);
+    try std.testing.expectEqual(@as(u32, 1), parsed.skipped_sessions);
+    try std.testing.expectEqual(@as(usize, 1), parsed.sessions.len);
+    try std.testing.expectEqualStrings("valid-session", parsed.sessions[0].session_id);
+
+    try std.testing.expectError(
+        RoomKeyBackupError.InvalidBackupMac,
+        parseRoomKeyBackupKeysJson(allocator, private_key, response_json),
+    );
+}
+
 test "RoomKeyBackup decrypt rejects wrong backup private key" {
     const allocator = std.testing.allocator;
     const private_key = [_]u8{9} ** 32;
@@ -808,7 +944,7 @@ test "RoomKeyBackup decrypt rejects tampered ciphertext and mac" {
     const tampered_ciphertext = try tamperSessionDataField(allocator, payload, .ciphertext);
     defer allocator.free(tampered_ciphertext);
     try std.testing.expectError(
-        RoomKeyBackupError.InvalidBackupMac,
+        RoomKeyBackupError.InvalidBackupPayload,
         decryptKeyBackupDataJson(allocator, private_key, tampered_ciphertext),
     );
 

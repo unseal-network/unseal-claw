@@ -2829,6 +2829,72 @@ pub const DeviceVerification = struct {
         };
     }
 
+    fn decodeMegolmBackupPrivateKeyPlaintext(_: *DeviceVerification, plaintext: []const u8) ![32]u8 {
+        const trimmed = std.mem.trim(u8, plaintext, " \t\r\n");
+        if (trimmed.len == 0) return error.EmptyMegolmBackupSecret;
+
+        var private_key: [32]u8 = undefined;
+        const no_pad_decoder = std.base64.standard_no_pad.Decoder;
+        if (no_pad_decoder.calcSizeForSlice(trimmed)) |decoded_len| {
+            if (decoded_len == private_key.len) {
+                no_pad_decoder.decode(&private_key, trimmed) catch return error.InvalidMegolmBackupSecret;
+                return private_key;
+            }
+        } else |_| {}
+
+        const padded_decoder = std.base64.standard.Decoder;
+        const decoded_len = padded_decoder.calcSizeForSlice(trimmed) catch return error.InvalidMegolmBackupSecret;
+        if (decoded_len != private_key.len) return error.InvalidMegolmBackupSecret;
+        padded_decoder.decode(&private_key, trimmed) catch return error.InvalidMegolmBackupSecret;
+        return private_key;
+    }
+
+    pub fn restoreMegolmBackupPrivateKeyFromRecoveryKey(
+        self: *DeviceVerification,
+        transport: matrix_client_mod.TransportFn,
+        recovery_key: []const u8,
+    ) ![32]u8 {
+        if (!self.isValidRecoveryKeyFormat(recovery_key)) {
+            return error.InvalidRecoveryKeyInput;
+        }
+
+        const raw_key = self.decodeRecoveryKey(recovery_key) catch return error.InvalidRecoveryKeyInput;
+
+        const key_info = self.fetchSsssKeyInfo(transport) catch |err| switch (err) {
+            error.SsssDefaultKeyNotFound,
+            error.SsssDefaultKeyMissingField,
+            error.SsssKeyInfoNotFound,
+            error.SsssKeyInfoMissingIv,
+            error.SsssKeyInfoMissingMac,
+            => return error.SecretStorageUnavailable,
+            else => return err,
+        };
+        defer {
+            self.allocator.free(key_info.key_id);
+            self.allocator.free(key_info.iv);
+            self.allocator.free(key_info.mac);
+        }
+
+        const plaintext = self.decryptSsssSecret(
+            transport,
+            raw_key,
+            key_info,
+            "m.megolm_backup.v1",
+        ) catch |err| switch (err) {
+            error.SsssSecretNotFound => return error.MegolmBackupSecretUnavailable,
+            error.RecoveryKeyWrongMac,
+            error.SsssSecretBadMac,
+            => return error.InvalidRecoveryKeyInput,
+            else => return err,
+        };
+        defer {
+            @memset(plaintext, 0);
+            self.allocator.free(plaintext);
+        }
+
+        return self.decodeMegolmBackupPrivateKeyPlaintext(plaintext);
+    }
+
     pub fn restoreCrossSigningFromRecoveryKey(
         self: *DeviceVerification,
         transport: matrix_client_mod.TransportFn,
@@ -3460,7 +3526,9 @@ fn restoreSecretStorageTransport(allocator: std.mem.Allocator, req: matrix_clien
         };
     }
 
-    if (std.mem.indexOf(u8, req.url, "account_data/m.cross_signing.self_signing") != null) {
+    if (std.mem.indexOf(u8, req.url, "account_data/m.cross_signing.self_signing") != null or
+        std.mem.indexOf(u8, req.url, "account_data/m.megolm_backup.v1") != null)
+    {
         return .{
             .status = 200,
             .body = try allocator.dupe(u8, state.secret_body),
@@ -3556,6 +3624,88 @@ fn buildRecoveryKeyForTest(allocator: std.mem.Allocator, raw_key: [32]u8) ![]u8 
     payload[34] = parity;
 
     return base58EncodeForTest(allocator, payload[0..35]);
+}
+
+fn buildSecretStorageKeyInfoBodyForTest(allocator: std.mem.Allocator, raw_key: [32]u8) ![]u8 {
+    const encoder = std.base64.standard.Encoder;
+    var iv: [16]u8 = [_]u8{0} ** 16;
+    var iv_b64_buf: [32]u8 = undefined;
+    const iv_b64 = encoder.encode(&iv_b64_buf, iv[0..]);
+
+    var dv = DeviceVerification.init(
+        allocator,
+        "https://example.com",
+        "token",
+        "OUR_DEV",
+        "@user:example.com",
+        false,
+    );
+    defer dv.deinit();
+
+    const check_km = dv.ssssHkdf(raw_key, "");
+    const check_aes_key: [32]u8 = check_km[0..32].*;
+    const check_hmac_key: [32]u8 = check_km[32..64].*;
+    var zero32 = [_]u8{0} ** 32;
+    var check_ciphertext: [32]u8 = undefined;
+    dv.aesCtr256(check_aes_key, iv, zero32[0..], check_ciphertext[0..]);
+
+    const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+    var check_mac: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&check_mac, check_ciphertext[0..], &check_hmac_key);
+    var check_mac_b64_buf: [64]u8 = undefined;
+    const check_mac_b64 = encoder.encode(&check_mac_b64_buf, check_mac[0..]);
+
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"iv\":\"{s}\",\"mac\":\"{s}\"}}",
+        .{ iv_b64, check_mac_b64 },
+    );
+}
+
+fn buildSsssEncryptedSecretBodyForTest(
+    allocator: std.mem.Allocator,
+    raw_key: [32]u8,
+    secret_name: []const u8,
+    plaintext: []const u8,
+) ![]u8 {
+    const encoder = std.base64.standard.Encoder;
+    var iv: [16]u8 = [_]u8{0} ** 16;
+    var iv_b64_buf: [32]u8 = undefined;
+    const iv_b64 = encoder.encode(&iv_b64_buf, iv[0..]);
+
+    var dv = DeviceVerification.init(
+        allocator,
+        "https://example.com",
+        "token",
+        "OUR_DEV",
+        "@user:example.com",
+        false,
+    );
+    defer dv.deinit();
+
+    const secret_km = dv.ssssHkdf(raw_key, secret_name);
+    const secret_aes_key: [32]u8 = secret_km[0..32].*;
+    const secret_hmac_key: [32]u8 = secret_km[32..64].*;
+
+    const secret_ciphertext = try allocator.alloc(u8, plaintext.len);
+    defer allocator.free(secret_ciphertext);
+    dv.aesCtr256(secret_aes_key, iv, plaintext, secret_ciphertext);
+
+    const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+    var secret_mac: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&secret_mac, secret_ciphertext, &secret_hmac_key);
+    var secret_mac_b64_buf: [64]u8 = undefined;
+    const secret_mac_b64 = encoder.encode(&secret_mac_b64_buf, secret_mac[0..]);
+
+    const secret_ciphertext_b64 = try allocator.alloc(u8, encoder.calcSize(secret_ciphertext.len));
+    defer allocator.free(secret_ciphertext_b64);
+    _ = encoder.encode(secret_ciphertext_b64, secret_ciphertext);
+
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"encrypted\":{{\"restore-key\":{{\"iv\":\"{s}\",\"ciphertext\":\"{s}\",\"mac\":\"{s}\"}}}}}}",
+        .{ iv_b64, secret_ciphertext_b64, secret_mac_b64 },
+    );
 }
 
 fn extractEventContentFieldForTest(
@@ -4707,4 +4857,63 @@ test "secret storage recovery restore clears recovery-needed marker after succes
     try std.testing.expectEqualStrings("recovery_key", verification.last_verified_method.?);
     try std.testing.expect(verification.ssss_default_key_present);
     try std.testing.expect(verification.recovery_key_path_available);
+}
+
+test "recovery key decrypts megolm backup private key from secret storage" {
+    const allocator = std.testing.allocator;
+
+    const raw_key: [32]u8 = .{
+        1,  2,  3,  4,  5,  6,  7,  8,
+        9,  10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31, 32,
+    };
+    const recovery_key = try buildRecoveryKeyForTest(allocator, raw_key);
+    defer allocator.free(recovery_key);
+
+    const backup_private_key = [_]u8{0x42} ** 32;
+    var backup_private_key_b64_buf: [64]u8 = undefined;
+    const backup_private_key_b64 = std.base64.standard_no_pad.Encoder.encode(
+        &backup_private_key_b64_buf,
+        &backup_private_key,
+    );
+
+    const default_key_body = try allocator.dupe(u8, "{\"key\":\"restore-key\"}");
+    const key_info_body = try buildSecretStorageKeyInfoBodyForTest(allocator, raw_key);
+    defer allocator.free(key_info_body);
+    const secret_body = try buildSsssEncryptedSecretBodyForTest(
+        allocator,
+        raw_key,
+        "m.megolm_backup.v1",
+        backup_private_key_b64,
+    );
+    defer allocator.free(secret_body);
+
+    var restore_state = RestoreSecretStorageState{
+        .allocator = allocator,
+        .default_key_body = default_key_body,
+        .key_info_body = try allocator.dupe(u8, key_info_body),
+        .secret_body = try allocator.dupe(u8, secret_body),
+        .device_keys_body = try allocator.dupe(u8, "{}"),
+    };
+    defer restore_state.deinit();
+    restore_secret_storage_state = &restore_state;
+    defer restore_secret_storage_state = null;
+
+    var dv = DeviceVerification.init(
+        allocator,
+        "https://example.com",
+        "token",
+        "OUR_DEV",
+        "@user:example.com",
+        false,
+    );
+    defer dv.deinit();
+
+    const restored_private_key = try dv.restoreMegolmBackupPrivateKeyFromRecoveryKey(
+        restoreSecretStorageTransport,
+        recovery_key,
+    );
+
+    try std.testing.expectEqualSlices(u8, &backup_private_key, &restored_private_key);
 }
