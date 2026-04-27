@@ -1,4 +1,5 @@
 const std = @import("std");
+const compat = @import("compat");
 
 const unseal_test_exports = @import("unseal_test_exports");
 const read_mod = unseal_test_exports.runtime_read;
@@ -9,7 +10,7 @@ test "Matrix read runtime helpers integration against SQLite store" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(path);
     const db_path = try std.fs.path.join(allocator, &.{ path, "matrix.db" });
     defer allocator.free(db_path);

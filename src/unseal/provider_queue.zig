@@ -5,6 +5,7 @@
 //! This queue holds those entries and supports expiry sweeping.
 
 const std = @import("std");
+const std_compat = @import("compat");
 
 pub const ProviderEntry = struct {
     api_key: []u8,
@@ -111,7 +112,7 @@ pub const ProviderConfigQueue = struct {
     pub fn peekOwned(self: *ProviderConfigQueue, allocator: std.mem.Allocator) !?ProviderEntry {
         self.mu.lock();
         defer self.mu.unlock();
-        const now = std.time.milliTimestamp();
+        const now = std_compat.time.milliTimestamp();
         var i = self.entries.items.len;
         while (i > 0) {
             i -= 1;
@@ -126,7 +127,7 @@ pub const ProviderConfigQueue = struct {
     pub fn sweepExpired(self: *ProviderConfigQueue) void {
         self.mu.lock();
         defer self.mu.unlock();
-        const now = std.time.milliTimestamp();
+        const now = std_compat.time.milliTimestamp();
         var read_index: usize = 0;
         var write_index: usize = 0;
         while (read_index < self.entries.items.len) : (read_index += 1) {
@@ -154,7 +155,7 @@ test "ProviderConfigQueue: push and peek round-trip" {
         .model = "claude-opus-4-5",
         .base_url = null,
         .soul = null,
-        .expires_at_ms = std.time.milliTimestamp() + 3_600_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 3_600_000,
     });
 
     const view = try q.peekOwned(std.testing.allocator);
@@ -165,7 +166,7 @@ test "ProviderConfigQueue: push and peek round-trip" {
     try std.testing.expectEqualStrings("claude-opus-4-5", view.?.model);
     try std.testing.expect(view.?.base_url == null);
     try std.testing.expect(view.?.soul == null);
-    try std.testing.expect(view.?.expires_at_ms > std.time.milliTimestamp());
+    try std.testing.expect(view.?.expires_at_ms > std_compat.time.milliTimestamp());
 }
 
 test "ProviderConfigQueue: peek returns most recent entry" {
@@ -178,7 +179,7 @@ test "ProviderConfigQueue: peek returns most recent entry" {
         .model = "gpt-4",
         .base_url = null,
         .soul = null,
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
     });
     try q.push(.{
         .api_key = "sk-new",
@@ -186,7 +187,7 @@ test "ProviderConfigQueue: peek returns most recent entry" {
         .model = "claude-opus-4-5",
         .base_url = null,
         .soul = null,
-        .expires_at_ms = std.time.milliTimestamp() + 120_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 120_000,
     });
 
     const view = try q.peekOwned(std.testing.allocator);
@@ -205,7 +206,7 @@ test "ProviderConfigQueue: sweepExpired removes stale entries" {
         .model = "gpt-4",
         .base_url = null,
         .soul = null,
-        .expires_at_ms = std.time.milliTimestamp() - 1,
+        .expires_at_ms = std_compat.time.milliTimestamp() - 1,
     });
 
     q.sweepExpired();
@@ -224,7 +225,7 @@ test "ProviderConfigQueue: sweepExpired keeps valid entries" {
         .model = "gpt-4",
         .base_url = null,
         .soul = null,
-        .expires_at_ms = std.time.milliTimestamp() + 3_600_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 3_600_000,
     });
 
     q.sweepExpired();
@@ -243,7 +244,7 @@ test "ProviderConfigQueue: peekOwned snapshot survives queue deinit" {
         .model = "claude-3",
         .base_url = "https://api.example.com",
         .soul = "assistant",
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
     });
 
     const view = try q.peekOwned(std.testing.allocator);
@@ -269,7 +270,7 @@ test "ProviderConfigQueue: soul field round-trips" {
         .model = "claude-3",
         .base_url = null,
         .soul = "research-assistant",
-        .expires_at_ms = std.time.milliTimestamp() + 3_600_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 3_600_000,
     });
 
     const view = try q.peekOwned(std.testing.allocator);
@@ -289,7 +290,7 @@ test "ProviderConfigQueue: base_url field round-trips" {
         .model = "gpt-4o",
         .base_url = "https://proxy.example.com/v1",
         .soul = null,
-        .expires_at_ms = std.time.milliTimestamp() + 3_600_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 3_600_000,
     });
 
     const view = try q.peekOwned(std.testing.allocator);
@@ -317,7 +318,7 @@ test "ProviderConfigQueue: sweepExpired keeps insertion order of survivors" {
         .model = "gpt-4",
         .base_url = null,
         .soul = null,
-        .expires_at_ms = std.time.milliTimestamp() - 1,
+        .expires_at_ms = std_compat.time.milliTimestamp() - 1,
     });
     try q.push(.{
         .api_key = "keep-1",
@@ -325,7 +326,7 @@ test "ProviderConfigQueue: sweepExpired keeps insertion order of survivors" {
         .model = "claude-3",
         .base_url = null,
         .soul = null,
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
     });
     try q.push(.{
         .api_key = "keep-2",
@@ -333,7 +334,7 @@ test "ProviderConfigQueue: sweepExpired keeps insertion order of survivors" {
         .model = "gpt-4o",
         .base_url = null,
         .soul = null,
-        .expires_at_ms = std.time.milliTimestamp() + 120_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 120_000,
     });
 
     q.sweepExpired();

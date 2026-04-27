@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 const builtin = @import("builtin");
 const build_options = if (builtin.is_test)
     struct {
@@ -422,7 +423,7 @@ fn renderRuntimeStatusForCredentialsPath(
     var store = try openStoreForCredentials(allocator, creds_path);
     defer store.close();
 
-    const status = try runtime_read_mod.readRuntimeStatus(&store, allocator, std.time.milliTimestamp());
+    const status = try runtime_read_mod.readRuntimeStatus(&store, allocator, std_compat.time.milliTimestamp());
     defer status.deinit(allocator);
     try ops_render_mod.renderRuntimeStatus(writer, status, mode);
 }
@@ -1198,7 +1199,7 @@ fn createPrivateKeyFile(path: []const u8) !std.fs.File {
     if (std.fs.path.isAbsolute(path)) {
         return std.fs.createFileAbsolute(path, flags);
     }
-    return std.fs.cwd().createFile(path, flags);
+    return std_compat.fs.cwd().createFile(path, flags);
 }
 
 fn deletePrivateKeyFile(path: []const u8) void {
@@ -1206,12 +1207,12 @@ fn deletePrivateKeyFile(path: []const u8) void {
         std.fs.deleteFileAbsolute(path) catch {};
         return;
     }
-    std.fs.cwd().deleteFile(path) catch {};
+    std_compat.fs.cwd().deleteFile(path) catch {};
 }
 
 fn storeRoomKeyBackupPrivateKey(path: []const u8, recovery_key: []const u8) !void {
     if (std.fs.path.dirname(path)) |parent| {
-        try std.fs.cwd().makePath(parent);
+        try std_compat.fs.cwd().makePath(parent);
     }
 
     var file = try createPrivateKeyFile(path);
@@ -2472,14 +2473,14 @@ fn loadRecoveryBundleSourceJson(allocator: std.mem.Allocator, source: []const u8
         return normalizeRecoveryBundleJson(allocator, trimmed);
     }
 
-    const file_bytes = std.fs.cwd().readFileAlloc(allocator, trimmed, MAX_RECOVERY_BUNDLE_BYTES) catch
+    const file_bytes = std_compat.fs.cwd().readFileAlloc(allocator, trimmed, MAX_RECOVERY_BUNDLE_BYTES) catch
         return error.InvalidRecoveryBundle;
     defer allocator.free(file_bytes);
     return normalizeRecoveryBundleJson(allocator, file_bytes);
 }
 
 fn loadRecoveryKeyFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const key = std.fs.cwd().readFileAlloc(allocator, path, 8 * 1024) catch |err| switch (err) {
+    const key = std_compat.fs.cwd().readFileAlloc(allocator, path, 8 * 1024) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidRecoveryKeyInput,
     };
@@ -2835,16 +2836,16 @@ test "repair request-room-key sends one bounded Matrix request" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -2876,7 +2877,7 @@ test "repair request-room-key sends one bounded Matrix request" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     {
         var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
@@ -2949,16 +2950,16 @@ test "repair request-room-key renders json success with bounded Matrix request" 
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -2990,7 +2991,7 @@ test "repair request-room-key renders json success with bounded Matrix request" 
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     {
         var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
@@ -3079,16 +3080,16 @@ test "repair request-room-key reports no-target consistently in text and json mo
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -3120,7 +3121,7 @@ test "repair request-room-key reports no-target consistently in text and json mo
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     {
         var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
@@ -3233,15 +3234,15 @@ test "repair import-keys unreadable source renders json invalid" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -3267,7 +3268,7 @@ test "repair import-keys unreadable source renders json invalid" {
     const db_path = try matrixDbPath(std.testing.allocator, creds_path);
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
     {
         var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
         defer store.close();
@@ -3317,16 +3318,16 @@ test "repair import-keys rejects oversized inline json source" {
 test "repair import-keys json clears recovery-needed status after successful restore" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -3358,7 +3359,7 @@ test "repair import-keys json clears recovery-needed status after successful res
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -3463,16 +3464,16 @@ test "repair import-keys json clears recovery-needed status after successful res
 test "repair restore-secret-storage json reports failure outcomes explicitly" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -3504,7 +3505,7 @@ test "repair restore-secret-storage json reports failure outcomes explicitly" {
     );
     defer std.testing.allocator.free(db_path);
     if (std.fs.path.dirname(db_path)) |db_dir| {
-        try std.fs.cwd().makePath(db_dir);
+        try std_compat.fs.cwd().makePath(db_dir);
     }
 
     const recovery_key_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "recovery-key.txt" });
@@ -3532,7 +3533,7 @@ test "repair restore-secret-storage json reports failure outcomes explicitly" {
     defer std.testing.allocator.free(recovery_key);
 
     {
-        var file = try std.fs.cwd().createFile(recovery_key_path, .{ .truncate = true });
+        var file = try std_compat.fs.cwd().createFile(recovery_key_path, .{ .truncate = true });
         defer file.close();
         try file.writeAll(recovery_key);
         var file_buf: [32]u8 = undefined;
@@ -3624,16 +3625,16 @@ test "repair restore-secret-storage json reports failure outcomes explicitly" {
 test "repair restore-room-key-backup json imports backup session and retries repair" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -3690,7 +3691,7 @@ test "repair restore-room-key-backup json imports backup session and retries rep
     defer std.testing.allocator.free(recovery_key);
 
     {
-        var file = try std.fs.cwd().createFile(recovery_key_path, .{ .truncate = true });
+        var file = try std_compat.fs.cwd().createFile(recovery_key_path, .{ .truncate = true });
         defer file.close();
         try file.writeAll(recovery_key);
         try file.writeAll("\n");
@@ -3823,16 +3824,16 @@ test "repair restore-room-key-backup json imports backup session and retries rep
 test "repair restore-room-key-backup json rejects mismatched recovery key without overwriting backup status" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -3886,7 +3887,7 @@ test "repair restore-room-key-backup json rejects mismatched recovery key withou
     defer std.testing.allocator.free(mismatched_backup_private_key_b64);
 
     {
-        var file = try std.fs.cwd().createFile(recovery_key_path, .{ .truncate = true });
+        var file = try std_compat.fs.cwd().createFile(recovery_key_path, .{ .truncate = true });
         defer file.close();
         try file.writeAll(mismatched_backup_private_key_b64);
         try file.writeAll("\n");
@@ -3963,16 +3964,16 @@ test "repair restore-room-key-backup json rejects mismatched recovery key withou
 test "repair create-room-key-backup creates matrix backup version" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -4059,13 +4060,13 @@ test "repair create-room-key-backup creates matrix backup version" {
     try std.testing.expect(std.mem.indexOf(u8, create_room_key_backup_last_post_body.?, root.get("recovery_key_path").?.string) == null);
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 
-    const recovery_key_file = try std.fs.cwd().openFile(expected_recovery_key_path, .{});
+    const recovery_key_file = try std_compat.fs.cwd().openFile(expected_recovery_key_path, .{});
     defer recovery_key_file.close();
     const recovery_key = try recovery_key_file.readToEndAlloc(std.testing.allocator, 128);
     defer std.testing.allocator.free(recovery_key);
     try std.testing.expectEqual(@as(usize, 43), recovery_key.len);
     if (builtin.os.tag != .windows) {
-        const stat = try std.fs.cwd().statFile(expected_recovery_key_path);
+        const stat = try std_compat.fs.cwd().statFile(expected_recovery_key_path);
         try std.testing.expectEqual(@as(std.fs.File.Mode, 0o600), stat.mode & 0o777);
     }
 
@@ -4085,16 +4086,16 @@ test "repair create-room-key-backup creates matrix backup version" {
 test "repair create-room-key-backup omits recovery key when local persistence fails" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -4132,7 +4133,7 @@ test "repair create-room-key-backup omits recovery key when local persistence fa
         if (previous_home) |value| std.testing.allocator.free(value);
     }
 
-    try std.fs.cwd().makePath(expected_recovery_key_path);
+    try std_compat.fs.cwd().makePath(expected_recovery_key_path);
 
     create_room_key_backup_transport_mode = .missing;
     create_room_key_backup_post_count = 0;
@@ -4169,16 +4170,16 @@ test "repair create-room-key-backup omits recovery key when local persistence fa
 test "repair create-room-key-backup does not post when backup exists" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -4256,16 +4257,16 @@ test "repair create-room-key-backup does not post when backup exists" {
 test "repair create-room-key-backup does not post when version probe fails non-404" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -4392,16 +4393,16 @@ test "repair refresh-device-keys json reports partial failure explicitly" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -4433,7 +4434,7 @@ test "repair refresh-device-keys json reports partial failure explicitly" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -4491,16 +4492,16 @@ test "repair refresh-device-keys json reports partial failure explicitly" {
 test "repair export-keys renders operator summary and nested bundle payload in text and json" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -4532,7 +4533,7 @@ test "repair export-keys renders operator summary and nested bundle payload in t
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -4796,7 +4797,7 @@ test "ops help flag prints grouped help without error" {
 test "ops read commands render persisted state through runtime read surface" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "matrix.db" });
     defer std.testing.allocator.free(db_path);
@@ -4875,16 +4876,16 @@ test "ops read commands render persisted state through runtime read surface" {
 test "ops devices and verification-status json render persisted local state" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -4916,7 +4917,7 @@ test "ops devices and verification-status json render persisted local state" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -5014,16 +5015,16 @@ test "ops devices and verification-status json render persisted local state" {
 test "repair refresh-device-keys refreshes joined member device keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -5055,7 +5056,7 @@ test "repair refresh-device-keys refreshes joined member device keys" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     {
         var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
@@ -5131,16 +5132,16 @@ test "repair refresh-device-keys refreshes joined member device keys" {
 test "repair rotate-outbound-session clears stored outbound session" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -5172,7 +5173,7 @@ test "repair rotate-outbound-session clears stored outbound session" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     {
         var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
@@ -5217,16 +5218,16 @@ test "repair rotate-outbound-session clears stored outbound session" {
 test "ops rooms json renders normalized room summaries" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -5258,7 +5259,7 @@ test "ops rooms json renders normalized room summaries" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -5307,16 +5308,16 @@ test "ops rooms json renders normalized room summaries" {
 test "ops history json renders multi-event history array" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -5348,7 +5349,7 @@ test "ops history json renders multi-event history array" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -5531,16 +5532,16 @@ test "ops runtime status json renders consolidated runtime state" {
 test "ops runtime-status command renders consolidated runtime state as json" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -5572,7 +5573,7 @@ test "ops runtime-status command renders consolidated runtime state as json" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -5594,7 +5595,7 @@ test "ops runtime-status command renders consolidated runtime state as json" {
     try store.insertRoomEvent("$room-event", "!room:hs", "@alice:example.com", "m.room.encrypted", "{\"ciphertext\":\"secret\"}", null, 123);
     try store.insertRoomReceipt("!room:hs", "$room-event", "@bob:example.com", "m.read", 2_500, 2_501);
     try store.insertInboxToDeviceEvent("m.key.verification.key", "m.room_key", "@alice:example.com", "{\"type\":\"m.room_key\"}", null, "sync-1", 1, "txn-1");
-    const recent_sync_ms = std.time.milliTimestamp();
+    const recent_sync_ms = std_compat.time.milliTimestamp();
     try store.recordSuccessfulSyncAt("s-sync-status", recent_sync_ms);
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
@@ -5708,16 +5709,16 @@ test "ops runtime-status command renders consolidated runtime state as json" {
 test "ops runtime-status json surfaces recovery-needed after missing olm account startup" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -5749,7 +5750,7 @@ test "ops runtime-status json surfaces recovery-needed after missing olm account
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -5817,16 +5818,16 @@ test "ops removed command prints usage and returns unknown command" {
 test "ops runtime-status command accepts writer interface pointers from entry wiring" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -5858,12 +5859,12 @@ test "ops runtime-status command accepts writer interface pointers from entry wi
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
     try store.recordProfileScope(creds.homeserver, creds.user_id, creds.device_id);
-    try store.recordSuccessfulSyncAt("s-sync-status", std.time.milliTimestamp());
+    try store.recordSuccessfulSyncAt("s-sync-status", std_compat.time.milliTimestamp());
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
@@ -5898,7 +5899,7 @@ test "openStoreForCredentials creates the profile-scoped Matrix store on first a
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
@@ -5926,7 +5927,7 @@ test "openStoreForCredentials creates the profile-scoped Matrix store on first a
     );
     defer allocator.free(profile_db_path);
     const profile_db_dir = std.fs.path.dirname(profile_db_path) orelse return error.ExpectedProfileDbDir;
-    try std.testing.expectError(error.FileNotFound, std.fs.cwd().openDir(profile_db_dir, .{}));
+    try std.testing.expectError(error.FileNotFound, std_compat.fs.cwd().openDir(profile_db_dir, .{}));
 
     const flat_db_path = try std.fs.path.join(allocator, &.{ tmp_path, "matrix.db" });
     defer allocator.free(flat_db_path);
@@ -6155,7 +6156,7 @@ test "sendRoomEvent uses semantic room message path" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(root);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ root, "matrix.db" });
     defer std.testing.allocator.free(db_path);
@@ -6216,16 +6217,16 @@ test "ops chat command returns resolved room information as json" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -6257,7 +6258,7 @@ test "ops chat command returns resolved room information as json" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -6350,16 +6351,16 @@ test "ops send command renders event id in text mode" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -6391,7 +6392,7 @@ test "ops send command renders event id in text mode" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
@@ -6435,16 +6436,16 @@ test "ops send command renders structured result in json mode" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -6476,7 +6477,7 @@ test "ops send command renders structured result in json mode" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     const home_z = try std.testing.allocator.dupeZ(u8, home_dir);
     defer std.testing.allocator.free(home_z);
@@ -6526,16 +6527,16 @@ test "ops chat command creates dm and renders event id in text mode" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -6567,7 +6568,7 @@ test "ops chat command creates dm and renders event id in text mode" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -6617,7 +6618,7 @@ test "requestConfigForSelectedAgent targets selected Matrix user id" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(root);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ root, "matrix.db" });
     defer std.testing.allocator.free(db_path);
@@ -6744,7 +6745,7 @@ test "sendEncryptedToMatrixTarget targets selected matrix user and device" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(root);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ root, "matrix.db" });
     defer std.testing.allocator.free(db_path);

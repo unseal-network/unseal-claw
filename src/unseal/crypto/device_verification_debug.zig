@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 
 const DEBUG_LOG_FILE = "unseal-verify-debug.log";
 const UNSEAL_VERIFY_DEV_MODE = false;
@@ -10,7 +11,7 @@ pub fn verificationDebugEnabled(debug_verify: bool) bool {
 pub fn emitVerificationDebug(debug_verify: bool, line: []const u8) void {
     if (!verificationDebugEnabled(debug_verify)) return;
 
-    emitVerificationDebugToDir(std.fs.cwd(), debug_verify, line);
+    emitVerificationDebugToDir(std_compat.fs.cwd(), debug_verify, line);
 }
 
 pub fn emitVerificationDebugToDir(dir: std.fs.Dir, debug_verify: bool, line: []const u8) void {

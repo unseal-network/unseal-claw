@@ -310,11 +310,6 @@ pub fn compatibleProviderDisplayName(name: []const u8) []const u8 {
     return "Custom";
 }
 
-fn isKimiCodeProvider(name: []const u8) bool {
-    const canonical = provider_names.canonicalProviderName(name);
-    return std.mem.eql(u8, canonical, "kimi-code") or std.mem.eql(u8, canonical, "kimi_coding");
-}
-
 /// Tagged union so the concrete provider struct lives alongside the caller
 /// (stack or heap) and its vtable pointer remains stable.
 pub const ProviderHolder = union(enum) {
@@ -391,14 +386,6 @@ pub const ProviderHolder = union(enum) {
         chat_template_enable_thinking_param: bool,
         extra_body_params: ?[]const u8,
     ) ProviderHolder {
-        if (isKimiCodeProvider(provider_name)) {
-            return .{ .anthropic = anthropic.AnthropicProvider.init(
-                allocator,
-                api_key,
-                base_url orelse "https://api.kimi.com/coding",
-            ) };
-        }
-
         const kind = classifyProvider(provider_name);
         return switch (kind) {
             .anthropic_provider => .{ .anthropic = anthropic.AnthropicProvider.init(
@@ -1116,10 +1103,6 @@ test "ProviderHolder.fromConfig routes to correct variant" {
     try std.testing.expectEqualStrings("https://api.xiaomimimo.com/v1", h6d.compatible.base_url);
     try std.testing.expect(h6d.compatible.auth_style == .custom);
     try std.testing.expectEqualStrings("api-key", h6d.compatible.custom_header.?);
-    var h6e = ProviderHolder.fromConfig(alloc, "kimi-code", "test-key", null, true, null, null, false);
-    defer h6e.deinit();
-    try std.testing.expect(h6e == .anthropic);
-    try std.testing.expectEqualStrings("https://api.kimi.com/coding", h6e.anthropic.base_url);
     // openai-codex
     var h7 = ProviderHolder.fromConfig(alloc, "openai-codex", null, null, true, null, null, false, null);
     defer h7.deinit();

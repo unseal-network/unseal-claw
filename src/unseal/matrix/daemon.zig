@@ -2,6 +2,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const std_compat = @import("compat");
 const client_mod = @import("client.zig");
 const events_mod = @import("events.zig");
 const a2d_debug_mod = @import("../runtime/a2d_debug.zig");
@@ -350,7 +351,7 @@ pub const ToDeviceSubscription = struct {
         const deadline: ?i64 = if (timeout_ms == 0)
             null
         else
-            std.time.milliTimestamp() + @as(i64, @intCast(timeout_ms));
+            std_compat.time.milliTimestamp() + @as(i64, @intCast(timeout_ms));
 
         while (true) {
             var rows = try self.daemon.store.listInboxToDeviceEventsAfter(
@@ -370,7 +371,7 @@ pub const ToDeviceSubscription = struct {
 
             allocator.free(rows);
             if (timeout_ms == 0) return null;
-            const now = std.time.milliTimestamp();
+            const now = std_compat.time.milliTimestamp();
             if (deadline != null and now >= deadline.?) return null;
             const remaining_ms: i64 = deadline.? - now;
             const sleep_ms: i64 = @min(remaining_ms, 10);
@@ -907,7 +908,7 @@ pub const MatrixDaemon = struct {
             self.clearDeviceKeyRefreshFailure();
         }
         try self.dispatchPendingEvents(allocator, pending_dispatches.items);
-        try self.store.recordSuccessfulSyncAt(sync_result.next_batch, std.time.milliTimestamp());
+        try self.store.recordSuccessfulSyncAt(sync_result.next_batch, std_compat.time.milliTimestamp());
         self.refreshSharedHealthRegistry();
     }
 
@@ -1182,7 +1183,7 @@ pub const MatrixDaemon = struct {
         allocator: std.mem.Allocator,
         receipt_events: []const client_mod.ReceiptEvent,
     ) !void {
-        const received_at_ms = std.time.milliTimestamp();
+        const received_at_ms = std_compat.time.milliTimestamp();
         _ = allocator;
         for (receipt_events) |receipt| {
             try self.store.insertRoomReceipt(
@@ -1729,7 +1730,7 @@ fn openTestStore() !struct {
     var tmp_dir = std.testing.tmpDir(.{});
     errdefer tmp_dir.cleanup();
 
-    const tmp_path = try tmp_dir.dir.realpathAlloc(std.testing.allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp_dir.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(tmp_path);
 
     const db_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/matrix.db", .{tmp_path});
@@ -3067,7 +3068,7 @@ test "MatrixDaemon.run retries transient sync failures and eventually stops afte
     test_store.store.close();
     store_closed = true;
 
-    const tmp_path = try test_store.tmp_dir.dir.realpathAlloc(std.testing.allocator, ".");
+    const tmp_path = try test_store.std_compat.fs.Dir.wrap(tmp_dir.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(tmp_path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ tmp_path, "matrix.db" });
     defer std.testing.allocator.free(db_path);

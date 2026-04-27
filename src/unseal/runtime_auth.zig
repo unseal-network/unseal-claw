@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 const setup = @import("setup.zig");
 
 pub const RuntimeAuthConfig = struct {
@@ -146,7 +147,7 @@ test "RuntimeAuth refreshes access token and persists credentials" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
@@ -208,7 +209,7 @@ test "RuntimeAuth refresh keeps old token if persistence fails" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     var auth = try RuntimeAuth.initOwned(allocator, .{

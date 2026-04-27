@@ -1,4 +1,3 @@
-
 //! Daemon — main event loop with component supervision.
 //!
 //! Mirrors ZeroClaw's daemon module:
@@ -7,15 +6,18 @@
 //!   - Periodic state file writing (daemon_state.json)
 //!   - Ctrl+C graceful shutdown
 
-const builtin = @import("builtin");
 const std = @import("std");
+const std_compat = @import("compat");
+const builtin = @import("builtin");
 const health = @import("health.zig");
 const Config = @import("config.zig").Config;
 const CronScheduler = @import("cron.zig").CronScheduler;
 const cron = @import("cron.zig");
+const agent_runner = @import("agent_runner.zig");
 const bus_mod = @import("bus.zig");
 const channels_mod = @import("channels/root.zig");
 const dispatch = @import("channels/dispatch.zig");
+const channel_outbox = @import("channels/outbox.zig");
 const channel_loop = @import("channel_loop.zig");
 const channel_manager = @import("channel_manager.zig");
 const agent_routing = @import("agent_routing.zig");
@@ -25,6 +27,7 @@ const heartbeat_mod = @import("heartbeat.zig");
 const inbound_debounce = @import("inbound_debounce.zig");
 const interaction_choices = @import("interactions/choices.zig");
 const memory_mod = @import("memory/root.zig");
+const outbound = @import("outbound.zig");
 const bootstrap_mod = @import("bootstrap/root.zig");
 const onboard = @import("onboard.zig");
 const streaming = @import("streaming.zig");
@@ -37,13 +40,13 @@ const observability = @import("observability.zig");
 
 const log = std.log.scoped(.daemon);
 
-fn testStdoutFile() @import("std").fs.File {
-    // Regression: zig test --listen=- uses stdout for the test protocol.
-    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
-}
-
 /// How often the daemon state file is flushed (seconds).
 const STATUS_FLUSH_SECONDS: u64 = 5;
+
+/// Default heartbeat prompt sent to the agent when HEARTBEAT.md has tasks.
+const DEFAULT_HEARTBEAT_PROMPT =
+    "Read HEARTBEAT.md if it exists (workspace context). Follow it strictly. " ++
+    "Do not infer or repeat old tasks from prior chats. If nothing needs attention, reply HEARTBEAT_OK.";
 
 /// Daemon heartbeat initializes memory/bootstrap runtime state before it
 /// settles into its periodic loop, so it needs the session-turn budget.
@@ -107,10 +110,17 @@ pub const DaemonState = struct {
 /// Compute the path to daemon_state.json from config.
 pub fn stateFilePath(allocator: std.mem.Allocator, config: *const Config) ![]u8 {
     // Use config directory (parent of config_path)
-    if (std.fs.path.dirname(config.config_path)) |dir| {
-        return std.fs.path.join(allocator, &.{ dir, "daemon_state.json" });
+    if (std_compat.fs.path.dirname(config.config_path)) |dir| {
+        return std_compat.fs.path.join(allocator, &.{ dir, "daemon_state.json" });
     }
     return allocator.dupe(u8, "daemon_state.json");
+}
+
+pub fn outboundDeliveryPath(allocator: std.mem.Allocator, config: *const Config) ![]u8 {
+    if (std_compat.fs.path.dirname(config.config_path)) |dir| {
+        return std_compat.fs.path.join(allocator, &.{ dir, "state", "outbound_delivery.json" });
+    }
+    return allocator.dupe(u8, "outbound_delivery.json");
 }
 
 /// Write daemon state to disk as JSON.
@@ -120,12 +130,12 @@ pub fn writeStateFile(allocator: std.mem.Allocator, path: []const u8, state: *co
 
     try buf.appendSlice(allocator, "{\n");
     try buf.appendSlice(allocator, "  \"status\": \"running\",\n");
-    try std.fmt.format(buf.writer(allocator), "  \"gateway\": \"{s}:{d}\",\n", .{ state.gateway_host, state.gateway_port });
+    try buf.print(allocator, "  \"gateway\": \"{s}:{d}\",\n", .{ state.gateway_host, state.gateway_port });
 
     // Tunnel info
-    try std.fmt.format(buf.writer(allocator), "  \"tunnel_provider\": \"{s}\",\n", .{state.tunnel_provider});
+    try buf.print(allocator, "  \"tunnel_provider\": \"{s}\",\n", .{state.tunnel_provider});
     if (state.tunnel_url) |url| {
-        try std.fmt.format(buf.writer(allocator), "  \"tunnel_url\": \"{s}\",\n", .{url});
+        try buf.print(allocator, "  \"tunnel_url\": \"{s}\",\n", .{url});
     } else {
         try buf.appendSlice(allocator, "  \"tunnel_url\": null,\n");
     }
@@ -137,14 +147,14 @@ pub fn writeStateFile(allocator: std.mem.Allocator, path: []const u8, state: *co
         if (comp_opt) |comp| {
             if (!first) try buf.appendSlice(allocator, ",\n");
             first = false;
-            try std.fmt.format(buf.writer(allocator),
+            try buf.print(allocator,
                 \\    {{"name": "{s}", "running": {}, "restart_count": {d}}}
             , .{ comp.name, comp.running, comp.restart_count });
         }
     }
     try buf.appendSlice(allocator, "\n  ]\n}\n");
 
-    const file = try std.fs.createFileAbsolute(path, .{});
+    const file = try std_compat.fs.createFileAbsolute(path, .{});
     defer file.close();
     try file.writeAll(buf.items);
 }
@@ -171,6 +181,37 @@ pub fn requestShutdown() void {
 /// Check if shutdown has been requested.
 pub fn isShutdownRequested() bool {
     return shutdown_requested.load(.acquire);
+}
+
+fn heartbeatDeliveryConfig(config: *const Config) ?cron.DeliveryConfig {
+    if (config.heartbeat.delivery_mode == null and
+        config.heartbeat.delivery_channel == null and
+        config.heartbeat.delivery_to == null and
+        config.heartbeat.delivery_account_id == null and
+        config.heartbeat.delivery_peer_kind == null and
+        config.heartbeat.delivery_peer_id == null and
+        config.heartbeat.delivery_thread_id == null and
+        config.heartbeat.delivery_best_effort)
+    {
+        return null;
+    }
+
+    return cron.enrichDeliveryRouting(.{
+        .mode = if (config.heartbeat.delivery_mode) |raw|
+            cron.DeliveryMode.parse(raw)
+        else
+            .none,
+        .channel = config.heartbeat.delivery_channel,
+        .account_id = config.heartbeat.delivery_account_id,
+        .to = config.heartbeat.delivery_to,
+        .peer_kind = if (config.heartbeat.delivery_peer_kind) |raw|
+            channel_adapters.parsePeerKind(raw)
+        else
+            null,
+        .peer_id = config.heartbeat.delivery_peer_id,
+        .thread_id = config.heartbeat.delivery_thread_id,
+        .best_effort = config.heartbeat.delivery_best_effort,
+    });
 }
 
 fn recordGatewayFailure(err: anyerror, state: *DaemonState) void {
@@ -203,7 +244,7 @@ fn gatewayThread(allocator: std.mem.Allocator, config: *const Config, host: []co
 
 /// Heartbeat thread — periodically writes state file, checks health, and
 /// runs HEARTBEAT.md polling ticks on the configured heartbeat interval.
-fn heartbeatThread(allocator: std.mem.Allocator, config: *const Config, state: *DaemonState) void {
+fn heartbeatThread(allocator: std.mem.Allocator, config: *const Config, state: *DaemonState, event_bus: *bus_mod.Bus) void {
     const state_path = stateFilePath(allocator, config) catch return;
     defer allocator.free(state_path);
 
@@ -229,29 +270,53 @@ fn heartbeatThread(allocator: std.mem.Allocator, config: *const Config, state: *
     defer if (heartbeat_engine.bootstrap_provider) |bp| bp.deinit();
 
     const heartbeat_interval_ns: i128 = @as(i128, @intCast(heartbeat_engine.interval_minutes)) * 60 * std.time.ns_per_s;
-    var next_heartbeat_tick_at_ns: i128 = std.time.nanoTimestamp() + heartbeat_interval_ns;
+    var next_heartbeat_tick_at_ns: i128 = std_compat.time.nanoTimestamp() + heartbeat_interval_ns;
 
     while (!isShutdownRequested()) {
         writeStateFile(allocator, state_path, state) catch {};
         health.markComponentOk("heartbeat");
 
-        const now_ns = std.time.nanoTimestamp();
+        const now_ns = std_compat.time.nanoTimestamp();
         if (heartbeat_engine.enabled and now_ns >= next_heartbeat_tick_at_ns) {
             const tick_result = heartbeat_engine.tick(allocator) catch |err| {
                 log.warn("heartbeat tick failed: {s}", .{@errorName(err)});
                 next_heartbeat_tick_at_ns = now_ns + heartbeat_interval_ns;
-                std.Thread.sleep(STATUS_FLUSH_SECONDS * std.time.ns_per_s);
+                std_compat.thread.sleep(STATUS_FLUSH_SECONDS * std.time.ns_per_s);
                 continue;
             };
             switch (tick_result.outcome) {
-                .processed => log.info("heartbeat tick loaded {d} task(s) from HEARTBEAT.md", .{tick_result.task_count}),
+                .processed => {
+                    log.info("heartbeat tick loaded {d} task(s), dispatching agent", .{tick_result.task_count});
+                    if (builtin.is_test) {
+                        log.info("heartbeat: test mode, skipping agent dispatch", .{});
+                    } else {
+                        const delivery = heartbeatDeliveryConfig(config);
+                        const prompt = config.heartbeat.prompt orelse DEFAULT_HEARTBEAT_PROMPT;
+                        const result = agent_runner.run(allocator, config.workspace_dir, prompt, config.heartbeat.model, config.heartbeat.timeout_secs) catch |err| {
+                            log.warn("heartbeat agent dispatch failed: {s}", .{@errorName(err)});
+                            if (delivery) |cfg| {
+                                const failure_output = std.fmt.allocPrint(allocator, "heartbeat agent dispatch failed: {s}", .{@errorName(err)}) catch null;
+                                defer if (failure_output) |msg| allocator.free(msg);
+                                _ = cron.deliverResult(allocator, cfg, failure_output orelse "heartbeat agent dispatch failed", false, event_bus) catch {};
+                            }
+                            next_heartbeat_tick_at_ns = now_ns + heartbeat_interval_ns;
+                            std_compat.thread.sleep(STATUS_FLUSH_SECONDS * std.time.ns_per_s);
+                            continue;
+                        };
+                        defer allocator.free(result.output);
+                        log.info("heartbeat agent completed (success={}, output_len={})", .{ result.success, result.output.len });
+                        if (delivery) |cfg| {
+                            _ = cron.deliverResult(allocator, cfg, result.output, result.success, event_bus) catch {};
+                        }
+                    }
+                },
                 .skipped_empty_file => log.debug("heartbeat tick skipped: HEARTBEAT.md has no actionable content", .{}),
                 .skipped_missing_file => log.debug("heartbeat tick skipped: HEARTBEAT.md is missing", .{}),
             }
             next_heartbeat_tick_at_ns = now_ns + heartbeat_interval_ns;
         }
 
-        std.Thread.sleep(STATUS_FLUSH_SECONDS * std.time.ns_per_s);
+        std_compat.thread.sleep(STATUS_FLUSH_SECONDS * std.time.ns_per_s);
     }
 }
 
@@ -498,7 +563,7 @@ fn schedulerThread(allocator: std.mem.Allocator, config: *const Config, state: *
             };
 
             if (snapshot_ok) {
-                const changed = scheduler.tick(std.time.timestamp(), event_bus);
+                const changed = scheduler.tick(std_compat.time.timestamp(), event_bus);
                 if (changed) {
                     mergeSchedulerTickChangesAndSave(allocator, &scheduler, &before_tick) catch |err| {
                         log.warn("scheduler merge-save failed: {}", .{err});
@@ -512,7 +577,7 @@ fn schedulerThread(allocator: std.mem.Allocator, config: *const Config, state: *
         if (!snapshot_ok) {
             var snapshot_sleep: u64 = 0;
             while (snapshot_sleep < poll_secs and !isShutdownRequested()) : (snapshot_sleep += 1) {
-                std.Thread.sleep(std.time.ns_per_s);
+                std_compat.thread.sleep(std.time.ns_per_s);
             }
             continue;
         }
@@ -522,7 +587,7 @@ fn schedulerThread(allocator: std.mem.Allocator, config: *const Config, state: *
 
         var slept: u64 = 0;
         while (slept < poll_secs and !isShutdownRequested()) : (slept += 1) {
-            std.Thread.sleep(std.time.ns_per_s);
+            std_compat.thread.sleep(std.time.ns_per_s);
         }
     }
 }
@@ -603,6 +668,9 @@ fn parseInboundMetadata(allocator: std.mem.Allocator, metadata_json: ?[]const u8
         }
         if (pm.value.object.get("message_id")) |v| {
             if (v == .string and v.string.len > 0) parsed.fields.message_id = v.string;
+        }
+        if (pm.value.object.get("replace_message")) |v| {
+            if (v == .bool) parsed.fields.replace_message = v.bool;
         }
         if (pm.value.object.get("guild_id")) |v| {
             if (v == .string) parsed.fields.guild_id = v.string;
@@ -990,6 +1058,62 @@ fn makeAssistantReplyOutbound(
     return msg;
 }
 
+const AssistantReplyPayload = struct {
+    text: []u8,
+    choices: []outbound.Choice,
+
+    fn deinit(self: *AssistantReplyPayload, allocator: std.mem.Allocator) void {
+        allocator.free(self.text);
+        for (self.choices) |choice| choice.deinit(allocator);
+        allocator.free(self.choices);
+    }
+
+    fn payload(self: *const AssistantReplyPayload) outbound.Payload {
+        return .{
+            .text = self.text,
+            .choices = self.choices,
+        };
+    }
+};
+
+fn makeAssistantReplyPayload(allocator: std.mem.Allocator, reply: []const u8) !AssistantReplyPayload {
+    if (std.mem.indexOf(u8, reply, interaction_choices.START_TAG) == null) {
+        return .{
+            .text = try allocator.dupe(u8, reply),
+            .choices = try allocator.alloc(outbound.Choice, 0),
+        };
+    }
+
+    var parsed = try interaction_choices.parseAssistantChoices(allocator, reply);
+    defer parsed.deinit(allocator);
+
+    const choices = if (parsed.choices) |choices| blk: {
+        const duped = try allocator.alloc(outbound.Choice, choices.options.len);
+        var i: usize = 0;
+        errdefer {
+            for (duped[0..i]) |choice| choice.deinit(allocator);
+            allocator.free(duped);
+        }
+        while (i < choices.options.len) : (i += 1) {
+            duped[i] = .{
+                .id = try allocator.dupe(u8, choices.options[i].id),
+                .label = try allocator.dupe(u8, choices.options[i].label),
+                .submit_text = try allocator.dupe(u8, choices.options[i].submit_text),
+            };
+        }
+        break :blk duped;
+    } else try allocator.alloc(outbound.Choice, 0);
+    errdefer {
+        for (choices) |choice| choice.deinit(allocator);
+        allocator.free(choices);
+    }
+
+    return .{
+        .text = try allocator.dupe(u8, parsed.visible_text),
+        .choices = choices,
+    };
+}
+
 fn makeStreamingSinkForChannel(
     streaming_supported: bool,
     raw_sink: streaming.Sink,
@@ -1169,6 +1293,38 @@ fn inboundDispatcherThread(
             };
             defer allocator.free(reply);
 
+            if ((parsed_meta.fields.replace_message orelse false) and parsed_meta.fields.message_id != null) {
+                if (outbound_channel) |channel| {
+                    var payload = makeAssistantReplyPayload(allocator, reply) catch |err| {
+                        log.warn("failed to build edit payload: {}", .{err});
+                        const out = makeAssistantReplyOutbound(
+                            allocator,
+                            msg.channel,
+                            outbound_account_id,
+                            msg.chat_id,
+                            reply,
+                            outbound_draft_id,
+                        ) catch continue;
+                        event_bus.publishOutbound(out) catch |publish_err| {
+                            out.deinit(allocator);
+                            log.err("inbound dispatch publishOutbound failed: {}", .{publish_err});
+                        };
+                        continue;
+                    };
+                    defer payload.deinit(allocator);
+
+                    if (channel.editMessage(.{
+                        .target = msg.chat_id,
+                        .message_id = parsed_meta.fields.message_id.?,
+                        .payload = payload.payload(),
+                    })) |_| {
+                        continue;
+                    } else |err| {
+                        log.warn("editMessage failed; falling back to normal outbound: {}", .{err});
+                    }
+                }
+            }
+
             const out = makeAssistantReplyOutbound(
                 allocator,
                 msg.channel,
@@ -1261,18 +1417,12 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     const has_supervised_channels = hasSupervisedChannels(config);
     const has_runtime_dependent_channels = channel_catalog.hasRuntimeDependentChannels(config);
 
-    const is_unseal_mode = config.isUnsealMode();
-
     var state = DaemonState{
         .started = true,
         .gateway_host = host,
         .gateway_port = port,
     };
-    if (!is_unseal_mode) {
-        state.addComponent("gateway");
-    } else {
-        health.markComponentOk("gateway");
-    }
+    state.addComponent("gateway");
 
     if (has_supervised_channels) {
         state.addComponent("channels");
@@ -1290,20 +1440,16 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     var tunnel = startConfiguredTunnel(allocator, config, host, port, &state);
 
     var stdout_buf: [4096]u8 = undefined;
-    var bw = testStdoutFile().writer(&stdout_buf);
+    var bw = std_compat.fs.File.stdout().writer(&stdout_buf);
     const stdout = &bw.interface;
-    if (is_unseal_mode) {
-        try stdout.print("unseal runtime started\n", .{});
-    } else {
-        try stdout.print("nullclaw gateway runtime started\n", .{});
-        try stdout.print("  Gateway:  http://{s}:{d}\n", .{ state.gateway_host, state.gateway_port });
-        if (state.tunnel_url) |url| {
-            try stdout.print("  Tunnel:   {s} ({s})\n", .{ url, state.tunnel_provider });
-        }
+    try stdout.print("nullclaw gateway runtime started\n", .{});
+    try stdout.print("  Gateway:  http://{s}:{d}\n", .{ state.gateway_host, state.gateway_port });
+    if (state.tunnel_url) |url| {
+        try stdout.print("  Tunnel:   {s} ({s})\n", .{ url, state.tunnel_provider });
     }
     try stdout.print("  Components: {d} active\n", .{state.component_count});
     try stdout.flush();
-    if (!is_unseal_mode) config.printModelConfig();
+    config.printModelConfig();
     try stdout.print("  Ctrl+C to stop\n\n", .{});
     try stdout.flush();
 
@@ -1317,22 +1463,19 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     // Event bus (created before gateway+scheduler so all threads can publish)
     var event_bus = bus_mod.Bus.init();
 
-    // Spawn gateway thread (skipped in unseal mode — no HTTP server needed)
-    var gw_thread: ?std.Thread = null;
-    if (!is_unseal_mode) {
-        state.markRunning("gateway");
-        gw_thread = std.Thread.spawn(.{ .stack_size = thread_stacks.DAEMON_SERVICE_STACK_SIZE }, gatewayThread, .{ allocator, config, host, port, &state, &event_bus }) catch |err| {
-            state.markError("gateway", @errorName(err));
-            try stdout.print("Failed to spawn gateway: {}\n", .{err});
-            return err;
-        };
-    }
+    // Spawn gateway thread
+    state.markRunning("gateway");
+    const gw_thread = std.Thread.spawn(.{ .stack_size = thread_stacks.DAEMON_SERVICE_STACK_SIZE }, gatewayThread, .{ allocator, config, host, port, &state, &event_bus }) catch |err| {
+        state.markError("gateway", @errorName(err));
+        try stdout.print("Failed to spawn gateway: {}\n", .{err});
+        return err;
+    };
 
     // Spawn heartbeat thread
     var hb_thread: ?std.Thread = null;
     if (config.heartbeat.enabled) {
         state.markRunning("heartbeat");
-        if (std.Thread.spawn(.{ .stack_size = HEARTBEAT_THREAD_STACK_SIZE }, heartbeatThread, .{ allocator, config, &state })) |thread| {
+        if (std.Thread.spawn(.{ .stack_size = HEARTBEAT_THREAD_STACK_SIZE }, heartbeatThread, .{ allocator, config, &state, &event_bus })) |thread| {
             hb_thread = thread;
         } else |err| {
             state.markError("heartbeat", @errorName(err));
@@ -1409,12 +1552,23 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     }
 
     var dispatch_stats = dispatch.DispatchStats{};
+    const delivery_path = try outboundDeliveryPath(allocator, config);
+    defer allocator.free(delivery_path);
+    if (std_compat.fs.path.dirname(delivery_path)) |delivery_dir| {
+        std_compat.fs.makeDirAbsolute(delivery_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+    }
+    var delivery_outbox = try channel_outbox.DeliveryOutbox.init(allocator, delivery_path);
+    defer delivery_outbox.deinit();
 
     state.addComponent("outbound_dispatcher");
+    state.addComponent("outbound_delivery");
 
     var dispatcher_thread: ?std.Thread = null;
-    if (std.Thread.spawn(.{ .stack_size = thread_stacks.HEAVY_RUNTIME_STACK_SIZE }, dispatch.runOutboundDispatcher, .{
-        allocator, &event_bus, &channel_registry, &dispatch_stats,
+    if (std.Thread.spawn(.{ .stack_size = thread_stacks.HEAVY_RUNTIME_STACK_SIZE }, dispatch.runOutboundDispatcherWithOutbox, .{
+        allocator, &event_bus, &channel_registry, &dispatch_stats, &delivery_outbox,
     })) |thread| {
         dispatcher_thread = thread;
         state.markRunning("outbound_dispatcher");
@@ -1424,34 +1578,48 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
         stdout.print("Warning: outbound dispatcher thread failed: {}\n", .{err}) catch {};
     }
 
+    var delivery_thread: ?std.Thread = null;
+    if (std.Thread.spawn(.{ .stack_size = thread_stacks.HEAVY_RUNTIME_STACK_SIZE }, dispatch.runDurableOutboundWorker, .{
+        allocator, &delivery_outbox, &channel_registry,
+    })) |thread| {
+        delivery_thread = thread;
+        state.markRunning("outbound_delivery");
+        health.markComponentOk("outbound_delivery");
+    } else |err| {
+        state.markError("outbound_delivery", @errorName(err));
+        stdout.print("Warning: outbound delivery thread failed: {}\n", .{err}) catch {};
+    }
+
     // Main thread: wait for shutdown signal (poll-based)
     while (!isShutdownRequested()) {
-        std.Thread.sleep(1 * std.time.ns_per_s);
+        std_compat.thread.sleep(1 * std.time.ns_per_s);
     }
 
     try stdout.print("\nShutting down...\n", .{});
 
     // Close bus to signal dispatcher to exit
     event_bus.close();
+    delivery_outbox.close();
 
     // Write final state
-    if (!is_unseal_mode) state.markError("gateway", "shutting down");
+    state.markError("gateway", "shutting down");
     writeStateFile(allocator, state_path, &state) catch {};
 
     // Wait for threads
     if (inbound_thread) |t| t.join();
     if (dispatcher_thread) |t| t.join();
+    if (delivery_thread) |t| t.join();
     if (chan_thread) |t| t.join();
     if (sched_thread) |t| t.join();
     if (hb_thread) |t| t.join();
-    if (gw_thread) |t| t.join();
+    gw_thread.join();
 
     // Stop tunnel if running
     if (tunnel) |*t| {
         t.stop();
     }
 
-    try stdout.writeAll(if (is_unseal_mode) "unseal runtime stopped.\n" else "nullclaw gateway runtime stopped.\n");
+    try stdout.print("nullclaw gateway runtime stopped.\n", .{});
 }
 
 // ── Tests ────────────────────────────────────────────────────────
@@ -2403,6 +2571,17 @@ test "parseInboundMetadata extracts message_id and thread_id" {
     try std.testing.expectEqualStrings("1700.0", parsed.fields.thread_id.?);
 }
 
+test "parseInboundMetadata extracts replace_message flag" {
+    var parsed = parseInboundMetadata(
+        std.testing.allocator,
+        "{\"message_id\":\"42\",\"replace_message\":true}",
+    );
+    defer parsed.deinit();
+
+    try std.testing.expectEqualStrings("42", parsed.fields.message_id.?);
+    try std.testing.expectEqual(true, parsed.fields.replace_message.?);
+}
+
 test "parseInboundMetadata extracts discord sender identity fields" {
     var parsed = parseInboundMetadata(
         std.testing.allocator,
@@ -2672,7 +2851,7 @@ test "stateFilePath derives from config_path" {
     };
     const path = try stateFilePath(std.testing.allocator, &config);
     defer std.testing.allocator.free(path);
-    const expected = try std.fs.path.join(std.testing.allocator, &.{ "/home/user/.nullclaw", "daemon_state.json" });
+    const expected = try std_compat.fs.path.join(std.testing.allocator, &.{ "/home/user/.nullclaw", "daemon_state.json" });
     defer std.testing.allocator.free(expected);
     try std.testing.expectEqualStrings(expected, path);
 }
@@ -2702,9 +2881,39 @@ test "scheduler backoff progression" {
 }
 
 test "mergeSchedulerTickChangesAndSave preserves externally added jobs" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const c = @cImport({
+        @cInclude("stdlib.h");
+    });
     const allocator = std.testing.allocator;
     const cmd_runtime = "echo merge_runtime_keep_7d1c";
     const cmd_external = "echo merge_external_add_9a42";
+    const env_name = try allocator.dupeZ(u8, "NULLCLAW_HOME");
+    defer allocator.free(env_name);
+    const previous_home = std_compat.process.getEnvVarOwned(allocator, "NULLCLAW_HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    defer {
+        if (previous_home) |value| {
+            defer allocator.free(value);
+            const value_z = allocator.dupeZ(u8, value) catch unreachable;
+            defer allocator.free(value_z);
+            _ = c.setenv(env_name.ptr, value_z.ptr, 1);
+        } else {
+            _ = c.unsetenv(env_name.ptr);
+        }
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const test_home = try std_compat.fs.path.join(allocator, &.{ base, "nullclaw-home" });
+    defer allocator.free(test_home);
+    const test_home_z = try allocator.dupeZ(u8, test_home);
+    defer allocator.free(test_home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv(env_name.ptr, test_home_z.ptr, 1));
 
     var runtime = CronScheduler.init(allocator, 32, true);
     defer runtime.deinit();
@@ -2730,7 +2939,7 @@ test "mergeSchedulerTickChangesAndSave preserves externally added jobs" {
     _ = try external.addJob("*/5 * * * *", cmd_external);
     try cron.saveJobs(&external);
 
-    _ = loaded.tick(std.time.timestamp(), null);
+    _ = loaded.tick(std_compat.time.timestamp(), null);
     try mergeSchedulerTickChangesAndSave(allocator, &loaded, &before_tick);
 
     var merged = CronScheduler.init(allocator, 64, true);
@@ -2751,8 +2960,64 @@ test "daemon heartbeat thread stack matches session turn budget" {
     try std.testing.expectEqual(thread_stacks.SESSION_TURN_STACK_SIZE, HEARTBEAT_THREAD_STACK_SIZE);
 }
 
+test "heartbeatDeliveryConfig enriches routing" {
+    const config = Config{
+        .workspace_dir = "/tmp",
+        .config_path = "/tmp/config.json",
+        .allocator = std.testing.allocator,
+        .heartbeat = .{
+            .delivery_mode = "always",
+            .delivery_channel = "telegram",
+            .delivery_account_id = "backup",
+            .delivery_to = "-100123:thread:77",
+            .delivery_thread_id = "77",
+            .delivery_best_effort = false,
+        },
+    };
+
+    const delivery = heartbeatDeliveryConfig(&config) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(cron.DeliveryMode.always, delivery.mode);
+    try std.testing.expectEqualStrings("telegram", delivery.channel.?);
+    try std.testing.expectEqualStrings("backup", delivery.account_id.?);
+    try std.testing.expectEqualStrings("-100123:thread:77", delivery.to.?);
+    try std.testing.expectEqual(agent_routing.ChatType.group, delivery.peer_kind.?);
+    try std.testing.expectEqualStrings("-100123", delivery.peer_id.?);
+    try std.testing.expectEqualStrings("77", delivery.thread_id.?);
+    try std.testing.expect(!delivery.best_effort);
+}
+
 test "mergeSchedulerTickChangesAndSave preserves runtime agent fields" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const c = @cImport({
+        @cInclude("stdlib.h");
+    });
     const allocator = std.testing.allocator;
+    const env_name = try allocator.dupeZ(u8, "NULLCLAW_HOME");
+    defer allocator.free(env_name);
+    const previous_home = std_compat.process.getEnvVarOwned(allocator, "NULLCLAW_HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    defer {
+        if (previous_home) |value| {
+            defer allocator.free(value);
+            const value_z = allocator.dupeZ(u8, value) catch unreachable;
+            defer allocator.free(value_z);
+            _ = c.setenv(env_name.ptr, value_z.ptr, 1);
+        } else {
+            _ = c.unsetenv(env_name.ptr);
+        }
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const test_home = try std_compat.fs.path.join(allocator, &.{ base, "nullclaw-home" });
+    defer allocator.free(test_home);
+    const test_home_z = try allocator.dupeZ(u8, test_home);
+    defer allocator.free(test_home_z);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv(env_name.ptr, test_home_z.ptr, 1));
 
     var runtime = CronScheduler.init(allocator, 32, true);
     defer runtime.deinit();
@@ -2786,7 +3051,7 @@ test "mergeSchedulerTickChangesAndSave preserves runtime agent fields" {
     defer external.deinit();
     try cron.saveJobs(&external);
 
-    _ = loaded.tick(std.time.timestamp(), null);
+    _ = loaded.tick(std_compat.time.timestamp(), null);
     try mergeSchedulerTickChangesAndSave(allocator, &loaded, &before_tick);
 
     var merged = CronScheduler.init(allocator, 32, true);
@@ -2954,15 +3219,15 @@ test "writeStateFile produces valid content" {
     // Write to a temp path
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(dir);
-    const path = try std.fs.path.join(std.testing.allocator, &.{ dir, "daemon_state.json" });
+    const path = try std_compat.fs.path.join(std.testing.allocator, &.{ dir, "daemon_state.json" });
     defer std.testing.allocator.free(path);
 
     try writeStateFile(std.testing.allocator, path, &state);
 
     // Read back and verify
-    const file = try std.fs.openFileAbsolute(path, .{});
+    const file = try std_compat.fs.openFileAbsolute(path, .{});
     defer file.close();
     const content = try file.readToEndAlloc(std.testing.allocator, 4096);
     defer std.testing.allocator.free(content);
@@ -2985,14 +3250,14 @@ test "writeStateFile includes tunnel fields" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(dir);
-    const path = try std.fs.path.join(std.testing.allocator, &.{ dir, "daemon_state.json" });
+    const path = try std_compat.fs.path.join(std.testing.allocator, &.{ dir, "daemon_state.json" });
     defer std.testing.allocator.free(path);
 
     try writeStateFile(std.testing.allocator, path, &state);
 
-    const file = try std.fs.openFileAbsolute(path, .{});
+    const file = try std_compat.fs.openFileAbsolute(path, .{});
     defer file.close();
     const content = try file.readToEndAlloc(std.testing.allocator, 4096);
     defer std.testing.allocator.free(content);
@@ -3012,14 +3277,14 @@ test "writeStateFile handles null tunnel_url" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(dir);
-    const path = try std.fs.path.join(std.testing.allocator, &.{ dir, "daemon_state.json" });
+    const path = try std_compat.fs.path.join(std.testing.allocator, &.{ dir, "daemon_state.json" });
     defer std.testing.allocator.free(path);
 
     try writeStateFile(std.testing.allocator, path, &state);
 
-    const file = try std.fs.openFileAbsolute(path, .{});
+    const file = try std_compat.fs.openFileAbsolute(path, .{});
     defer file.close();
     const content = try file.readToEndAlloc(std.testing.allocator, 4096);
     defer std.testing.allocator.free(content);

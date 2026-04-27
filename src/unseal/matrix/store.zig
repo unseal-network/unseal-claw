@@ -5,6 +5,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const std_compat = @import("compat");
 
 pub const c = @cImport({
     @cInclude("sqlite3.h");
@@ -1162,7 +1163,7 @@ pub const MatrixStore = struct {
     }
 
     pub fn setSyncToken(self: *MatrixStore, token: []const u8) !void {
-        try self.setSyncTokenAt(token, std.time.milliTimestamp());
+        try self.setSyncTokenAt(token, std_compat.time.milliTimestamp());
     }
 
     pub fn setSyncTokenAt(self: *MatrixStore, token: []const u8, persisted_at_ms: i64) !void {
@@ -1278,7 +1279,7 @@ pub const MatrixStore = struct {
         const next_generation = current_generation + 1;
 
         try self.setSyncStateInt(RUNTIME_CONTINUITY_GENERATION_KEY, next_generation);
-        try self.setSyncStateInt(RUNTIME_STARTUP_AT_MS_KEY, std.time.milliTimestamp());
+        try self.setSyncStateInt(RUNTIME_STARTUP_AT_MS_KEY, std_compat.time.milliTimestamp());
 
         try execSql(self.db, "COMMIT");
         committed = true;
@@ -1348,7 +1349,7 @@ pub const MatrixStore = struct {
     }
 
     pub fn recordSyncSuccess(self: *MatrixStore) !void {
-        const now_ms = std.time.milliTimestamp();
+        const now_ms = std_compat.time.milliTimestamp();
         const current_token = try self.getSyncToken(self.allocator);
         if (current_token) |token| {
             defer self.allocator.free(token);
@@ -1367,7 +1368,7 @@ pub const MatrixStore = struct {
         var needs_rollback = true;
         defer if (needs_rollback) execSql(self.db, "ROLLBACK") catch {};
 
-        const now_ms = std.time.milliTimestamp();
+        const now_ms = std_compat.time.milliTimestamp();
         try self.ensureRuntimeConfidenceContextAt(now_ms);
         const current_failures = (try self.getSyncStateInt(SYNC_FAILURE_COUNT_KEY)) orelse 0;
         const next_failures = current_failures + 1;
@@ -1401,7 +1402,7 @@ pub const MatrixStore = struct {
     ) !void {
         const normalized_lifecycle_state = normalizeRoomLifecycleState(lifecycle_state);
         const joined_at: ?i64 = if (std.mem.eql(u8, normalized_lifecycle_state, ROOM_LIFECYCLE_JOIN))
-            std.time.milliTimestamp()
+            std_compat.time.milliTimestamp()
         else
             null;
         const sql =
@@ -1505,7 +1506,7 @@ pub const MatrixStore = struct {
             }
         }
 
-        const now_ms = std.time.milliTimestamp();
+        const now_ms = std_compat.time.milliTimestamp();
         const cutoff_ms = if (now_ms > ROOM_KEY_REPAIR_RETENTION_MS) now_ms - ROOM_KEY_REPAIR_RETENTION_MS else 0;
         try self.pruneStaleRoomEventRepairs(cutoff_ms);
 
@@ -1553,7 +1554,7 @@ pub const MatrixStore = struct {
             }
         }
 
-        const now_ms = std.time.milliTimestamp();
+        const now_ms = std_compat.time.milliTimestamp();
         const retry_cutoff_ms = if (now_ms > ROOM_KEY_REPAIR_REQUEST_RETRY_MS) now_ms - ROOM_KEY_REPAIR_REQUEST_RETRY_MS else 0;
 
         const select_sql =
@@ -1642,7 +1643,7 @@ pub const MatrixStore = struct {
         defer _ = c.sqlite3_finalize(stmt);
         try bindText(stmt, 1, sender_key);
         try bindText(stmt, 2, session_id);
-        try bindInt64(stmt, 3, std.time.milliTimestamp());
+        try bindInt64(stmt, 3, std_compat.time.milliTimestamp());
         const step_rc = c.sqlite3_step(stmt);
         if (step_rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -1777,7 +1778,7 @@ pub const MatrixStore = struct {
         try bindTextOrNull(stmt, 5, decrypted_json);
         try bindText(stmt, 6, replay_key.sync_batch);
         try bindInt64(stmt, 7, replay_key.sync_batch_index);
-        try bindInt64(stmt, 8, std.time.milliTimestamp());
+        try bindInt64(stmt, 8, std_compat.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -1813,7 +1814,7 @@ pub const MatrixStore = struct {
         try bindText(stmt, 6, replay_key.sync_batch);
         try bindInt64(stmt, 7, replay_key.sync_batch_index);
         try bindTextOrNull(stmt, 8, event.transaction_id);
-        try bindInt64(stmt, 9, std.time.milliTimestamp());
+        try bindInt64(stmt, 9, std_compat.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -2209,7 +2210,7 @@ pub const MatrixStore = struct {
         try bindText(stmt, 1, pickle);
         try bindText(stmt, 2, identity_key);
         try bindText(stmt, 3, signing_key);
-        try bindInt64(stmt, 4, std.time.milliTimestamp());
+        try bindInt64(stmt, 4, std_compat.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -2253,7 +2254,7 @@ pub const MatrixStore = struct {
         try bindText(stmt, 1, session_id);
         try bindText(stmt, 2, sender_key);
         try bindText(stmt, 3, pickle);
-        try bindInt64(stmt, 4, std.time.milliTimestamp());
+        try bindInt64(stmt, 4, std_compat.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -2299,7 +2300,7 @@ pub const MatrixStore = struct {
         try bindText(stmt, 1, sender_key);
         try bindText(stmt, 2, session_id);
         try bindText(stmt, 3, pickle);
-        try bindInt64(stmt, 4, std.time.milliTimestamp());
+        try bindInt64(stmt, 4, std_compat.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -2808,7 +2809,7 @@ pub const MatrixStore = struct {
         }
 
         try self.clearRecoveryNeededState();
-        try self.setSyncStateInt(RUNTIME_LAST_RECOVERY_AT_MS_KEY, std.time.milliTimestamp());
+        try self.setSyncStateInt(RUNTIME_LAST_RECOVERY_AT_MS_KEY, std_compat.time.milliTimestamp());
 
         try execSql(self.db, "COMMIT");
         committed = true;
@@ -2886,7 +2887,7 @@ pub const MatrixStore = struct {
         const stored_error_name = error_name[0..@min(error_name.len, MAX_SYNC_FAILURE_ERROR_NAME_BYTES)];
         const stored_error_message = error_message[0..@min(error_message.len, MAX_SYNC_FAILURE_ERROR_MESSAGE_BYTES)];
 
-        try self.setSyncStateInt(DEVICE_KEY_REFRESH_FAILURE_AT_MS_KEY, std.time.milliTimestamp());
+        try self.setSyncStateInt(DEVICE_KEY_REFRESH_FAILURE_AT_MS_KEY, std_compat.time.milliTimestamp());
         try self.setSyncStateText(DEVICE_KEY_REFRESH_FAILURE_USER_ID_KEY, user_id);
         try self.setSyncStateText(DEVICE_KEY_REFRESH_FAILURE_ERROR_NAME_KEY, stored_error_name);
         try self.setSyncStateText(DEVICE_KEY_REFRESH_FAILURE_ERROR_MESSAGE_KEY, stored_error_message);
@@ -2914,15 +2915,15 @@ pub const MatrixStore = struct {
     }
 
     pub fn recordRoomKeyImport(self: *MatrixStore) !void {
-        try self.setSyncStateInt(ROOM_KEY_LAST_IMPORT_AT_MS_KEY, std.time.milliTimestamp());
+        try self.setSyncStateInt(ROOM_KEY_LAST_IMPORT_AT_MS_KEY, std_compat.time.milliTimestamp());
     }
 
     pub fn recordRoomKeyRequest(self: *MatrixStore) !void {
-        try self.setSyncStateInt(ROOM_KEY_LAST_REQUEST_AT_MS_KEY, std.time.milliTimestamp());
+        try self.setSyncStateInt(ROOM_KEY_LAST_REQUEST_AT_MS_KEY, std_compat.time.milliTimestamp());
     }
 
     pub fn recordRoomKeyWithheld(self: *MatrixStore) !void {
-        try self.setSyncStateInt(ROOM_KEY_LAST_WITHHELD_AT_MS_KEY, std.time.milliTimestamp());
+        try self.setSyncStateInt(ROOM_KEY_LAST_WITHHELD_AT_MS_KEY, std_compat.time.milliTimestamp());
     }
 
     pub fn recordRoomKeyBackupStatus(self: *MatrixStore, status: RoomKeyBackupStatusInput) !void {
@@ -2980,7 +2981,7 @@ pub const MatrixStore = struct {
         try bindText(stmt, 1, room_id);
         try bindText(stmt, 2, session_id);
         try bindText(stmt, 3, version);
-        try bindInt64(stmt, 4, std.time.milliTimestamp());
+        try bindInt64(stmt, 4, std_compat.time.milliTimestamp());
         const step_rc = c.sqlite3_step(stmt);
         if (step_rc != c.SQLITE_DONE) return error.StepFailed;
 
@@ -3409,7 +3410,7 @@ pub const MatrixStore = struct {
         }
         try self.setSyncStateInt(VERIFICATION_SSSS_DEFAULT_KEY_PRESENT_KEY, if (bundle.trust.verification.ssss_default_key_present) 1 else 0);
         try self.setSyncStateInt(VERIFICATION_RECOVERY_KEY_PATH_AVAILABLE_KEY, if (bundle.trust.verification.recovery_key_path_available) 1 else 0);
-        try self.setSyncStateInt(RUNTIME_LAST_RECOVERY_AT_MS_KEY, std.time.milliTimestamp());
+        try self.setSyncStateInt(RUNTIME_LAST_RECOVERY_AT_MS_KEY, std_compat.time.milliTimestamp());
 
         try execSql(self.db, "COMMIT");
         committed = true;
@@ -3950,7 +3951,7 @@ pub const MatrixStore = struct {
 test "MatrixStore: open and close" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -3961,7 +3962,7 @@ test "MatrixStore: open and close" {
 test "MatrixStore: sync token round-trip" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -3990,7 +3991,7 @@ test "MatrixStore: sync token round-trip" {
 test "MatrixStore: sync health failure persists and clears across reopen" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4039,7 +4040,7 @@ test "MatrixStore: sync health failure persists and clears across reopen" {
 test "MatrixStore: legacy sync success refreshes persisted token snapshot when present" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4073,7 +4074,7 @@ test "MatrixStore: legacy sync success refreshes persisted token snapshot when p
 test "MatrixStore: runtime confidence markers capture startup, failure, and recovery transitions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4134,7 +4135,7 @@ test "MatrixStore: runtime confidence markers capture startup, failure, and reco
 test "MatrixStore: profile scope persists across reopen" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4160,7 +4161,7 @@ test "MatrixStore: profile scope persists across reopen" {
 test "MatrixStore: olm account save and load" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4177,7 +4178,7 @@ test "MatrixStore: olm account save and load" {
 test "MatrixStore: replaceOlmSession keeps one row per sender" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4207,7 +4208,7 @@ test "MatrixStore: replaceOlmSession keeps one row per sender" {
 test "MatrixStore: resetOlmSessionsForSenderKey clears active and pending sessions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4235,7 +4236,7 @@ test "MatrixStore: resetOlmSessionsForSenderKey clears active and pending sessio
 test "MatrixStore: deleteMegolmOutbound removes room session" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4253,7 +4254,7 @@ test "MatrixStore: deleteMegolmOutbound removes room session" {
 test "MatrixStore: room members round-trip" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4282,7 +4283,7 @@ test "MatrixStore: room members round-trip" {
 test "MatrixStore: room lifecycle queries round-trip joined invite and leave rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4326,7 +4327,7 @@ test "MatrixStore: room lifecycle queries round-trip joined invite and leave row
 test "MatrixStore: unknown room lifecycle values stay unknown instead of join" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4349,7 +4350,7 @@ test "MatrixStore: unknown room lifecycle values stay unknown instead of join" {
 test "MatrixStore: rejoining refreshes joined_at while repeated joins keep it stable" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4372,7 +4373,7 @@ test "MatrixStore: rejoining refreshes joined_at while repeated joins keep it st
 test "MatrixStore: findDirectMessageRoom prefers joined current room over invite-only candidate" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4396,7 +4397,7 @@ test "MatrixStore: findDirectMessageRoom prefers joined current room over invite
 test "MatrixStore: findDirectMessageRoom does not reuse sender invited-only room" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4415,7 +4416,7 @@ test "MatrixStore: findDirectMessageRoom does not reuse sender invited-only room
 test "MatrixStore: direct message route record round-trips" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4435,7 +4436,7 @@ test "MatrixStore: direct message route record round-trips" {
 test "MatrixStore: direct message route record survives restart without default drift" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4464,7 +4465,7 @@ test "MatrixStore: direct message route record survives restart without default 
 test "MatrixStore: direct message route load normalizes legacy repaired resolution" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4484,7 +4485,7 @@ test "MatrixStore: direct message route load normalizes legacy repaired resoluti
 test "MatrixStore: direct message route validation requires joined target membership" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4509,7 +4510,7 @@ test "MatrixStore: direct message route validation requires joined target member
 test "MatrixStore: room state round-trip and upsert" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4533,7 +4534,7 @@ test "MatrixStore: room state round-trip and upsert" {
 test "MatrixStore: otk count round-trip and upsert" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4550,7 +4551,7 @@ test "MatrixStore: otk count round-trip and upsert" {
 test "MatrixStore: device key list and delete round-trip" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4581,7 +4582,7 @@ test "MatrixStore: device key list and delete round-trip" {
 test "MatrixStore: verification success markers round-trip" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4626,7 +4627,7 @@ test "MatrixStore: recovery key bundle export includes olm megolm and trust payl
     // Regression: export must carry the bounded local state needed for recovery.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "export.db" });
     defer std.testing.allocator.free(db_path);
@@ -4694,7 +4695,7 @@ test "MatrixStore: recovery key bundle import restores usable local state" {
     // that KeyManager.loadFromStore expects on startup.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const source_db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "source.db" });
     defer std.testing.allocator.free(source_db_path);
@@ -4791,7 +4792,7 @@ test "MatrixStore: malformed recovery key imports are rejected explicitly" {
     // Regression: malformed bundles must fail before any key-table mutation.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "malformed.db" });
     defer std.testing.allocator.free(db_path);
@@ -4811,7 +4812,7 @@ test "MatrixStore: malformed recovery key imports are rejected explicitly" {
 test "MatrixStore: runtime operator markers round-trip and counts reflect local state" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4885,7 +4886,7 @@ test "MatrixStore: runtime operator markers round-trip and counts reflect local 
 test "MatrixStore: room key backup status persists across reopen" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4921,7 +4922,7 @@ test "MatrixStore: prunes stale room key repair rows when recording candidates" 
     // Regression: room_key_repairs must be pruned locally so stale repair metadata cannot grow forever.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4940,7 +4941,7 @@ test "MatrixStore: stale requested room key repairs become eligible again after 
     // Regression: requested rows must not remain terminal forever after a transport-level send.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -4977,8 +4978,8 @@ test "MatrixStore: stale requested room key repairs become eligible again after 
         defer _ = c.sqlite3_finalize(stmt);
         try bindText(stmt, 1, "$repair-retry");
         // Regression: avoid a 1ms boundary race with reserveNextRoomEventRepairRequest's
-        // internal std.time.milliTimestamp() call by pinning this row as freshly requested.
-        try bindInt64(stmt, 2, std.time.milliTimestamp());
+        // internal std_compat.time.milliTimestamp() call by pinning this row as freshly requested.
+        try bindInt64(stmt, 2, std_compat.time.milliTimestamp());
         const step_rc = c.sqlite3_step(stmt);
         if (step_rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -4993,7 +4994,7 @@ test "MatrixStore: stale requested room key repairs become eligible again after 
         if (rc != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
         try bindText(stmt, 1, "$repair-retry");
-        try bindInt64(stmt, 2, std.time.milliTimestamp() - ROOM_KEY_REPAIR_REQUEST_RETRY_MS - 1);
+        try bindInt64(stmt, 2, std_compat.time.milliTimestamp() - ROOM_KEY_REPAIR_REQUEST_RETRY_MS - 1);
         const step_rc = c.sqlite3_step(stmt);
         if (step_rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -5006,7 +5007,7 @@ test "MatrixStore: stale requested room key repairs become eligible again after 
 test "MatrixStore: getRecentRoomEvents returns ordered results" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -5029,7 +5030,7 @@ test "MatrixStore: getRecentRoomEvents returns ordered results" {
 test "MatrixStore: getRecentRoomEvents preserves insertion order for equal timestamps" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -5056,7 +5057,7 @@ test "MatrixStore: getRecentRoomEvents preserves insertion order for equal times
 test "MatrixStore: inbox rows round-trip transaction_id and cursor after journal_id" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -5105,7 +5106,7 @@ test "MatrixStore: inbox rows round-trip transaction_id and cursor after journal
 test "MatrixStore: inbox replay dedupes on sync batch and index" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -5142,7 +5143,7 @@ test "MatrixStore: inbox replay dedupes on sync batch and index" {
 test "MatrixStore: migrates legacy duplicate to-device rows before creating unique index" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "legacy.db" });
     defer std.testing.allocator.free(db_path);
@@ -5184,7 +5185,7 @@ test "MatrixStore: migrates legacy duplicate to-device rows before creating uniq
 test "MatrixStore: repeated non-sync to-device writes dedupe with synthetic key" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -5226,7 +5227,7 @@ test "MatrixStore: repeated non-sync to-device writes dedupe with synthetic key"
 test "MatrixStore: transaction id does not collapse distinct non-sync payloads" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -5261,7 +5262,7 @@ test "MatrixStore: transaction id does not collapse distinct non-sync payloads" 
 test "MatrixStore: open skips to-device migration once index is present" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -5297,7 +5298,7 @@ test "MatrixStore: open skips to-device migration once index is present" {
 test "MatrixStore: inbox filters by event type and transaction_id" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -5346,7 +5347,7 @@ test "MatrixStore: inbox filters by event type and transaction_id" {
 test "MatrixStore: inbox skips non-important EDU via new API" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -5374,7 +5375,7 @@ test "MatrixStore: inbox skips non-important EDU via new API" {
 test "MatrixStore: to-device inbox filters by inner_type" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -5418,7 +5419,7 @@ test "MatrixStore: to-device inbox filters by inner_type" {
 test "MatrixStore: room_state rows round-trip for a room" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -5444,7 +5445,7 @@ test "MatrixStore: room_state rows round-trip for a room" {
 test "MatrixStore: account_data rows round-trip for account and room scopes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);

@@ -5,6 +5,7 @@
 //! (system prompt), memory_loader.zig (memory enrichment).
 
 const std = @import("std");
+const std_compat = @import("compat");
 const builtin = @import("builtin");
 const log = std.log.scoped(.agent);
 const Config = @import("../config.zig").Config;
@@ -26,8 +27,8 @@ const observability = @import("../observability.zig");
 const Observer = observability.Observer;
 const ObserverEvent = observability.ObserverEvent;
 const SecurityPolicy = @import("../security/policy.zig").SecurityPolicy;
+const util = @import("../util.zig");
 const verbose_mod = @import("../verbose.zig");
-const a2d_debug_mod = @import("../unseal/runtime/a2d_debug.zig");
 
 const cache = memory_mod.cache;
 pub const dispatcher = @import("dispatcher.zig");
@@ -39,11 +40,6 @@ pub const memory_loader = @import("memory_loader.zig");
 pub const commands = @import("commands.zig");
 const ParsedToolCall = dispatcher.ParsedToolCall;
 const ToolExecutionResult = dispatcher.ToolExecutionResult;
-
-fn testStdoutFile() @import("std").fs.File {
-    // Regression: zig test --listen=- uses stdout for the test protocol.
-    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
-}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Constants
@@ -268,7 +264,6 @@ pub const Agent = struct {
     temperature: f64,
     workspace_dir: []const u8,
     workspace_dir_owned: bool = false,
-    extra_skill_roots: []const []const u8 = &.{},
     allowed_paths: []const []const u8 = &.{},
     multimodal_unrestricted: bool = false,
     /// List of models that do not support image/vision input.
@@ -345,11 +340,21 @@ pub const Agent = struct {
     /// Cross-thread interrupt flag used to stop in-flight tool loops.
     interrupt_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Tracks currently running tool and effective interruptions for user-facing reporting.
-    tool_state_mu: std.Thread.Mutex = .{},
+    tool_state_mu: std_compat.sync.Mutex = .{},
     active_tool_name: ?[]u8 = null,
     interrupted_tools: std.ArrayListUnmanaged([]u8) = .empty,
     /// Conversation context for the current turn.
     conversation_context: ?prompt.ConversationContext = null,
+    /// Session-scoped active skill applied to subsequent user messages until cleared.
+    active_skill_name: ?[]const u8 = null,
+    active_skill_name_owned: bool = false,
+    active_skill_description: ?[]const u8 = null,
+    active_skill_description_owned: bool = false,
+    active_skill_instructions: ?[]const u8 = null,
+    active_skill_instructions_owned: bool = false,
+    active_skill_path: ?[]const u8 = null,
+    active_skill_path_owned: bool = false,
+    active_skill_interactive: bool = false,
 
     /// Conversation history — owned, growable list.
     history: std.ArrayListUnmanaged(OwnedMessage) = .empty,
@@ -533,6 +538,10 @@ pub const Agent = struct {
         if (self.pending_exec_command_owned and self.pending_exec_command != null) self.allocator.free(self.pending_exec_command.?);
         if (self.focus_target_owned and self.focus_target != null) self.allocator.free(self.focus_target.?);
         if (self.dock_target_owned and self.dock_target != null) self.allocator.free(self.dock_target.?);
+        if (self.active_skill_name_owned and self.active_skill_name != null) self.allocator.free(self.active_skill_name.?);
+        if (self.active_skill_description_owned and self.active_skill_description != null) self.allocator.free(self.active_skill_description.?);
+        if (self.active_skill_instructions_owned and self.active_skill_instructions != null) self.allocator.free(self.active_skill_instructions.?);
+        if (self.active_skill_path_owned and self.active_skill_path != null) self.allocator.free(self.active_skill_path.?);
         self.tool_state_mu.lock();
         if (self.active_tool_name) |name| self.allocator.free(name);
         self.active_tool_name = null;
@@ -1146,7 +1155,7 @@ pub const Agent = struct {
 
     fn markRouteDegraded(self: *Agent, selection: RouteSelection, err: anyerror) !void {
         if (!self.routeShouldBeDegraded(err)) return;
-        const now_ms = std.time.milliTimestamp();
+        const now_ms = std_compat.time.milliTimestamp();
         const reason = try self.routeDegradeReason(err);
         errdefer self.allocator.free(reason);
 
@@ -1203,7 +1212,7 @@ pub const Agent = struct {
 
     fn routeSelectionForTurn(self: *Agent, user_message: []const u8) ?RouteSelection {
         if (self.model_pinned_by_user or self.model_routes.len == 0) return null;
-        const now_ms = std.time.milliTimestamp();
+        const now_ms = std_compat.time.milliTimestamp();
 
         if (std.mem.indexOf(u8, user_message, "[IMAGE:") != null and self.hasUsableModelRouteHint("vision", now_ms)) {
             return self.routeSelectionForHint(
@@ -1376,7 +1385,8 @@ pub const Agent = struct {
     pub fn formatModelStatus(self: *const Agent) ![]const u8 {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(self.allocator);
-        const w = out.writer(self.allocator);
+        var out_writer: std.Io.Writer.Allocating = .fromArrayList(self.allocator, &out);
+        const w = &out_writer.writer;
 
         try w.print("Current model: {s}\n", .{self.model_name});
         try w.print("Default model: {s}\n", .{self.default_model});
@@ -1478,7 +1488,7 @@ pub const Agent = struct {
             }
         }
 
-        const now_ms = std.time.milliTimestamp();
+        const now_ms = std_compat.time.milliTimestamp();
         if (self.model_routes.len > 0) {
             try w.writeAll("\nAuto routes:");
             for (self.model_routes) |route| {
@@ -1516,6 +1526,7 @@ pub const Agent = struct {
         }
 
         try w.writeAll("\nSwitch: /model <name>");
+        out = out_writer.toArrayList();
         return try out.toOwnedSlice(self.allocator);
     }
 
@@ -1646,7 +1657,6 @@ pub const Agent = struct {
         const workspace_fp: ?u64 = prompt.workspacePromptFingerprint(
             self.allocator,
             self.workspace_dir,
-            self.extra_skill_roots,
             self.bootstrap,
             if (cfg_for_prompt_ptr) |cfg| cfg.identity else null,
         ) catch null;
@@ -1683,28 +1693,46 @@ pub const Agent = struct {
                 .model_name = turn_model_name,
                 .tools = self.tools,
                 .timezone = if (cfg_for_prompt_ptr) |cfg_ptr| cfg_ptr.agent.timezone else "UTC",
-                .extra_skill_roots = self.extra_skill_roots,
                 .capabilities_section = capabilities_section,
                 .conversation_context = self.conversation_context,
                 .bootstrap_provider = self.bootstrap,
                 .identity_config = if (cfg_for_prompt_ptr) |cfg| cfg.identity else null,
                 .observer = self.observer,
             });
-            const final_system = if (self.profile_system_prompt) |profile_prompt|
-                if (profile_prompt.len > 0) blk: {
-                    defer self.allocator.free(full_system);
-                    break :blk try std.fmt.allocPrint(
-                        self.allocator,
-                        "## Agent Profile\n\nProfile: {s}\n\n{s}\n\n{s}",
+            const active_skill_section = try commands.buildActiveSkillPromptSection(self);
+            defer if (active_skill_section) |section| self.allocator.free(section);
+
+            const final_system = blk: {
+                const has_profile_prompt = self.profile_system_prompt != null and self.profile_system_prompt.?.len > 0;
+                if (!has_profile_prompt and active_skill_section == null) break :blk full_system;
+
+                defer self.allocator.free(full_system);
+
+                var composed: std.ArrayListUnmanaged(u8) = .empty;
+                errdefer composed.deinit(self.allocator);
+                var composed_writer: std.Io.Writer.Allocating = .fromArrayList(self.allocator, &composed);
+                const w = &composed_writer.writer;
+
+                if (has_profile_prompt) {
+                    try w.print(
+                        "## Agent Profile\n\nProfile: {s}\n\n{s}",
                         .{
                             self.profile_name orelse "custom",
-                            profile_prompt,
-                            full_system,
+                            self.profile_system_prompt.?,
                         },
                     );
-                } else full_system
-            else
-                full_system;
+                }
+
+                if (active_skill_section) |section| {
+                    if (composed.items.len > 0) try w.writeAll("\n\n");
+                    try w.writeAll(section);
+                }
+
+                if (composed.items.len > 0) try w.writeAll("\n\n");
+                try w.writeAll(full_system);
+                composed = composed_writer.toArrayList();
+                break :blk try composed.toOwnedSlice(self.allocator);
+            };
 
             // Keep exactly one canonical system prompt at history[0].
             // This allows /model to invalidate and refresh the prompt in place.
@@ -1736,7 +1764,7 @@ pub const Agent = struct {
         // Auto-save user message to memory (nanoTimestamp key to avoid collisions within the same second)
         if (self.auto_save) {
             if (self.mem) |mem| {
-                const ts: u128 = @bitCast(std.time.nanoTimestamp());
+                const ts: u128 = @bitCast(std_compat.time.nanoTimestamp());
                 const save_key = std.fmt.allocPrint(self.allocator, "autosave_user_{d}", .{ts}) catch null;
                 if (save_key) |key| {
                     defer self.allocator.free(key);
@@ -1806,9 +1834,10 @@ pub const Agent = struct {
             // Build messages slice for provider (arena-owned; freed at end of iteration)
             const messages = try self.buildProviderMessages(arena, turn_model_name);
 
-            const timer_start = std.time.milliTimestamp();
+            const timer_start = std_compat.time.milliTimestamp();
             const is_streaming = self.stream_callback != null and self.stream_ctx != null and self.provider.supportsStreaming();
             const native_tools_enabled = !is_streaming and self.provider.supportsNativeTools();
+            const include_reasoning = self.reasoning_mode != .off;
 
             // Filter tool specs for this turn (arena-owned; may be self.tool_specs directly if no groups).
             const turn_tool_specs = try self.filterToolSpecsForTurn(arena, effective_user_message);
@@ -1824,14 +1853,6 @@ pub const Agent = struct {
             var response_attempt: u32 = 1;
             providers.clearLastApiErrorDetail();
             if (is_streaming) {
-                // NOTE: No unit test for this debug-only log path. It is gated
-                // by UNSEAL_A2D_DEBUG and intended for live A2D crash isolation.
-                if (a2d_debug_mod.isA2DDebugEnabled()) {
-                    log.info(
-                        "a2d exec agent phase=provider_request iteration={d} attempt={d} model={s} streaming=true native_tools=false messages={d}",
-                        .{ iteration + 1, 1, turn_model_name, messages.len },
-                    );
-                }
                 self.recordLlmRequestEvent(turn_model_name, messages);
                 self.logLlmRequest(iteration + 1, 1, turn_model_name, messages, native_tools_enabled, true);
                 const stream_result = self.provider.streamChat(
@@ -1845,13 +1866,14 @@ pub const Agent = struct {
                         .tools = null,
                         .timeout_secs = self.message_timeout_secs,
                         .reasoning_effort = self.reasoning_effort,
+                        .include_reasoning = include_reasoning,
                     },
                     turn_model_name,
                     self.temperature,
                     self.stream_callback.?,
                     self.stream_ctx.?,
                 ) catch |err| retry_stream: {
-                    const fail_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - timer_start)));
+                    const fail_duration: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - timer_start)));
                     self.recordLlmFailureEvent(turn_model_name, fail_duration, @errorName(err));
 
                     // Auto-disable vision on first "model does not support vision" error
@@ -1881,6 +1903,7 @@ pub const Agent = struct {
                                 .tools = null,
                                 .timeout_secs = self.message_timeout_secs,
                                 .reasoning_effort = self.reasoning_effort,
+                                .include_reasoning = include_reasoning,
                             },
                             turn_model_name,
                             self.temperature,
@@ -1899,19 +1922,12 @@ pub const Agent = struct {
                 };
                 response = ChatResponse{
                     .content = stream_result.content,
+                    .reasoning_content = stream_result.reasoning_content,
                     .tool_calls = &.{},
                     .usage = stream_result.usage,
                     .model = stream_result.model,
                 };
             } else {
-                // NOTE: No unit test for this debug-only log path. It is gated
-                // by UNSEAL_A2D_DEBUG and intended for live A2D crash isolation.
-                if (a2d_debug_mod.isA2DDebugEnabled()) {
-                    log.info(
-                        "a2d exec agent phase=provider_request iteration={d} attempt={d} model={s} streaming=false native_tools={} messages={d}",
-                        .{ iteration + 1, 1, turn_model_name, native_tools_enabled, messages.len },
-                    );
-                }
                 self.recordLlmRequestEvent(turn_model_name, messages);
                 self.logLlmRequest(iteration + 1, 1, turn_model_name, messages, native_tools_enabled, false);
                 response = self.provider.chat(
@@ -1925,12 +1941,13 @@ pub const Agent = struct {
                         .tools = if (native_tools_enabled) turn_tool_specs else null,
                         .timeout_secs = self.message_timeout_secs,
                         .reasoning_effort = self.reasoning_effort,
+                        .include_reasoning = include_reasoning,
                     },
                     turn_model_name,
                     self.temperature,
                 ) catch |err| retry_blk: {
                     // Record the failed attempt
-                    const fail_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - timer_start)));
+                    const fail_duration: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - timer_start)));
                     self.recordLlmFailureEvent(turn_model_name, fail_duration, @errorName(err));
 
                     // Auto-disable vision on first "model does not support vision" error
@@ -1960,6 +1977,7 @@ pub const Agent = struct {
                                 .tools = if (native_tools_enabled) turn_tool_specs else null,
                                 .timeout_secs = self.message_timeout_secs,
                                 .reasoning_effort = self.reasoning_effort,
+                                .include_reasoning = include_reasoning,
                             },
                             turn_model_name,
                             self.temperature,
@@ -1967,22 +1985,8 @@ pub const Agent = struct {
                             if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_err);
                             self.emitUsageFailure(turn_model_name);
                             return retry_err;
-                    };
-            }
-
-            // NOTE: No unit test for this debug-only log path. It is gated by
-            // UNSEAL_A2D_DEBUG and intended for live A2D crash isolation.
-            if (a2d_debug_mod.isA2DDebugEnabled()) {
-                log.info(
-                    "a2d exec agent phase=provider_response iteration={d} model={s} content_bytes={d} tool_calls={d}",
-                    .{
-                        iteration + 1,
-                        if (response.model.len > 0) response.model else turn_model_name,
-                        response.contentOrEmpty().len,
-                        response.tool_calls.len,
-                    },
-                );
-            }
+                        };
+                    }
 
                     // Context exhaustion: compact immediately before first retry
                     const err_name = @errorName(err);
@@ -2012,6 +2016,7 @@ pub const Agent = struct {
                                 .tools = if (native_tools_enabled) turn_tool_specs else null,
                                 .timeout_secs = self.message_timeout_secs,
                                 .reasoning_effort = self.reasoning_effort,
+                                .include_reasoning = include_reasoning,
                             },
                             turn_model_name,
                             self.temperature,
@@ -2029,7 +2034,7 @@ pub const Agent = struct {
                     }
 
                     // Retry once
-                    std.Thread.sleep(500 * std.time.ns_per_ms);
+                    std_compat.thread.sleep(500 * std.time.ns_per_ms);
                     response_attempt = 2;
                     self.recordLlmRequestEvent(turn_model_name, messages);
                     self.logLlmRequest(iteration + 1, 2, turn_model_name, messages, native_tools_enabled, false);
@@ -2044,6 +2049,7 @@ pub const Agent = struct {
                             .tools = if (native_tools_enabled) turn_tool_specs else null,
                             .timeout_secs = self.message_timeout_secs,
                             .reasoning_effort = self.reasoning_effort,
+                            .include_reasoning = include_reasoning,
                         },
                         turn_model_name,
                         self.temperature,
@@ -2073,6 +2079,7 @@ pub const Agent = struct {
                                     .tools = if (native_tools_enabled) turn_tool_specs else null,
                                     .timeout_secs = self.message_timeout_secs,
                                     .reasoning_effort = self.reasoning_effort,
+                                    .include_reasoning = include_reasoning,
                                 },
                                 turn_model_name,
                                 self.temperature,
@@ -2090,7 +2097,7 @@ pub const Agent = struct {
             }
             self.logLlmResponse(iteration + 1, response_attempt, &response);
 
-            const duration_ms: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - timer_start)));
+            const duration_ms: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - timer_start)));
 
             const response_text = response.contentOrEmpty();
 
@@ -2248,7 +2255,7 @@ pub const Agent = struct {
                             while (end > 0 and base_text[end] & 0xC0 == 0x80) end -= 1;
                             break :blk base_text[0..end];
                         } else base_text;
-                        const ts: u128 = @bitCast(std.time.nanoTimestamp());
+                        const ts: u128 = @bitCast(std_compat.time.nanoTimestamp());
                         const save_key = std.fmt.allocPrint(self.allocator, "autosave_assistant_{d}", .{ts}) catch null;
                         if (save_key) |key| {
                             defer self.allocator.free(key);
@@ -2295,7 +2302,7 @@ pub const Agent = struct {
             // so avoid writing arbitrary text that can corrupt the control channel.
             if (!builtin.is_test and display_text.len > 0 and parsed_calls.len > 0 and !is_streaming) {
                 var out_buf: [4096]u8 = undefined;
-                var bw = testStdoutFile().writer(&out_buf);
+                var bw = std_compat.fs.File.stdout().writer(&out_buf);
                 const w = &bw.interface;
                 w.print("{s}", .{display_text}) catch {};
                 w.flush() catch {};
@@ -2336,19 +2343,11 @@ pub const Agent = struct {
                         .{ session_hash, idx + 1, call.name, call.tool_call_id orelse "-" },
                     );
                 }
-                if (a2d_debug_mod.isA2DDebugEnabled()) {
-                    // NOTE: No unit test for this debug-only log path. It is
-                    // gated by UNSEAL_A2D_DEBUG and intended for live A2D crash isolation.
-                    log.info(
-                        "a2d exec agent phase=tool_start iteration={d} index={d} name={s} id={s}",
-                        .{ iteration + 1, idx + 1, call.name, call.tool_call_id orelse "-" },
-                    );
-                }
 
                 const tool_start_event = ObserverEvent{ .tool_call_start = .{ .tool = call.name } };
                 self.observer.recordEvent(&tool_start_event);
 
-                const tool_timer = std.time.milliTimestamp();
+                const tool_timer = std_compat.time.milliTimestamp();
                 const result = blk: {
                     if (cachedToolCallResultInTurn(&seen_tool_call_results, call)) |cached_result| {
                         break :blk ToolExecutionResult{
@@ -2370,20 +2369,12 @@ pub const Agent = struct {
                     rememberToolCallResultInTurn(self.allocator, &seen_tool_call_results, call, executed_result);
                     break :blk executed_result;
                 };
-                const tool_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - tool_timer)));
+                const tool_duration: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - tool_timer)));
 
                 if (self.log_tool_calls) {
                     log.info(
                         "tool-call done session=0x{x} index={d} name={s} success={} duration_ms={d}",
                         .{ session_hash, idx + 1, call.name, result.success, tool_duration },
-                    );
-                }
-                if (a2d_debug_mod.isA2DDebugEnabled()) {
-                    // NOTE: No unit test for this debug-only log path. It is
-                    // gated by UNSEAL_A2D_DEBUG and intended for live A2D crash isolation.
-                    log.info(
-                        "a2d exec agent phase=tool_done iteration={d} index={d} name={s} success={} duration_ms={d}",
-                        .{ iteration + 1, idx + 1, call.name, result.success, tool_duration },
                     );
                 }
 
@@ -2458,7 +2449,7 @@ pub const Agent = struct {
         defer self.allocator.free(summary_messages);
         const summary_max_tokens = self.effectiveMaxTokensForMessages(summary_messages, false);
 
-        const summary_timer_start = std.time.milliTimestamp();
+        const summary_timer_start = std_compat.time.milliTimestamp();
         self.recordLlmRequestEvent(self.model_name, summary_messages);
         self.logLlmRequest(self.max_tool_iterations + 1, 1, self.model_name, summary_messages, false, false);
         var summary_response = self.provider.chat(
@@ -2476,7 +2467,7 @@ pub const Agent = struct {
             self.model_name,
             self.temperature,
         ) catch |err| {
-            const fail_duration: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - summary_timer_start)));
+            const fail_duration: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - summary_timer_start)));
             self.recordLlmFailureEvent(self.model_name, fail_duration, @errorName(err));
             const fallback = try std.fmt.allocPrint(self.allocator, "[Tool iteration limit: {d}/{d}] Could not produce a summary. Try /new and repeat your request.", .{ self.max_tool_iterations, self.max_tool_iterations });
             const complete_event = ObserverEvent{ .turn_complete = {} };
@@ -2484,7 +2475,7 @@ pub const Agent = struct {
             return fallback;
         };
         self.logLlmResponse(self.max_tool_iterations + 1, 1, &summary_response);
-        const summary_duration_ms: u64 = @as(u64, @intCast(@max(0, std.time.milliTimestamp() - summary_timer_start)));
+        const summary_duration_ms: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - summary_timer_start)));
         const summary_text = summary_response.contentOrEmpty();
         var normalized_summary_usage = summary_response.usage;
         if (normalized_summary_usage.total_tokens == 0 and
@@ -2815,19 +2806,26 @@ pub const Agent = struct {
     const LLM_LOG_MAX_BYTES: usize = 8192;
 
     fn previewText(text: []const u8, max_bytes: usize) TextPreview {
-        if (text.len <= max_bytes) {
-            return .{ .slice = text, .truncated = false };
-        }
-        return .{ .slice = text[0..max_bytes], .truncated = true };
+        const preview = util.previewUtf8(text, max_bytes);
+        return .{
+            .slice = preview.slice,
+            .truncated = preview.truncated,
+        };
     }
 
     fn llmLogPreview(text: []const u8) TextPreview {
         return previewText(text, LLM_LOG_MAX_BYTES);
     }
 
+    test "previewText keeps UTF-8 intact when truncating" {
+        const preview = previewText("aaa\xd0\x99tail", 4);
+        try std.testing.expectEqualStrings("aaa", preview.slice);
+        try std.testing.expect(preview.truncated);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(preview.slice));
+    }
+
     fn llmRequestObserverDetail(buf: []u8, messages: []const ChatMessage) ?[]const u8 {
-        var fbs = std.io.fixedBufferStream(buf);
-        const w = fbs.writer();
+        var w: std.Io.Writer = .fixed(buf);
         const max_messages = @min(messages.len, 6);
         for (messages[0..max_messages], 0..) |msg, idx| {
             const preview = previewText(msg.content, 240);
@@ -2850,14 +2848,13 @@ pub const Agent = struct {
         if (messages.len > max_messages) {
             w.print("\n... {d} more messages", .{messages.len - max_messages}) catch {};
         }
-        const written = fbs.getWritten();
+        const written = w.buffered();
         if (written.len == 0) return null;
         return written;
     }
 
     fn llmResponseObserverDetail(buf: []u8, response: *const ChatResponse) ?[]const u8 {
-        var fbs = std.io.fixedBufferStream(buf);
-        const w = fbs.writer();
+        var w: std.Io.Writer = .fixed(buf);
 
         const content = response.contentOrEmpty();
         const content_preview = previewText(content, 400);
@@ -2900,7 +2897,7 @@ pub const Agent = struct {
             w.print("\n... {d} more tool calls", .{response.tool_calls.len - max_tool_calls}) catch {};
         }
 
-        const written = fbs.getWritten();
+        const written = w.buffered();
         if (written.len == 0) return null;
         return written;
     }
@@ -2908,23 +2905,23 @@ pub const Agent = struct {
     fn toolArgsObserverDetail(buf: []u8, arguments_json: []const u8) ?[]const u8 {
         const preview = previewText(arguments_json, @min(buf.len, 512));
         if (preview.slice.len == 0) return null;
-        var fbs = std.io.fixedBufferStream(buf);
-        fbs.writer().print("{f}{s}", .{
+        var w: std.Io.Writer = .fixed(buf);
+        w.print("{f}{s}", .{
             std.json.fmt(preview.slice, .{}),
             if (preview.truncated) " [truncated]" else "",
         }) catch return null;
-        return fbs.getWritten();
+        return w.buffered();
     }
 
     fn toolResultObserverDetail(buf: []u8, output: []const u8) ?[]const u8 {
         const preview = previewText(output, @min(buf.len, 512));
         if (preview.slice.len == 0) return null;
-        var fbs = std.io.fixedBufferStream(buf);
-        fbs.writer().print("{f}{s}", .{
+        var w: std.Io.Writer = .fixed(buf);
+        w.print("{f}{s}", .{
             std.json.fmt(preview.slice, .{}),
             if (preview.truncated) " [truncated]" else "",
         }) catch return null;
-        return fbs.getWritten();
+        return w.buffered();
     }
 
     fn recordLlmRequestEvent(self: *Agent, model_name: []const u8, messages: []const ChatMessage) void {
@@ -3014,8 +3011,10 @@ pub const Agent = struct {
         const session_hash: u64 = if (self.memory_session_id) |sid| std.hash.Wyhash.hash(0, sid) else 0;
         const content = response.contentOrEmpty();
         const preview = llmLogPreview(content);
+        const reasoning_returned = response.reasoning_content != null and response.reasoning_content.?.len > 0;
+        const reasoning_requested = self.reasoning_mode != .off;
         log.info(
-            "llm response session=0x{x} iter={d} attempt={d} provider={s} model={s} bytes={d} tool_calls={d} usage={f} content={f}{s}",
+            "llm response session=0x{x} iter={d} attempt={d} provider={s} model={s} bytes={d} tool_calls={d} reasoning_mode={s} reasoning_effort={s} reasoning_requested={} reasoning_returned={} usage={f} content={f}{s}",
             .{
                 session_hash,
                 iteration,
@@ -3024,11 +3023,32 @@ pub const Agent = struct {
                 self.effectiveModel(response),
                 content.len,
                 response.tool_calls.len,
+                self.reasoning_mode.toSlice(),
+                self.reasoning_effort orelse "off",
+                reasoning_requested,
+                reasoning_returned,
                 std.json.fmt(response.usage, .{}),
                 std.json.fmt(preview.slice, .{}),
                 if (preview.truncated) " [log preview truncated]" else "",
             },
         );
+
+        // NOTE: Logging-only path. No direct unit test added because verifying structured
+        // log emission here would require a log sink harness for Agent runtime logging.
+        if (reasoning_requested and !reasoning_returned) {
+            log.info(
+                "llm response reasoning missing session=0x{x} iter={d} attempt={d} provider={s} model={s} reasoning_mode={s} reasoning_effort={s}",
+                .{
+                    session_hash,
+                    iteration,
+                    attempt,
+                    self.effectiveProvider(response),
+                    self.effectiveModel(response),
+                    self.reasoning_mode.toSlice(),
+                    self.reasoning_effort orelse "off",
+                },
+            );
+        }
 
         if (response.reasoning_content) |reasoning| {
             const r_preview = llmLogPreview(reasoning);
@@ -3077,7 +3097,7 @@ pub const Agent = struct {
         const cb = self.usage_record_callback orelse return;
         const ctx = self.usage_record_ctx orelse return;
         cb(ctx, .{
-            .ts = std.time.timestamp(),
+            .ts = std_compat.time.timestamp(),
             .provider = self.effectiveProvider(response),
             .model = self.effectiveModel(response),
             .usage = response.usage,
@@ -3173,7 +3193,7 @@ pub const Agent = struct {
         dirs: *std.ArrayListUnmanaged([]const u8),
         raw_dir: []const u8,
     ) !void {
-        const trimmed = std.mem.trimRight(u8, raw_dir, "/\\");
+        const trimmed = std_compat.mem.trimRight(u8, raw_dir, "/\\");
         if (trimmed.len == 0) return;
 
         if (!containsMultimodalDir(dirs.items, trimmed)) {
@@ -3181,7 +3201,7 @@ pub const Agent = struct {
         }
 
         // Add canonical path variant too (/var <-> /private/var on macOS).
-        const canonical = std.fs.realpathAlloc(arena, trimmed) catch return;
+        const canonical = std_compat.fs.realpathAlloc(arena, trimmed) catch return;
         if (!containsMultimodalDir(dirs.items, canonical)) {
             try dirs.append(arena, canonical);
         }
@@ -3804,15 +3824,15 @@ test "Agent buildProviderMessages allows workspace image paths" {
 
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-    try tmp_dir.dir.writeFile(.{
+    try @import("compat").fs.Dir.wrap(tmp_dir.dir).writeFile(.{
         .sub_path = "screen.png",
         .data = "\x89PNG\x0d\x0a\x1a\x0a",
     });
 
     const allocator = std.testing.allocator;
-    const workspace_path = try tmp_dir.dir.realpathAlloc(allocator, ".");
+    const workspace_path = try @import("compat").fs.Dir.wrap(tmp_dir.dir).realpathAlloc(allocator, ".");
     defer allocator.free(workspace_path);
-    const image_path = try std.fs.path.join(allocator, &.{ workspace_path, "screen.png" });
+    const image_path = try std_compat.fs.path.join(allocator, &.{ workspace_path, "screen.png" });
     defer allocator.free(image_path);
 
     var dummy: u8 = 0;
@@ -5227,6 +5247,7 @@ test "slash /model with telegram bot mention switches model" {
     try std.testing.expect(std.mem.indexOf(u8, response, "qianfan/custom-model") != null);
     try std.testing.expectEqualStrings("qianfan/custom-model", agent.model_name);
     try std.testing.expectEqualStrings("qianfan/custom-model", agent.default_model);
+    try std.testing.expectEqualStrings("qianfan", agent.default_provider);
     try std.testing.expectEqual(@as(u32, 32_768), agent.max_tokens);
 }
 
@@ -5241,7 +5262,31 @@ test "slash /model resolves provider max_tokens fallback" {
 
     try std.testing.expect(std.mem.indexOf(u8, response, "qianfan/custom-model") != null);
     try std.testing.expectEqualStrings("qianfan/custom-model", agent.model_name);
+    try std.testing.expectEqualStrings("qianfan", agent.default_provider);
     try std.testing.expectEqual(@as(u32, 32_768), agent.max_tokens);
+}
+
+test "slash /model preserves custom provider prefix when switching explicit provider model" {
+    const allocator = std.testing.allocator;
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+    agent.max_tokens = 111;
+
+    const response = (try agent.handleSlashCommand(
+        "/model custom:https://gateway.example.com/proxy/v1/openai/v2/qianfan/custom-model",
+    )).?;
+    defer allocator.free(response);
+
+    try std.testing.expect(std.mem.indexOf(u8, response, "custom:https://gateway.example.com/proxy/v1/openai/v2/qianfan/custom-model") != null);
+    try std.testing.expectEqualStrings(
+        "custom:https://gateway.example.com/proxy/v1/openai/v2/qianfan/custom-model",
+        agent.model_name,
+    );
+    try std.testing.expectEqualStrings(
+        "custom:https://gateway.example.com/proxy/v1/openai/v2/qianfan/custom-model",
+        agent.default_model,
+    );
+    try std.testing.expectEqualStrings("custom:https://gateway.example.com/proxy/v1/openai/v2", agent.default_provider);
 }
 
 test "slash /model keeps explicit token_limit override" {
@@ -5478,14 +5523,14 @@ test "auto route selection benchmark stays below visible overhead" {
     };
 
     const iterations: usize = 50_000;
-    var timer = try std.time.Timer.start();
+    const start_ns = std_compat.time.nanoTimestamp();
     var i: usize = 0;
     while (i < iterations) : (i += 1) {
         const hint = agent.selectRouteHintForTurn("show current status");
         try std.testing.expect(hint != null);
         try std.testing.expectEqualStrings("fast", hint.?);
     }
-    const elapsed_ns = timer.read();
+    const elapsed_ns: u64 = @intCast(std_compat.time.nanoTimestamp() - start_ns);
     const avg_ns = elapsed_ns / iterations;
 
     // Heuristic routing should stay far below human-visible latency.
@@ -5571,6 +5616,94 @@ test "slash /model without name shows current" {
     defer allocator.free(response);
 
     try std.testing.expect(std.mem.indexOf(u8, response, "test-model") != null);
+}
+
+test "slash /model renders interactive choices for telegram sessions" {
+    const allocator = std.testing.allocator;
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+    const configured_providers = [_]config_types.ProviderEntry{
+        .{ .name = "anthropic" },
+        .{ .name = "openai" },
+    };
+    agent.memory_session_id = "telegram:chat123";
+    agent.default_provider = "anthropic";
+    agent.model_name = "claude-opus-4-6";
+    agent.default_model = "claude-opus-4-6";
+    agent.configured_providers = &configured_providers;
+
+    const response = (try agent.handleSlashCommand("/model")).?;
+    defer allocator.free(response);
+
+    try std.testing.expect(std.mem.indexOf(u8, response, "<nc_choices>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "Choose a provider") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "/model provider anthropic") != null);
+}
+
+test "slash /model provider renders interactive model choices for selected provider" {
+    const allocator = std.testing.allocator;
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+    const configured_providers = [_]config_types.ProviderEntry{
+        .{ .name = "anthropic" },
+        .{ .name = "openai" },
+    };
+    agent.memory_session_id = "telegram:chat123";
+    agent.default_provider = "anthropic";
+    agent.model_name = "claude-opus-4-6";
+    agent.default_model = "claude-opus-4-6";
+    agent.configured_providers = &configured_providers;
+
+    const response = (try agent.handleSlashCommand("/model provider anthropic")).?;
+    defer allocator.free(response);
+
+    try std.testing.expect(std.mem.indexOf(u8, response, "<nc_choices>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "Choose a model") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "/model claude-sonnet-4-6") != null);
+}
+
+test "slash /model with a single configured provider renders models directly" {
+    const allocator = std.testing.allocator;
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+    const configured_providers = [_]config_types.ProviderEntry{
+        .{ .name = "anthropic" },
+    };
+    agent.memory_session_id = "telegram:chat123";
+    agent.default_provider = "anthropic";
+    agent.model_name = "claude-opus-4-6";
+    agent.default_model = "claude-opus-4-6";
+    agent.configured_providers = &configured_providers;
+
+    const response = (try agent.handleSlashCommand("/model")).?;
+    defer allocator.free(response);
+
+    try std.testing.expect(std.mem.indexOf(u8, response, "<nc_choices>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "Choose a model") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "/model claude-sonnet-4-6") != null);
+}
+
+test "slash /model renders interactive choices for routed slack sessions" {
+    const allocator = std.testing.allocator;
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+    const configured_providers = [_]config_types.ProviderEntry{
+        .{ .name = "anthropic" },
+        .{ .name = "openai" },
+    };
+    agent.memory_session_id = "agent:slack-ops:main";
+    agent.conversation_context = .{ .channel = "slack" };
+    agent.default_provider = "anthropic";
+    agent.model_name = "claude-opus-4-6";
+    agent.default_model = "claude-opus-4-6";
+    agent.configured_providers = &configured_providers;
+
+    const response = (try agent.handleSlashCommand("/model")).?;
+    defer allocator.free(response);
+
+    try std.testing.expect(std.mem.indexOf(u8, response, "<nc_choices>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "Choose a provider") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "/model provider anthropic") != null);
 }
 
 test "slash /models aliases to /model" {
@@ -5968,9 +6101,9 @@ test "hard stop mock interruption lists exactly interrupted tool" {
     const InterruptWorker = struct {
         fn run(ctx: *InterruptCtx) void {
             while (!ctx.started.load(.acquire)) {
-                std.Thread.sleep(10 * std.time.ns_per_ms);
+                std_compat.thread.sleep(10 * std.time.ns_per_ms);
             }
-            std.Thread.sleep(80 * std.time.ns_per_ms);
+            std_compat.thread.sleep(80 * std.time.ns_per_ms);
             ctx.agent.requestInterrupt();
         }
     };
@@ -6172,7 +6305,7 @@ test "turn includes reasoning and usage footer when enabled" {
     const response = try agent.turn("hello");
     defer allocator.free(response);
 
-    try std.testing.expect(std.mem.indexOf(u8, response, "Reasoning:\nthinking trace") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "Reasoning:\n> thinking trace") != null);
     try std.testing.expect(std.mem.indexOf(u8, response, "[usage] total_tokens=10") != null);
     try std.testing.expect(std.mem.indexOf(u8, response, "final answer") != null);
 }
@@ -6284,12 +6417,12 @@ test "turn refreshes system prompt after workspace markdown change" {
     defer tmp.cleanup();
 
     {
-        const f = try tmp.dir.createFile("SOUL.md", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("SOUL.md", .{});
         defer f.close();
         try f.writeAll("SOUL-V1");
     }
 
-    const workspace = try tmp.dir.realpathAlloc(allocator, ".");
+    const workspace = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(workspace);
 
     var provider_state: u8 = 0;
@@ -6330,7 +6463,7 @@ test "turn refreshes system prompt after workspace markdown change" {
     try std.testing.expect(std.mem.indexOf(u8, agent.history.items[0].content, "SOUL-V1") != null);
 
     {
-        const f = try tmp.dir.createFile("SOUL.md", .{ .truncate = true });
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("SOUL.md", .{ .truncate = true });
         defer f.close();
         try f.writeAll("SOUL-V2-UPDATED");
     }
@@ -6375,12 +6508,12 @@ test "turn refreshes system prompt after TOOLS.md change" {
     defer tmp.cleanup();
 
     {
-        const f = try tmp.dir.createFile("TOOLS.md", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("TOOLS.md", .{});
         defer f.close();
         try f.writeAll("TOOLS-V1");
     }
 
-    const workspace = try tmp.dir.realpathAlloc(allocator, ".");
+    const workspace = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(workspace);
 
     var provider_state: u8 = 0;
@@ -6421,7 +6554,7 @@ test "turn refreshes system prompt after TOOLS.md change" {
     try std.testing.expect(std.mem.indexOf(u8, agent.history.items[0].content, "TOOLS-V1") != null);
 
     {
-        const f = try tmp.dir.createFile("TOOLS.md", .{ .truncate = true });
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("TOOLS.md", .{ .truncate = true });
         defer f.close();
         try f.writeAll("TOOLS-V2-UPDATED");
     }
@@ -6466,12 +6599,12 @@ test "turn refreshes system prompt after USER.md change" {
     defer tmp.cleanup();
 
     {
-        const f = try tmp.dir.createFile("USER.md", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("USER.md", .{});
         defer f.close();
         try f.writeAll("- **Name:** USER-V1");
     }
 
-    const workspace = try tmp.dir.realpathAlloc(allocator, ".");
+    const workspace = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(workspace);
 
     var provider_state: u8 = 0;
@@ -6512,7 +6645,7 @@ test "turn refreshes system prompt after USER.md change" {
     try std.testing.expect(std.mem.indexOf(u8, agent.history.items[0].content, "USER-V1") != null);
 
     {
-        const f = try tmp.dir.createFile("USER.md", .{ .truncate = true });
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("USER.md", .{ .truncate = true });
         defer f.close();
         try f.writeAll("- **Name:** USER-V2-UPDATED");
     }
@@ -6556,7 +6689,7 @@ test "turn refreshes system prompt when conversation sender changes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const workspace = try tmp.dir.realpathAlloc(allocator, ".");
+    const workspace = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(workspace);
 
     var provider_state: u8 = 0;
@@ -6713,6 +6846,7 @@ test "slash additional commands are handled" {
         "/subagents",
         "/config reload",
         "/config get model",
+        "/skills",
         "/skill reload",
         "/skill list",
     };
@@ -6751,9 +6885,9 @@ test "direct slash skill command resolves hyphenated skill name" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath("skills/news-digest");
+    try @import("compat").fs.Dir.wrap(tmp.dir).makePath("skills/news-digest");
     {
-        const f = try tmp.dir.createFile("skills/news-digest/skill.json", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/news-digest/skill.json", .{});
         defer f.close();
         try f.writeAll(
             \\{
@@ -6765,14 +6899,14 @@ test "direct slash skill command resolves hyphenated skill name" {
         );
     }
     {
-        const f = try tmp.dir.createFile("skills/news-digest/SKILL.md", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/news-digest/SKILL.md", .{});
         defer f.close();
         try f.writeAll("Collect news and format digest.");
     }
 
     var agent = try makeTestAgent(allocator);
     defer agent.deinit();
-    agent.workspace_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    agent.workspace_dir = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(agent.workspace_dir);
 
     const response = (try agent.handleSlashCommand("/news-digest latest ai news")).?;
@@ -6787,9 +6921,9 @@ test "direct slash skill command resolves two-word alias to hyphenated skill" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath("skills/news-digest");
+    try @import("compat").fs.Dir.wrap(tmp.dir).makePath("skills/news-digest");
     {
-        const f = try tmp.dir.createFile("skills/news-digest/skill.json", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/news-digest/skill.json", .{});
         defer f.close();
         try f.writeAll(
             \\{
@@ -6801,14 +6935,14 @@ test "direct slash skill command resolves two-word alias to hyphenated skill" {
         );
     }
     {
-        const f = try tmp.dir.createFile("skills/news-digest/SKILL.md", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/news-digest/SKILL.md", .{});
         defer f.close();
         try f.writeAll("Collect news and format digest.");
     }
 
     var agent = try makeTestAgent(allocator);
     defer agent.deinit();
-    agent.workspace_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    agent.workspace_dir = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(agent.workspace_dir);
 
     const response = (try agent.handleSlashCommand("/news digest latest ai news")).?;
@@ -6823,9 +6957,9 @@ test "direct slash skill command does not collapse token boundaries" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath("skills/news-digest");
+    try @import("compat").fs.Dir.wrap(tmp.dir).makePath("skills/news-digest");
     {
-        const f = try tmp.dir.createFile("skills/news-digest/skill.json", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/news-digest/skill.json", .{});
         defer f.close();
         try f.writeAll(
             \\{
@@ -6837,14 +6971,14 @@ test "direct slash skill command does not collapse token boundaries" {
         );
     }
     {
-        const f = try tmp.dir.createFile("skills/news-digest/SKILL.md", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/news-digest/SKILL.md", .{});
         defer f.close();
         try f.writeAll("Collect news and format digest.");
     }
 
     var agent = try makeTestAgent(allocator);
     defer agent.deinit();
-    agent.workspace_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    agent.workspace_dir = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(agent.workspace_dir);
 
     const response = try agent.handleSlashCommand("/newsdigest latest ai news");
@@ -6856,10 +6990,10 @@ test "direct slash skill command reports ambiguous normalized alias" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath("skills/news-digest");
-    try tmp.dir.makePath("skills/news_ digest");
+    try @import("compat").fs.Dir.wrap(tmp.dir).makePath("skills/news-digest");
+    try @import("compat").fs.Dir.wrap(tmp.dir).makePath("skills/news_ digest");
     {
-        const f = try tmp.dir.createFile("skills/news-digest/skill.json", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/news-digest/skill.json", .{});
         defer f.close();
         try f.writeAll(
             \\{
@@ -6871,12 +7005,12 @@ test "direct slash skill command reports ambiguous normalized alias" {
         );
     }
     {
-        const f = try tmp.dir.createFile("skills/news-digest/SKILL.md", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/news-digest/SKILL.md", .{});
         defer f.close();
         try f.writeAll("Collect news and format digest.");
     }
     {
-        const f = try tmp.dir.createFile("skills/news_ digest/skill.json", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/news_ digest/skill.json", .{});
         defer f.close();
         try f.writeAll(
             \\{
@@ -6888,14 +7022,14 @@ test "direct slash skill command reports ambiguous normalized alias" {
         );
     }
     {
-        const f = try tmp.dir.createFile("skills/news_ digest/SKILL.md", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/news_ digest/SKILL.md", .{});
         defer f.close();
         try f.writeAll("Collect other news and format digest.");
     }
 
     var agent = try makeTestAgent(allocator);
     defer agent.deinit();
-    agent.workspace_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    agent.workspace_dir = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(agent.workspace_dir);
 
     const response = (try agent.handleSlashCommand("/news digest latest ai news")).?;
@@ -6909,9 +7043,9 @@ test "direct slash skill command does not shadow built in doctor" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath("skills/doctor");
+    try @import("compat").fs.Dir.wrap(tmp.dir).makePath("skills/doctor");
     {
-        const f = try tmp.dir.createFile("skills/doctor/skill.json", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/doctor/skill.json", .{});
         defer f.close();
         try f.writeAll(
             \\{
@@ -6923,14 +7057,14 @@ test "direct slash skill command does not shadow built in doctor" {
         );
     }
     {
-        const f = try tmp.dir.createFile("skills/doctor/SKILL.md", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/doctor/SKILL.md", .{});
         defer f.close();
         try f.writeAll("This should not shadow /doctor.");
     }
 
     var agent = try makeTestAgent(allocator);
     defer agent.deinit();
-    agent.workspace_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    agent.workspace_dir = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(agent.workspace_dir);
 
     const response = (try agent.handleSlashCommand("/doctor")).?;
@@ -6945,10 +7079,10 @@ test "direct slash skill command reports ambiguity between exact and composite m
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath("skills/news");
-    try tmp.dir.makePath("skills/news-digest");
+    try @import("compat").fs.Dir.wrap(tmp.dir).makePath("skills/news");
+    try @import("compat").fs.Dir.wrap(tmp.dir).makePath("skills/news-digest");
     {
-        const f = try tmp.dir.createFile("skills/news/skill.json", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/news/skill.json", .{});
         defer f.close();
         try f.writeAll(
             \\{
@@ -6960,12 +7094,12 @@ test "direct slash skill command reports ambiguity between exact and composite m
         );
     }
     {
-        const f = try tmp.dir.createFile("skills/news/SKILL.md", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/news/SKILL.md", .{});
         defer f.close();
         try f.writeAll("General news skill body.");
     }
     {
-        const f = try tmp.dir.createFile("skills/news-digest/skill.json", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/news-digest/skill.json", .{});
         defer f.close();
         try f.writeAll(
             \\{
@@ -6977,14 +7111,14 @@ test "direct slash skill command reports ambiguity between exact and composite m
         );
     }
     {
-        const f = try tmp.dir.createFile("skills/news-digest/SKILL.md", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/news-digest/SKILL.md", .{});
         defer f.close();
         try f.writeAll("Digest skill body.");
     }
 
     var agent = try makeTestAgent(allocator);
     defer agent.deinit();
-    agent.workspace_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    agent.workspace_dir = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(agent.workspace_dir);
 
     const response = (try agent.handleSlashCommand("/news digest latest ai news")).?;
@@ -6993,20 +7127,270 @@ test "direct slash skill command reports ambiguity between exact and composite m
     try std.testing.expect(std.mem.indexOf(u8, response, "Ambiguous skill name") != null);
 }
 
+test "slash /skill activates session skill and /skill clear removes it" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_dir = std_compat.fs.Dir.wrap(tmp.dir);
+
+    try tmp_dir.makePath("skills/news-digest");
+    {
+        const f = try tmp_dir.createFile("skills/news-digest/skill.json", .{});
+        defer f.close();
+        try f.writeAll(
+            \\{
+            \\  "name": "news-digest",
+            \\  "description": "Build a digest",
+            \\  "version": "1.0.0",
+            \\  "author": "test"
+            \\}
+        );
+    }
+    {
+        const f = try tmp_dir.createFile("skills/news-digest/SKILL.md", .{});
+        defer f.close();
+        try f.writeAll("Collect news and format digest.");
+    }
+
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+    agent.workspace_dir = try tmp_dir.realpathAlloc(allocator, ".");
+    defer allocator.free(agent.workspace_dir);
+
+    const activate = (try agent.handleSlashCommand("/skill news-digest")).?;
+    defer allocator.free(activate);
+    try std.testing.expect(std.mem.indexOf(u8, activate, "Active skill set to `news-digest`") != null);
+    try std.testing.expectEqualStrings("news-digest", agent.active_skill_name.?);
+    try std.testing.expect(!agent.active_skill_interactive);
+
+    const status = (try agent.handleSlashCommand("/skill status")).?;
+    defer allocator.free(status);
+    try std.testing.expect(std.mem.indexOf(u8, status, "Active skill: news-digest") != null);
+    try std.testing.expect(std.mem.indexOf(u8, status, "Mode: non-interactive") != null);
+
+    const clear = (try agent.handleSlashCommand("/skill clear")).?;
+    defer allocator.free(clear);
+    try std.testing.expect(std.mem.indexOf(u8, clear, "cleared") != null);
+    try std.testing.expect(agent.active_skill_name == null);
+}
+
+test "slash /skills renders telegram choice buttons" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_dir = std_compat.fs.Dir.wrap(tmp.dir);
+
+    try tmp_dir.makePath("skills/news-digest");
+    try tmp_dir.makePath("skills/commit");
+    {
+        const f = try tmp_dir.createFile("skills/news-digest/skill.json", .{});
+        defer f.close();
+        try f.writeAll(
+            \\{
+            \\  "name": "news-digest",
+            \\  "description": "Build a digest",
+            \\  "version": "1.0.0",
+            \\  "author": "test"
+            \\}
+        );
+    }
+    {
+        const f = try tmp_dir.createFile("skills/news-digest/SKILL.md", .{});
+        defer f.close();
+        try f.writeAll("Collect news and format digest.");
+    }
+    {
+        const f = try tmp_dir.createFile("skills/commit/skill.json", .{});
+        defer f.close();
+        try f.writeAll(
+            \\{
+            \\  "name": "commit",
+            \\  "description": "Write commit message",
+            \\  "version": "1.0.0",
+            \\  "author": "test"
+            \\}
+        );
+    }
+    {
+        const f = try tmp_dir.createFile("skills/commit/SKILL.md", .{});
+        defer f.close();
+        try f.writeAll("Create a commit message.");
+    }
+    try tmp_dir.makePath("skills/gv-homework-util");
+    {
+        const f = try tmp_dir.createFile("skills/gv-homework-util/skill.json", .{});
+        defer f.close();
+        try f.writeAll(
+            \\{
+            \\  "name": "gv-homework-util",
+            \\  "description": "Homework helper",
+            \\  "version": "1.0.0",
+            \\  "author": "test"
+            \\}
+        );
+    }
+    {
+        const f = try tmp_dir.createFile("skills/gv-homework-util/SKILL.md", .{});
+        defer f.close();
+        try f.writeAll("Help with homework.");
+    }
+
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+    agent.workspace_dir = try tmp_dir.realpathAlloc(allocator, ".");
+    defer allocator.free(agent.workspace_dir);
+    agent.conversation_context = .{
+        .channel = "telegram",
+        .account_id = "main",
+        .peer_id = "-100123:thread:7",
+        .group_id = "-100123",
+        .is_group = true,
+    };
+
+    const response = (try agent.handleSlashCommand("/skills")).?;
+    defer allocator.free(response);
+
+    try std.testing.expect(std.mem.indexOf(u8, response, "Skill browser: 3 available") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "<nc_choices>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "\"columns\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "/skills letters a-f") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "/skills prefixes") != null);
+}
+
+test "slash /skills exposes letter and prefix browsers for hyphenated skills" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_dir = std_compat.fs.Dir.wrap(tmp.dir);
+
+    try tmp_dir.makePath("skills/gv-homework-util");
+    try tmp_dir.makePath("skills/mb3-critic");
+    {
+        const f = try tmp_dir.createFile("skills/gv-homework-util/skill.json", .{});
+        defer f.close();
+        try f.writeAll(
+            \\{
+            \\  "name": "gv-homework-util",
+            \\  "description": "Homework helper",
+            \\  "version": "1.0.0",
+            \\  "author": "test"
+            \\}
+        );
+    }
+    {
+        const f = try tmp_dir.createFile("skills/gv-homework-util/SKILL.md", .{});
+        defer f.close();
+        try f.writeAll("Help with homework.");
+    }
+    {
+        const f = try tmp_dir.createFile("skills/mb3-critic/skill.json", .{});
+        defer f.close();
+        try f.writeAll(
+            \\{
+            \\  "name": "mb3-critic",
+            \\  "description": "Critic skill",
+            \\  "version": "1.0.0",
+            \\  "author": "test"
+            \\}
+        );
+    }
+    {
+        const f = try tmp_dir.createFile("skills/mb3-critic/SKILL.md", .{});
+        defer f.close();
+        try f.writeAll("Critique plans.");
+    }
+
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+    agent.workspace_dir = try tmp_dir.realpathAlloc(allocator, ".");
+    defer allocator.free(agent.workspace_dir);
+    agent.conversation_context = .{
+        .channel = "telegram",
+        .account_id = "main",
+        .peer_id = "-100123:thread:7",
+        .group_id = "-100123",
+        .is_group = true,
+    };
+
+    const letters = (try agent.handleSlashCommand("/skills letters g-l")).?;
+    defer allocator.free(letters);
+    try std.testing.expect(std.mem.indexOf(u8, letters, "/skills letter g") != null);
+    try std.testing.expect(std.mem.indexOf(u8, letters, "/skills letter h") != null);
+
+    const prefixes = (try agent.handleSlashCommand("/skills prefixes")).?;
+    defer allocator.free(prefixes);
+    try std.testing.expect(std.mem.indexOf(u8, prefixes, "/skills prefix gv") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prefixes, "/skills prefix mb3") != null);
+}
+
+test "active skill session is injected into system prompt" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_dir = std_compat.fs.Dir.wrap(tmp.dir);
+
+    try tmp_dir.makePath("skills/news-digest");
+    {
+        const f = try tmp_dir.createFile("skills/news-digest/skill.json", .{});
+        defer f.close();
+        try f.writeAll(
+            \\{
+            \\  "name": "news-digest",
+            \\  "description": "Build a digest",
+            \\  "version": "1.0.0",
+            \\  "author": "test"
+            \\}
+        );
+    }
+    {
+        const f = try tmp_dir.createFile("skills/news-digest/SKILL.md", .{});
+        defer f.close();
+        try f.writeAll("Collect news and format digest.");
+    }
+
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+    agent.workspace_dir = try tmp_dir.realpathAlloc(allocator, ".");
+    defer allocator.free(agent.workspace_dir);
+    agent.conversation_context = .{
+        .channel = "telegram",
+        .account_id = "main",
+        .peer_id = "-100123:thread:7",
+        .group_id = "-100123",
+        .is_group = true,
+    };
+
+    const activate = (try agent.handleSlashCommand("/iskill news-digest")).?;
+    defer allocator.free(activate);
+
+    const reply = try agent.turn("Collect today's AI news");
+    defer allocator.free(reply);
+    try std.testing.expectEqual(@as(usize, 3), agent.history.items.len);
+    try std.testing.expectEqual(providers.Role.system, agent.history.items[0].role);
+    try std.testing.expect(std.mem.indexOf(u8, agent.history.items[0].content, "## Active Skill Session") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent.history.items[0].content, "Skill: news-digest") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent.history.items[0].content, "Interaction mode: interactive") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent.history.items[0].content, "Peer ID: -100123:thread:7") != null);
+}
+
 test "slash /skill reload invalidates prompt caches" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.makePath("skills/broken");
+    try @import("compat").fs.Dir.wrap(tmp.dir).makePath("skills/broken");
     {
-        const f = try tmp.dir.createFile("skills/broken/skill.json", .{});
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/broken/skill.json", .{});
         defer f.close();
         try f.writeAll("{ invalid json");
     }
 
     var agent = try makeTestAgent(allocator);
     defer agent.deinit();
-    agent.workspace_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    agent.workspace_dir = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(agent.workspace_dir);
 
     agent.has_system_prompt = true;
@@ -7155,8 +7539,8 @@ test "turn passes auto-routed model to provider" {
 // Simulate by verifying the @max(0, ...) clamping logic.
 test "milliTimestamp negative difference clamps to zero" {
     // Simulate: timer_start is in the future relative to "now" (negative diff)
-    const timer_start = std.time.milliTimestamp() + 10_000;
-    const diff = std.time.milliTimestamp() - timer_start;
+    const timer_start = std_compat.time.milliTimestamp() + 10_000;
+    const diff = std_compat.time.milliTimestamp() - timer_start;
     // diff < 0 here; @max(0, diff) must clamp to 0 without panic
     const clamped = @max(0, diff);
     const duration: u64 = @as(u64, @intCast(clamped));
@@ -9196,19 +9580,19 @@ test "execBlockMessage allows all commands when exec_security=full" {
     agent.exec_ask = .off;
 
     // Even high-risk commands should not be blocked by execBlockMessage
-    var args1 = std.json.ObjectMap.init(allocator);
-    defer args1.deinit();
-    try args1.put("command", .{ .string = "rm -rf /tmp/test" });
+    var args1: std.json.ObjectMap = .empty;
+    defer args1.deinit(allocator);
+    try args1.put(allocator, "command", .{ .string = "rm -rf /tmp/test" });
     try std.testing.expect(agent.execBlockMessage(args1) == null);
 
-    var args2 = std.json.ObjectMap.init(allocator);
-    defer args2.deinit();
-    try args2.put("command", .{ .string = "curl https://example.com" });
+    var args2: std.json.ObjectMap = .empty;
+    defer args2.deinit(allocator);
+    try args2.put(allocator, "command", .{ .string = "curl https://example.com" });
     try std.testing.expect(agent.execBlockMessage(args2) == null);
 
-    var args3 = std.json.ObjectMap.init(allocator);
-    defer args3.deinit();
-    try args3.put("command", .{ .string = "ls -la" });
+    var args3: std.json.ObjectMap = .empty;
+    defer args3.deinit(allocator);
+    try args3.put(allocator, "command", .{ .string = "ls -la" });
     try std.testing.expect(agent.execBlockMessage(args3) == null);
 }
 
@@ -9233,15 +9617,15 @@ test "execBlockMessage checks allowlist when exec_security=allowlist" {
     agent.policy = &policy;
 
     // Allowed command passes
-    var args1 = std.json.ObjectMap.init(allocator);
-    defer args1.deinit();
-    try args1.put("command", .{ .string = "ls -la" });
+    var args1: std.json.ObjectMap = .empty;
+    defer args1.deinit(allocator);
+    try args1.put(allocator, "command", .{ .string = "ls -la" });
     try std.testing.expect(agent.execBlockMessage(args1) == null);
 
     // Disallowed command is blocked
-    var args2 = std.json.ObjectMap.init(allocator);
-    defer args2.deinit();
-    try args2.put("command", .{ .string = "curl https://example.com" });
+    var args2: std.json.ObjectMap = .empty;
+    defer args2.deinit(allocator);
+    try args2.put(allocator, "command", .{ .string = "curl https://example.com" });
     try std.testing.expect(agent.execBlockMessage(args2) != null);
 }
 
@@ -9279,9 +9663,9 @@ test "execBlockMessage allowlist mode honors wildcard allowed_commands" {
 
     // Command outside default allowlist should pass with wildcard policy.
     agent.policy = &open_policy;
-    var args = std.json.ObjectMap.init(allocator);
-    defer args.deinit();
-    try args.put("command", .{ .string = "python3 script.py" });
+    var args: std.json.ObjectMap = .empty;
+    defer args.deinit(allocator);
+    try args.put(allocator, "command", .{ .string = "python3 script.py" });
     try std.testing.expect(agent.execBlockMessage(args) == null);
 
     // Same command should be blocked under restrictive allowlist.

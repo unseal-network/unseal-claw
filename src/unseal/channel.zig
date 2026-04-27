@@ -1,5 +1,6 @@
 const builtin = @import("builtin");
 const std = @import("std");
+const std_compat = @import("compat");
 
 const root_channel = @import("../channels/root.zig");
 const config_types = if (builtin.is_test) test_config_types else @import("../config_types.zig");
@@ -327,13 +328,13 @@ pub const UnsealChannel = struct {
             return std.fs.path.join(self.allocator, &.{ dir, "runtime-leases" });
         }
 
-        const cwd = try std.fs.cwd().realpathAlloc(self.allocator, ".");
+        const cwd = try std_compat.fs.cwd().realpathAlloc(self.allocator, ".");
         defer self.allocator.free(cwd);
         return std.fs.path.join(self.allocator, &.{ cwd, ".nullclaw-unseal-runtime-leases" });
     }
 
     fn workspaceDir(self: *UnsealChannel) ![]u8 {
-        return std.fs.cwd().realpathAlloc(self.allocator, ".");
+        return std_compat.fs.cwd().realpathAlloc(self.allocator, ".");
     }
 
     fn ensureRuntimeHost(self: *UnsealChannel) !*runtime_host_mod.DeviceRuntimeHost {
@@ -372,7 +373,7 @@ pub const UnsealChannel = struct {
 
         self.txn_counter += 1;
         const txn_id = try std.fmt.allocPrint(self.allocator, "ctx-req-{d}-{d}", .{
-            std.time.nanoTimestamp(),
+            std_compat.time.nanoTimestamp(),
             self.txn_counter,
         });
         defer self.allocator.free(txn_id);
@@ -384,7 +385,7 @@ pub const UnsealChannel = struct {
                 .lease_id = null,
                 .reply_to = null,
                 .causation_id = null,
-                .ts = std.time.milliTimestamp(),
+                .ts = std_compat.time.milliTimestamp(),
                 .attempt = 1,
                 .deadline_ms = null,
             },
@@ -423,7 +424,7 @@ pub const UnsealChannel = struct {
     ) !?[]u8 {
         const device_id = target_device_id orelse return null;
         const runtime_host = try self.ensureRuntimeHost();
-        const now_ms = std.time.milliTimestamp();
+        const now_ms = std_compat.time.milliTimestamp();
         var active_lease = try runtime_host.lease_store.loadActiveForSender(
             self.allocator,
             target_user_id,
@@ -527,7 +528,7 @@ pub const UnsealChannel = struct {
 
         self.txn_counter += 1;
         const txn_id = std.fmt.allocPrint(allocator, "d2d-{d}-{d}", .{
-            std.time.nanoTimestamp(),
+            std_compat.time.nanoTimestamp(),
             self.txn_counter,
         }) catch |err| {
             log.warn("unseal: failed to allocate approval txn id: {}", .{err});
@@ -596,7 +597,7 @@ fn handleA2DEvent(
     const self: *UnsealChannel = @ptrCast(@alignCast(ptr));
     _ = allocator;
     const runtime_host = try self.ensureRuntimeHost();
-    const now_ms = std.time.milliTimestamp();
+    const now_ms = std_compat.time.milliTimestamp();
 
     if (runtime_a2d_mod.parseMsgtype(self.allocator, content_json) catch null) |msgtype| switch (msgtype) {
         .task_execute => blk: {
@@ -748,7 +749,7 @@ fn lookupTransport(allocator: std.mem.Allocator, req: client_mod.HttpRequest) !c
 }
 
 fn makeCredentialsPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
-    const dir = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(dir);
     return std.fs.path.join(allocator, &.{ dir, "credentials.json" });
 }
@@ -925,7 +926,7 @@ test "eventHandler context.assign stores runtime lease and hydrates agent memory
         std.testing.allocator,
         "@agent:hs",
         "AGENTDEV",
-        std.time.milliTimestamp(),
+        std_compat.time.milliTimestamp(),
     );
     defer if (lease) |*value| value.deinit(std.testing.allocator);
 
@@ -974,7 +975,7 @@ test "eventHandler rejects context.assign without usable api key" {
         std.testing.allocator,
         "@agent:hs",
         "AGENTDEV",
-        std.time.milliTimestamp(),
+        std_compat.time.milliTimestamp(),
     );
     defer if (first) |*value| value.deinit(std.testing.allocator);
     try std.testing.expect(first == null);
@@ -989,7 +990,7 @@ test "eventHandler rejects context.assign without usable api key" {
         std.testing.allocator,
         "@agent:hs",
         "AGENTDEV",
-        std.time.milliTimestamp(),
+        std_compat.time.milliTimestamp(),
     );
     defer if (second) |*value| value.deinit(std.testing.allocator);
     try std.testing.expect(second == null);

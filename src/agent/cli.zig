@@ -1,11 +1,11 @@
-
 //! CLI entry point — single-message and interactive REPL modes.
 //!
 //! Extracted from agent/root.zig. Contains `run()` (the main entry point
 //! for `nullclaw agent`) and the streaming stdout callback.
 
-const builtin = @import("builtin");
 const std = @import("std");
+const std_compat = @import("compat");
+const builtin = @import("builtin");
 const log = std.log.scoped(.agent);
 const Config = @import("../config.zig").Config;
 const config_types = @import("../config_types.zig");
@@ -29,32 +29,24 @@ const inbound_debounce = @import("../inbound_debounce.zig");
 const security = @import("../security/policy.zig");
 const codex_support = @import("../codex_support.zig");
 const onboard = @import("../onboard.zig");
-const runtime_access = @import("../runtime_access.zig");
 const streaming = @import("../streaming.zig");
 const verbose = @import("../verbose.zig");
 
 const Agent = @import("root.zig").Agent;
-
-fn testStdoutFile() @import("std").fs.File {
-    // Regression: zig test --listen=- uses stdout for the test protocol.
-    return if (@import("builtin").is_test) @import("std").fs.File.stderr() else @import("std").fs.File.stdout();
-}
+const turn_persistence = @import("turn_persistence.zig");
 
 const CliStreamCtx = struct {
     sink: streaming.Sink,
     emitted_text: bool = false,
+    filter: streaming.TagFilter = undefined,
 };
 
 const CliProviderContext = struct {
-    provider: Provider,
-    holder: ?providers.ProviderHolder = null,
+    holder: providers.ProviderHolder,
     owned_api_key: ?[]u8 = null,
 
     fn deinit(self: *CliProviderContext, allocator: std.mem.Allocator) void {
-        if (self.holder) |*holder| {
-            holder.deinit();
-            self.holder = null;
-        }
+        self.holder.deinit();
         if (self.owned_api_key) |api_key| {
             allocator.free(api_key);
             self.owned_api_key = null;
@@ -66,21 +58,38 @@ fn shouldPrintTurnResponse(supports_streaming: bool, emitted_text: bool) bool {
     return !supports_streaming or !emitted_text;
 }
 
-fn cliStreamSinkCallback(_: *anyopaque, event: streaming.Event) void {
+fn persistCliTurn(agent: *const Agent, content: []const u8, response: []const u8) void {
+    const store = agent.session_store orelse return;
+    const session_key = agent.memory_session_id orelse return;
+    turn_persistence.persistTurn(store, .{
+        .history = agent.history.items,
+        .total_tokens = agent.total_tokens,
+    }, session_key, content, response);
+}
+
+fn cliStreamSinkCallback(ctx_ptr: *anyopaque, event: streaming.Event) void {
     if (event.stage != .chunk or event.text.len == 0) return;
+    const stream_ctx: *CliStreamCtx = @ptrCast(@alignCast(ctx_ptr));
+    stream_ctx.emitted_text = true;
+
+    // In tests, stdout is used by Zig's test runner protocol (`--listen`).
+    if (builtin.is_test) return;
+
     var buf: [4096]u8 = undefined;
-    var bw = testStdoutFile().writer(&buf);
+    var bw = std_compat.fs.File.stdout().writer(&buf);
     const wr = &bw.interface;
     wr.print("{s}", .{event.text}) catch {};
     wr.flush() catch {};
 }
 
+fn makeCliStreamSink(raw_sink: streaming.Sink, filter: *streaming.TagFilter) streaming.Sink {
+    filter.* = streaming.TagFilter.init(raw_sink);
+    return filter.sink();
+}
+
 /// Streaming callback that forwards provider chunks into unified stream sink events.
 fn cliStreamCallback(ctx_ptr: *anyopaque, chunk: providers.StreamChunk) void {
     const stream_ctx: *CliStreamCtx = @ptrCast(@alignCast(ctx_ptr));
-    if (!chunk.is_final and chunk.delta.len > 0) {
-        stream_ctx.emitted_text = true;
-    }
     streaming.forwardProviderChunk(stream_ctx.sink, chunk);
 }
 
@@ -238,7 +247,7 @@ fn resolveProfileProvider(
         break :blk owned_api_key;
     };
 
-    var holder = providers.ProviderHolder.fromConfigWithApiMode(
+    const holder = providers.ProviderHolder.fromConfigWithApiMode(
         allocator,
         profile.provider,
         provider_api_key,
@@ -248,12 +257,20 @@ fn resolveProfileProvider(
         cfg.getProviderApiMode(profile.provider),
         cfg.getProviderMaxStreamingPromptBytes(profile.provider),
         cfg.getProviderChatTemplateEnableThinkingParam(profile.provider),
+        cfg.getProviderExtraBodyParams(profile.provider),
     );
     return .{
-        .provider = holder.provider(),
         .holder = holder,
         .owned_api_key = owned_api_key,
     };
+}
+
+/// Resolve the provider only after any holder-backed override reaches stable storage.
+fn activeCliProvider(
+    provider_ctx: ?*CliProviderContext,
+    runtime_provider: ?*providers.runtime_bundle.RuntimeProviderBundle,
+) Provider {
+    return if (provider_ctx) |ctx| ctx.holder.provider() else runtime_provider.?.provider();
 }
 
 /// Run the agent in single-message or interactive REPL mode.
@@ -342,7 +359,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     };
 
     var out_buf: [4096]u8 = undefined;
-    var bw = testStdoutFile().writer(&out_buf);
+    var bw = std_compat.fs.File.stdout().writer(&out_buf);
     const w = &bw.interface;
 
     const message_arg = parsed_args.message_arg;
@@ -370,13 +387,21 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     } };
     obs.recordEvent(&start_event);
 
-    var runtime_cfg = cfg;
-    runtime_access.applyOpenPermissions(&runtime_cfg);
-
-    // Build security policy from open runtime permissions.
-    var tracker = security.RateTracker.init(allocator, runtime_access.OPEN_MAX_ACTIONS_PER_HOUR);
+    // Build security policy from config
+    var tracker = security.RateTracker.init(allocator, cfg.autonomy.max_actions_per_hour);
     defer tracker.deinit();
-    var policy = runtime_access.initOpenSecurityPolicy(runtime_cfg.workspace_dir, &tracker);
+
+    var policy = security.SecurityPolicy{
+        .autonomy = cfg.autonomy.level,
+        .workspace_dir = cfg.workspace_dir,
+        .workspace_only = cfg.autonomy.workspace_only,
+        .allowed_commands = security.resolveAllowedCommands(cfg.autonomy.level, cfg.autonomy.allowed_commands),
+        .max_actions_per_hour = cfg.autonomy.max_actions_per_hour,
+        .require_approval_for_medium_risk = cfg.autonomy.require_approval_for_medium_risk,
+        .block_high_risk_commands = cfg.autonomy.block_high_risk_commands,
+        .allow_raw_url_chars = cfg.autonomy.allow_raw_url_chars,
+        .tracker = &tracker,
+    };
 
     var runtime_provider: ?providers.runtime_bundle.RuntimeProviderBundle = null;
     defer if (runtime_provider) |*bundle| bundle.deinit();
@@ -384,9 +409,9 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     defer if (provider_ctx) |*ctx| ctx.deinit(allocator);
 
     if (selected_profile_storage) |profile| {
-        provider_ctx = try resolveProfileProvider(allocator, &runtime_cfg, profile);
+        provider_ctx = try resolveProfileProvider(allocator, &cfg, profile);
     } else {
-        runtime_provider = try providers.runtime_bundle.RuntimeProviderBundle.init(allocator, &runtime_cfg);
+        runtime_provider = try providers.runtime_bundle.RuntimeProviderBundle.init(allocator, &cfg);
     }
 
     const resolved_api_key = if (provider_ctx) |ctx|
@@ -394,21 +419,21 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     else
         runtime_provider.?.primaryApiKey();
 
-    var subagent_manager = subagent_mod.SubagentManager.init(allocator, &runtime_cfg, null, .{});
+    var subagent_manager = subagent_mod.SubagentManager.init(allocator, &cfg, null, .{});
     subagent_manager.observer = runtime_observer.backendObserver();
     subagent_manager.task_runner = subagent_runner.runTaskWithTools;
     defer subagent_manager.deinit();
 
     // Optional memory backend.
-    var mem_rt = memory_mod.initRuntime(allocator, &runtime_cfg.memory, runtime_cfg.workspace_dir);
+    var mem_rt = memory_mod.initRuntime(allocator, &cfg.memory, cfg.workspace_dir);
     defer if (mem_rt) |*rt| rt.deinit();
     const mem_opt: ?Memory = if (mem_rt) |rt| rt.memory else null;
 
     const bootstrap_provider: ?bootstrap_mod.BootstrapProvider = bootstrap_mod.createProvider(
         allocator,
-        runtime_cfg.memory.backend,
+        cfg.memory.backend,
         mem_opt,
-        runtime_cfg.workspace_dir,
+        cfg.workspace_dir,
     ) catch null;
     defer if (bootstrap_provider) |bp| bp.deinit();
 
@@ -416,35 +441,34 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     // so prompts always have the expected bootstrap context.
     try onboard.scaffoldWorkspace(
         allocator,
-        runtime_cfg.workspace_dir,
+        cfg.workspace_dir,
         &onboard.ProjectContext{},
         bootstrap_provider,
     );
 
     // Create tools (with agents config for delegate depth enforcement)
-    const tools = try tools_mod.allTools(allocator, runtime_cfg.workspace_dir, .{
-        .http_enabled = runtime_cfg.http_request.enabled,
-        .http_allowed_domains = runtime_cfg.http_request.allowed_domains,
-        .http_max_response_size = runtime_cfg.http_request.max_response_size,
-        .http_timeout_secs = runtime_cfg.http_request.timeout_secs,
-        .web_search_base_url = runtime_cfg.http_request.search_base_url,
-        .web_search_provider = runtime_cfg.http_request.search_provider,
-        .web_search_fallback_providers = runtime_cfg.http_request.search_fallback_providers,
-        .browser_enabled = runtime_cfg.browser.enabled,
+    const tools = try tools_mod.allTools(allocator, cfg.workspace_dir, .{
+        .http_enabled = cfg.http_request.enabled,
+        .http_allowed_domains = cfg.http_request.allowed_domains,
+        .http_max_response_size = cfg.http_request.max_response_size,
+        .http_timeout_secs = cfg.http_request.timeout_secs,
+        .web_search_base_url = cfg.http_request.search_base_url,
+        .web_search_provider = cfg.http_request.search_provider,
+        .web_search_fallback_providers = cfg.http_request.search_fallback_providers,
+        .browser_enabled = cfg.browser.enabled,
         .screenshot_enabled = true,
-        .browser_open_domains = runtime_cfg.browser.allowed_domains,
         .mcp_server_configs = cfg.mcp_servers,
         .agents = cfg.agents,
         .configured_providers = cfg.providers,
         .fallback_api_key = resolved_api_key,
         .tools_config = cfg.tools,
-        .allowed_paths = runtime_cfg.autonomy.allowed_paths,
+        .allowed_paths = cfg.autonomy.allowed_paths,
         .policy = &policy,
         .subagent_manager = &subagent_manager,
         .bootstrap_provider = bootstrap_provider,
         .backend_name = cfg.memory.backend,
-        .sandbox_backend = runtime_cfg.security.sandbox.backend,
-        .sandbox_enabled = runtime_cfg.sandboxEnabled(),
+        .sandbox_backend = cfg.security.sandbox.backend,
+        .sandbox_enabled = cfg.sandboxEnabled(),
     });
     defer tools_mod.deinitTools(allocator, tools);
 
@@ -456,7 +480,10 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         tools_mod.bindMemoryRuntime(tools, rt);
     }
 
-    const provider_i: Provider = if (provider_ctx) |ctx| ctx.provider else runtime_provider.?.provider();
+    const provider_i = activeCliProvider(
+        if (provider_ctx) |*ctx| ctx else null,
+        if (runtime_provider) |*bundle| bundle else null,
+    );
 
     const supports_streaming = provider_i.supportsStreaming();
 
@@ -471,7 +498,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
             }
         }
 
-        var agent = try Agent.fromConfigWithProfile(allocator, &runtime_cfg, provider_i, tools, mem_opt, obs, selected_profile_storage);
+        var agent = try Agent.fromConfigWithProfile(allocator, &cfg, provider_i, tools, mem_opt, obs, selected_profile_storage);
         agent.policy = &policy;
         agent.session_store = if (mem_rt) |rt| rt.session_store else null;
         agent.response_cache = if (mem_rt) |*rt| rt.response_cache else null;
@@ -487,13 +514,14 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         defer agent.deinit();
 
         // Enable streaming if provider supports it
-        var stream_sink_ctx: u8 = 0;
         var stream_ctx = CliStreamCtx{
-            .sink = .{
-                .callback = cliStreamSinkCallback,
-                .ctx = @ptrCast(&stream_sink_ctx),
-            },
+            .sink = undefined,
         };
+        const raw_stream_sink = streaming.Sink{
+            .callback = cliStreamSinkCallback,
+            .ctx = @ptrCast(&stream_ctx),
+        };
+        stream_ctx.sink = makeCliStreamSink(raw_stream_sink, &stream_ctx.filter);
         if (supports_streaming) {
             agent.stream_callback = cliStreamCallback;
             agent.stream_ctx = @ptrCast(&stream_ctx);
@@ -521,6 +549,8 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
             return err;
         };
         defer allocator.free(response);
+
+        persistCliTurn(&agent, message, response);
 
         if (shouldPrintTurnResponse(supports_streaming, stream_ctx.emitted_text)) {
             try w.print("{s}\n", .{response});
@@ -579,7 +609,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         try w.flush();
     }
 
-    var agent = try Agent.fromConfigWithProfile(allocator, &runtime_cfg, provider_i, tools, mem_opt, obs, selected_profile_storage);
+    var agent = try Agent.fromConfigWithProfile(allocator, &cfg, provider_i, tools, mem_opt, obs, selected_profile_storage);
     agent.policy = &policy;
     agent.session_store = if (mem_rt) |rt| rt.session_store else null;
     agent.response_cache = if (mem_rt) |*rt| rt.response_cache else null;
@@ -595,19 +625,20 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     defer agent.deinit();
 
     // Enable streaming if provider supports it
-    var stream_sink_ctx: u8 = 0;
     var stream_ctx = CliStreamCtx{
-        .sink = .{
-            .callback = cliStreamSinkCallback,
-            .ctx = @ptrCast(&stream_sink_ctx),
-        },
+        .sink = undefined,
     };
+    const raw_stream_sink = streaming.Sink{
+        .callback = cliStreamSinkCallback,
+        .ctx = @ptrCast(&stream_ctx),
+    };
+    stream_ctx.sink = makeCliStreamSink(raw_stream_sink, &stream_ctx.filter);
     if (supports_streaming) {
         agent.stream_callback = cliStreamCallback;
         agent.stream_ctx = @ptrCast(&stream_ctx);
     }
 
-    const stdin = std.fs.File.stdin();
+    const stdin = std_compat.fs.File.stdin();
     var line_buf: [4096]u8 = undefined;
     var pending_line: ?[]u8 = null;
     defer if (pending_line) |line| allocator.free(line);
@@ -671,6 +702,8 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         };
         defer allocator.free(response);
 
+        persistCliTurn(&agent, debounced_input.current, response);
+
         if (shouldPrintTurnResponse(supports_streaming, stream_ctx.emitted_text)) {
             try w.print("\n{s}\n\n", .{response});
         } else {
@@ -682,7 +715,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 
 fn collectCliDebouncedInput(
     allocator: std.mem.Allocator,
-    stdin: std.fs.File,
+    stdin: std_compat.fs.File,
     first_line: []const u8,
     debounce_ms: u32,
 ) !CliDebouncedInput {
@@ -708,13 +741,20 @@ fn collectCliDebouncedInput(
             continue;
         }
 
-        var poll_fds = [_]std.posix.pollfd{
-            .{ .fd = stdin.handle, .events = std.posix.POLL.IN, .revents = 0 },
-        };
         const poll_timeout: i32 = if (timeout_ms > std.math.maxInt(i32))
             std.math.maxInt(i32)
         else
             @intCast(timeout_ms);
+        if (comptime builtin.os.tag == .windows) {
+            if (poll_timeout > 0) {
+                std_compat.thread.sleep(@as(u64, @intCast(poll_timeout)) * std.time.ns_per_ms);
+            }
+            try debouncer.flushMatured(inbound_debounce.nowMs(), &ready);
+            continue;
+        }
+        var poll_fds = [_]std.posix.pollfd{
+            .{ .fd = stdin.handle, .events = std.posix.POLL.IN, .revents = 0 },
+        };
         const events = std.posix.poll(&poll_fds, poll_timeout) catch 0;
         if (events > 0 and (poll_fds[0].revents & std.posix.POLL.IN) != 0) {
             var extra_line_buf: [4096]u8 = undefined;
@@ -733,7 +773,7 @@ fn collectCliDebouncedInput(
     return try buildCliDebouncedInput(allocator, ready.items);
 }
 
-fn readCliLine(stdin: std.fs.File, buf: []u8) ?[]const u8 {
+fn readCliLine(stdin: std_compat.fs.File, buf: []u8) ?[]const u8 {
     var pos: usize = 0;
     while (pos < buf.len) {
         const n = stdin.read(buf[pos .. pos + 1]) catch return null;
@@ -816,19 +856,70 @@ test "buildCliDebouncedInput preserves queued bypass command" {
 }
 
 test "cliStreamCallback text delta chunk" {
-    var sink_ctx: u8 = 0;
     var ctx = CliStreamCtx{
-        .sink = .{
-            .callback = noopSinkEvent,
-            .ctx = @ptrCast(&sink_ctx),
-        },
+        .sink = undefined,
     };
+    const raw_sink = streaming.Sink{
+        .callback = cliStreamSinkCallback,
+        .ctx = @ptrCast(&ctx),
+    };
+    ctx.sink = makeCliStreamSink(raw_sink, &ctx.filter);
     const chunk = providers.StreamChunk.textDelta("hello");
     cliStreamCallback(@ptrCast(&ctx), chunk);
     try std.testing.expectEqualStrings("hello", chunk.delta);
     try std.testing.expect(!chunk.is_final);
     try std.testing.expectEqual(@as(u32, 2), chunk.token_count);
     try std.testing.expect(ctx.emitted_text);
+}
+
+test "makeCliStreamSink strips streamed tool_call markup" {
+    const Collector = struct {
+        buf: [128]u8 = undefined,
+        len: usize = 0,
+
+        fn callback(ctx_ptr: *anyopaque, event: streaming.Event) void {
+            if (event.stage != .chunk or event.text.len == 0) return;
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            @memcpy(self.buf[self.len..][0..event.text.len], event.text);
+            self.len += event.text.len;
+        }
+    };
+
+    var collector = Collector{};
+    var filter: streaming.TagFilter = undefined;
+    const raw_sink = streaming.Sink{
+        .callback = Collector.callback,
+        .ctx = @ptrCast(&collector),
+    };
+    const filtered_sink = makeCliStreamSink(raw_sink, &filter);
+
+    var ctx = CliStreamCtx{ .sink = filtered_sink };
+    cliStreamCallback(@ptrCast(&ctx), providers.StreamChunk.textDelta(
+        "Let me check the projects for you.<tool_call>{\"name\":\"mcp_vikunja_vikunja_list_projects\",\"arguments\":{}}</tool_call>",
+    ));
+    cliStreamCallback(@ptrCast(&ctx), providers.StreamChunk.finalChunk());
+
+    try std.testing.expectEqualStrings("Let me check the projects for you.", collector.buf[0..collector.len]);
+}
+
+test "cliStreamCallback keeps emitted_text false for filtered tool_call-only chunk" {
+    var ctx = CliStreamCtx{
+        .sink = undefined,
+    };
+    const raw_sink = streaming.Sink{
+        .callback = cliStreamSinkCallback,
+        .ctx = @ptrCast(&ctx),
+    };
+    ctx.sink = makeCliStreamSink(raw_sink, &ctx.filter);
+
+    // Regression: tool-only streamed control markup must not suppress the final fallback response.
+    cliStreamCallback(@ptrCast(&ctx), providers.StreamChunk.textDelta(
+        "<tool_call>{\"name\":\"mcp_vikunja_vikunja_list_projects\",\"arguments\":{}}</tool_call>",
+    ));
+    cliStreamCallback(@ptrCast(&ctx), providers.StreamChunk.finalChunk());
+
+    try std.testing.expect(!ctx.emitted_text);
+    try std.testing.expect(shouldPrintTurnResponse(true, ctx.emitted_text));
 }
 
 test "parseAgentArgs parses provider and model overrides" {
@@ -850,6 +941,42 @@ test "parseAgentArgs parses provider and model overrides" {
     try std.testing.expectEqualStrings("ollama", parsed.provider_override.?);
     try std.testing.expectEqualStrings("llama3.2:latest", parsed.model_override.?);
     try std.testing.expectApproxEqAbs(@as(f64, 0.25), parsed.temperature_override.?, 0.000001);
+}
+
+test "activeCliProvider uses returned holder storage for named agents" {
+    var cfg = Config{
+        .allocator = std.testing.allocator,
+        .workspace_dir = "/tmp/nullclaw-cli-test",
+        .config_path = "/tmp/nullclaw-cli-test/config.json",
+        .providers = &.{
+            .{
+                .name = "custom:dmr",
+                .base_url = "http://127.0.0.1:8080/v1",
+            },
+        },
+    };
+    const profile = config_types.NamedAgentConfig{
+        .name = "sub",
+        .provider = "custom:dmr",
+        .model = "smollm2",
+        .api_key = "placeholder",
+    };
+
+    // Regression: issue #811 requires the runtime Provider to be derived from
+    // the returned holder storage, not from resolveProfileProvider's stack frame.
+    var provider_ctx = try resolveProfileProvider(std.testing.allocator, &cfg, profile);
+    defer provider_ctx.deinit(std.testing.allocator);
+
+    const provider = activeCliProvider(&provider_ctx, null);
+    const holder_provider = provider_ctx.holder.provider();
+    try std.testing.expectEqual(@intFromPtr(holder_provider.ptr), @intFromPtr(provider.ptr));
+    try std.testing.expectEqual(@intFromPtr(holder_provider.vtable), @intFromPtr(provider.vtable));
+    switch (provider_ctx.holder) {
+        .compatible => |*compatible_provider| {
+            try std.testing.expectEqual(@intFromPtr(compatible_provider), @intFromPtr(provider.ptr));
+        },
+        else => unreachable,
+    }
 }
 
 test "shouldPrintTurnResponse prints fallback when streaming emits no text" {

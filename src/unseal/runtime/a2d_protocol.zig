@@ -289,9 +289,9 @@ fn normalizeContextRequestReason(reason: ?[]const u8) ?[]const u8 {
 }
 
 pub fn serializeContextRequest(allocator: std.mem.Allocator, content: ContextRequestContent) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     try writeEnvelopePrefix(writer, "context.request", content.meta);
     try writer.writeAll(",\"content\":{");
@@ -317,7 +317,7 @@ pub fn serializeContextRequest(allocator: std.mem.Allocator, content: ContextReq
     }
 
     try writer.writeAll("}}");
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub const StsCredentials = struct {
@@ -1002,9 +1002,9 @@ fn writeCapabilityDescriptor(
 }
 
 pub fn serializeToolResult(allocator: std.mem.Allocator, content: ToolResultContent) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     const status_str: []const u8 = switch (content.status) {
         .completed => "completed",
@@ -1031,7 +1031,7 @@ pub fn serializeToolResult(allocator: std.mem.Allocator, content: ToolResultCont
     }
     try writer.writeAll("}}");
 
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub fn serializeToolProgress(allocator: std.mem.Allocator, content: ToolProgressContent) ![]u8 {
@@ -1040,9 +1040,9 @@ pub fn serializeToolProgress(allocator: std.mem.Allocator, content: ToolProgress
         if (percent > MAX_TASK_PROGRESS_PERCENT) return error.InvalidToolProgressPercent;
     }
 
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     try writeEnvelopePrefix(writer, "tool.progress", content.meta);
     try writer.print(",\"content\":{{\"call_id\":{f},\"state\":{f}", .{
@@ -1057,13 +1057,13 @@ pub fn serializeToolProgress(allocator: std.mem.Allocator, content: ToolProgress
     }
     try writer.writeAll("}}");
 
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub fn serializeToolOutput(allocator: std.mem.Allocator, content: ToolOutputContent) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     try writeEnvelopePrefix(writer, "tool.output", content.meta);
     try writer.print(",\"content\":{{\"call_id\":{f},\"seq\":{d}", .{
@@ -1082,13 +1082,13 @@ pub fn serializeToolOutput(allocator: std.mem.Allocator, content: ToolOutputCont
     }
     try writer.writeAll("}}");
 
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub fn serializeCapabilityListResult(allocator: std.mem.Allocator, content: CapabilityListResultContent) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     try writeEnvelopePrefix(writer, "capability.list.result", content.meta);
     try writer.writeAll(",\"content\":{\"capabilities\":[");
@@ -1097,19 +1097,19 @@ pub fn serializeCapabilityListResult(allocator: std.mem.Allocator, content: Capa
         try writeCapabilityDescriptor(writer, allocator, descriptor);
     }
     try writer.writeAll("]}}");
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub fn serializeCapabilityDescribeResult(allocator: std.mem.Allocator, content: CapabilityDescribeResultContent) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     try writeEnvelopePrefix(writer, "capability.describe.result", content.meta);
     try writer.writeAll(",\"content\":");
     try writeCapabilityDescriptor(writer, allocator, content.capability);
     try writer.writeAll("}");
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub const ErrorContent = struct {
@@ -1122,9 +1122,9 @@ pub const ErrorContent = struct {
 };
 
 pub fn serializeTaskAccepted(allocator: std.mem.Allocator, content: TaskAcceptedContent) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     try writeEnvelopePrefix(writer, "task.accepted", content.meta);
     try writer.writeAll(",\"content\":{\"task_id\":");
@@ -1132,13 +1132,13 @@ pub fn serializeTaskAccepted(allocator: std.mem.Allocator, content: TaskAccepted
     try writer.writeAll(",\"state\":\"accepted\"");
     try writer.writeAll("}}");
 
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub fn serializeToolAccepted(allocator: std.mem.Allocator, content: ToolAcceptedContent) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     try writeEnvelopePrefix(writer, "tool.accepted", content.meta);
     try writer.writeAll(",\"content\":{\"call_id\":");
@@ -1146,13 +1146,13 @@ pub fn serializeToolAccepted(allocator: std.mem.Allocator, content: ToolAccepted
     try writer.writeAll(",\"state\":\"accepted\"");
     try writer.writeAll("}}");
 
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub fn serializeError(allocator: std.mem.Allocator, content: ErrorContent) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     try writeEnvelopePrefix(writer, "error", content.meta);
     try writer.writeAll(",\"content\":{\"code\":");
@@ -1168,7 +1168,7 @@ pub fn serializeError(allocator: std.mem.Allocator, content: ErrorContent) ![]u8
     }
     try writer.writeAll("}}");
 
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub fn parseCapabilityDescribeContent(allocator: std.mem.Allocator, json: []const u8) !CapabilityDescribeRequestContent {
@@ -1245,9 +1245,9 @@ fn writeSkillCatalogSkill(writer: anytype, skill: SkillCatalogSkill) !void {
 }
 
 pub fn serializeSkillCatalogResult(allocator: std.mem.Allocator, content: SkillCatalogResultContent) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     try writeEnvelopePrefix(writer, "skill.catalog.result", content.meta);
     try writer.writeAll(",\"content\":{");
@@ -1263,7 +1263,7 @@ pub fn serializeSkillCatalogResult(allocator: std.mem.Allocator, content: SkillC
         try writeSkillCatalogSkill(writer, skill);
     }
     try writer.writeAll("]}}");
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub fn parseSkillCatalogContent(allocator: std.mem.Allocator, json: []const u8) !SkillCatalogRequestContent {
@@ -1299,9 +1299,9 @@ pub fn parseSkillEntriesContent(allocator: std.mem.Allocator, json: []const u8) 
 }
 
 pub fn serializeSkillEntriesResult(allocator: std.mem.Allocator, content: SkillEntriesResultContent) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     try writeEnvelopePrefix(writer, "skill.entries.result", content.meta);
     try writer.print(",\"content\":{{\"skill_id\":{f},\"entry_path\":{f},\"entries\":[", .{
@@ -1320,7 +1320,7 @@ pub fn serializeSkillEntriesResult(allocator: std.mem.Allocator, content: SkillE
         try writer.print(",\"files_manifest_version\":{f}", .{std.json.fmt(files_manifest_version, .{})});
     }
     try writer.writeAll("}}");
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub fn parseSkillEntryStatContent(allocator: std.mem.Allocator, json: []const u8) !SkillEntryStatRequestContent {
@@ -1332,9 +1332,9 @@ pub fn parseSkillEntryStatContent(allocator: std.mem.Allocator, json: []const u8
 }
 
 pub fn serializeSkillEntryStatResult(allocator: std.mem.Allocator, content: SkillEntryStatResultContent) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     try writeEnvelopePrefix(writer, "skill.entry.stat.result", content.meta);
     try writer.print(",\"content\":{{\"skill_id\":{f},\"entry_path\":{f},\"entry_kind\":{f}", .{
@@ -1358,7 +1358,7 @@ pub fn serializeSkillEntryStatResult(allocator: std.mem.Allocator, content: Skil
         try writer.print(",\"files_manifest_version\":{f}", .{std.json.fmt(files_manifest_version, .{})});
     }
     try writer.writeAll("}}");
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub fn parseSkillEntryReadContent(allocator: std.mem.Allocator, json: []const u8) !SkillEntryReadRequestContent {
@@ -1370,9 +1370,9 @@ pub fn parseSkillEntryReadContent(allocator: std.mem.Allocator, json: []const u8
 }
 
 pub fn serializeSkillEntryReadResult(allocator: std.mem.Allocator, content: SkillEntryReadResultContent) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     try writeEnvelopePrefix(writer, "skill.entry.read.result", content.meta);
     try writer.print(",\"content\":{{\"skill_id\":{f},\"entry_path\":{f}", .{
@@ -1393,7 +1393,7 @@ pub fn serializeSkillEntryReadResult(allocator: std.mem.Allocator, content: Skil
         try writer.print(",\"files_manifest_version\":{f}", .{std.json.fmt(files_manifest_version, .{})});
     }
     try writer.writeAll("}}");
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub fn parseContextInvalidateContent(allocator: std.mem.Allocator, json: []const u8) !ContextInvalidateContent {
@@ -1431,9 +1431,9 @@ pub const TaskResultContent = struct {
 };
 
 pub fn serializeTaskResult(allocator: std.mem.Allocator, content: TaskResultContent) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     const status_str: []const u8 = switch (content.status) {
         .completed => "completed",
@@ -1460,7 +1460,7 @@ pub fn serializeTaskResult(allocator: std.mem.Allocator, content: TaskResultCont
     }
     try writer.writeAll("}}");
 
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub const TaskProgressContent = struct {
@@ -1496,9 +1496,9 @@ pub fn serializeTaskProgress(allocator: std.mem.Allocator, content: TaskProgress
         if (percent > MAX_TASK_PROGRESS_PERCENT) return error.InvalidTaskProgressPercent;
     }
 
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+    var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer_buf.deinit();
+    const writer = &writer_buf.writer;
 
     try writeEnvelopePrefix(writer, "task.progress", content.meta);
     try writer.print(",\"content\":{{\"task_id\":{f},\"state\":{f}", .{
@@ -1519,7 +1519,7 @@ pub fn serializeTaskProgress(allocator: std.mem.Allocator, content: TaskProgress
     }
     try writer.writeAll("}}");
 
-    return buf.toOwnedSlice(allocator);
+    return writer_buf.toOwnedSlice();
 }
 
 pub const A2DMsgtype = enum {

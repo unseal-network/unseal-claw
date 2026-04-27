@@ -110,6 +110,7 @@ pub const DirectMessageResolution = ops_models_mod.DirectMessageResolution;
 pub const leaseDirForCredentialsPath = chat_local_mod.leaseDirForCredentialsPath;
 
 const std = @import("std");
+const std_compat = @import("compat");
 
 test {
     _ = @import("../channel.zig");
@@ -163,25 +164,25 @@ test "lease store isolates sender contexts with same agent" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
     defer store.deinit();
 
-    var lease_a = try makeLease(testing.allocator, "@alice:example.com", "device-a", "agent-a", "helpful", std.time.milliTimestamp() + 60_000);
+    var lease_a = try makeLease(testing.allocator, "@alice:example.com", "device-a", "agent-a", "helpful", std_compat.time.milliTimestamp() + 60_000);
     defer lease_a.deinit(testing.allocator);
-    var lease_b = try makeLease(testing.allocator, "@bob:example.com", "device-b", "agent-a", "helpful", std.time.milliTimestamp() + 60_000);
+    var lease_b = try makeLease(testing.allocator, "@bob:example.com", "device-b", "agent-a", "helpful", std_compat.time.milliTimestamp() + 60_000);
     defer lease_b.deinit(testing.allocator);
 
     _ = try store.save(lease_a);
     _ = try store.save(lease_b);
 
-    var loaded_a = try store.load(testing.allocator, lease_a.key(), std.time.milliTimestamp());
+    var loaded_a = try store.load(testing.allocator, lease_a.key(), std_compat.time.milliTimestamp());
     try testing.expect(loaded_a != null);
     defer if (loaded_a) |*value| value.deinit(testing.allocator);
 
-    var loaded_b = try store.load(testing.allocator, lease_b.key(), std.time.milliTimestamp());
+    var loaded_b = try store.load(testing.allocator, lease_b.key(), std_compat.time.milliTimestamp());
     try testing.expect(loaded_b != null);
     defer if (loaded_b) |*value| value.deinit(testing.allocator);
 
@@ -199,20 +200,20 @@ test "lease store round trips lease storage" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
     defer store.deinit();
 
-    var runtime_lease = try makeLease(testing.allocator, "@alice:example.com", "device-a", "agent-a", "helpful", std.time.milliTimestamp() + 60_000);
+    var runtime_lease = try makeLease(testing.allocator, "@alice:example.com", "device-a", "agent-a", "helpful", std_compat.time.milliTimestamp() + 60_000);
     defer runtime_lease.deinit(testing.allocator);
 
     const expected_hash = try RuntimeLease.computeContentHash(testing.allocator, runtime_lease);
     defer testing.allocator.free(expected_hash);
 
     _ = try store.save(runtime_lease);
-    var loaded = try store.load(testing.allocator, runtime_lease.key(), std.time.milliTimestamp());
+    var loaded = try store.load(testing.allocator, runtime_lease.key(), std_compat.time.milliTimestamp());
     try testing.expect(loaded != null);
     defer if (loaded) |*value| value.deinit(testing.allocator);
 
@@ -228,19 +229,19 @@ test "lease store prunes expired lease entries" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
     defer store.deinit();
 
-    var runtime_lease = try makeLease(testing.allocator, "@alice:example.com", "device-a", "agent-a", "helpful", std.time.milliTimestamp() - 1);
+    var runtime_lease = try makeLease(testing.allocator, "@alice:example.com", "device-a", "agent-a", "helpful", std_compat.time.milliTimestamp() - 1);
     defer runtime_lease.deinit(testing.allocator);
 
     _ = try store.save(runtime_lease);
-    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
+    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std_compat.time.milliTimestamp()));
 
-    var loaded = try store.load(testing.allocator, runtime_lease.key(), std.time.milliTimestamp());
+    var loaded = try store.load(testing.allocator, runtime_lease.key(), std_compat.time.milliTimestamp());
     defer if (loaded) |*value| value.deinit(testing.allocator);
     try testing.expect(loaded == null);
 }
@@ -250,13 +251,13 @@ test "lease store overwrites when content hash changes" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
     defer store.deinit();
 
-    var lease_a = try makeLease(testing.allocator, "@alice:example.com", "device-a", "agent-a", "helpful", std.time.milliTimestamp() + 60_000);
+    var lease_a = try makeLease(testing.allocator, "@alice:example.com", "device-a", "agent-a", "helpful", std_compat.time.milliTimestamp() + 60_000);
     defer lease_a.deinit(testing.allocator);
     var lease_b = try makeLease(testing.allocator, "@alice:example.com", "device-a", "agent-a", "very helpful", lease_a.expires_at_ms + 60_000);
     defer lease_b.deinit(testing.allocator);
@@ -270,7 +271,7 @@ test "lease store overwrites when content hash changes" {
     _ = try store.save(lease_a);
     _ = try store.save(lease_b);
 
-    var loaded = try store.load(testing.allocator, lease_b.key(), std.time.milliTimestamp());
+    var loaded = try store.load(testing.allocator, lease_b.key(), std_compat.time.milliTimestamp());
     try testing.expect(loaded != null);
     defer if (loaded) |*value| value.deinit(testing.allocator);
 

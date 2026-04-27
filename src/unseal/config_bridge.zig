@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 const config_mod = @import("../config.zig");
 
 fn overlayUnsealChannel(
@@ -100,7 +101,7 @@ test "buildUnsealConfigFromHome preserves file-backed unseal approval settings" 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(tmp_path);
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ tmp_path, ".nullclaw" });
     defer std.testing.allocator.free(config_dir);

@@ -4,6 +4,7 @@ fn testStdoutFile() @import("std").fs.File {
 }
 const builtin = @import("builtin");
 const std = @import("std");
+const std_compat = @import("compat");
 const yc = @import("nullclaw");
 const c = @cImport({
     @cInclude("stdlib.h");
@@ -238,7 +239,7 @@ fn ensureSubcommandLogin(allocator: std.mem.Allocator, homeserver: []const u8, d
     defer allocator.free(creds_path);
 
     const dir = std.fs.path.dirname(creds_path) orelse ".";
-    std.fs.cwd().makePath(dir) catch |err| {
+    std_compat.fs.cwd().makePath(dir) catch |err| {
         if (err != error.PathAlreadyExists) return err;
     };
 
@@ -254,7 +255,7 @@ fn runRuntime(allocator: std.mem.Allocator, debug_verify: bool) !void {
     defer allocator.free(creds_path);
 
     const dir = std.fs.path.dirname(creds_path) orelse ".";
-    std.fs.cwd().makePath(dir) catch |err| {
+    std_compat.fs.cwd().makePath(dir) catch |err| {
         if (err != error.PathAlreadyExists) {
             std.debug.print("error: cannot create credentials directory {s}: {s}\n", .{ dir, @errorName(err) });
             std.process.exit(1);
@@ -575,16 +576,16 @@ test "runWithArgs routes ops rooms json through entry wiring" {
     const store_mod = yc.unseal_test_exports.matrix_store;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -616,7 +617,7 @@ test "runWithArgs routes ops rooms json through entry wiring" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -675,16 +676,16 @@ test "runWithArgs routes ops history explicit limit through entry wiring" {
     const store_mod = yc.unseal_test_exports.matrix_store;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -716,7 +717,7 @@ test "runWithArgs routes ops history explicit limit through entry wiring" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -785,16 +786,16 @@ test "runWithArgs routes ops runtime-status json through entry wiring" {
     const store_mod = yc.unseal_test_exports.matrix_store;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
@@ -826,7 +827,7 @@ test "runWithArgs routes ops runtime-status json through entry wiring" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try std_compat.fs.cwd().makePath(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();

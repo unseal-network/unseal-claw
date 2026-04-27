@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 const builtin = @import("builtin");
 
 const api_unseal_mod = @import("../matrix/api_unseal.zig");
@@ -314,16 +315,16 @@ fn seedAgentDeviceKey(session: *setup_mod.MatrixRuntimeSession) !void {
 }
 
 fn makeIngressCredentialsPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const runtime_dir = try std.fs.path.join(allocator, &.{ tmp_path, "runtime" });
     defer allocator.free(runtime_dir);
-    try std.fs.cwd().makePath(runtime_dir);
+    try std_compat.fs.cwd().makePath(runtime_dir);
 
     const creds_path = try std.fs.path.join(allocator, &.{ runtime_dir, "credentials.json" });
     errdefer allocator.free(creds_path);
-    try std.fs.cwd().writeFile(.{
+    try std_compat.fs.cwd().writeFile(.{
         .sub_path = creds_path,
         .data = "{\"homeserver\":\"https://hs.example\",\"access_token\":\"tok\",\"device_id\":\"DEV\",\"user_id\":\"@me:hs.example\"}",
     });
@@ -627,14 +628,14 @@ test "IngressRuntime.start reuses a live sync owner lock instead of failing" {
     }
 
     const lock_dir = std.fs.path.dirname(lock_path) orelse return error.TestUnexpectedResult;
-    try std.fs.cwd().makePath(lock_dir);
+    try std_compat.fs.cwd().makePath(lock_dir);
     {
         var file = try std.fs.createFileAbsolute(lock_path, .{ .truncate = true });
         defer file.close();
         const payload = try std.fmt.allocPrint(
             allocator,
             "{{\"pid\":{},\"started_at_ms\":{}}}",
-            .{ owner.id, std.time.milliTimestamp() },
+            .{ owner.id, std_compat.time.milliTimestamp() },
         );
         defer allocator.free(payload);
         try file.writeAll(payload);
@@ -652,7 +653,7 @@ test "IngressRuntime.attach releases owned config and session when unseal channe
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
@@ -688,7 +689,7 @@ test "IngressRuntime.attach releases owned config and session when handler regis
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });

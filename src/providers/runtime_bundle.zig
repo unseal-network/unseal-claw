@@ -6,7 +6,7 @@ const Provider = @import("root.zig").Provider;
 const reliable = @import("reliable.zig");
 const router = @import("router.zig");
 const api_key = @import("api_key.zig");
-const unseal_provider_queue = @import("../unseal/provider_queue.zig");
+const provider_names = @import("../provider_names.zig");
 
 const HolderPlan = struct {
     name: []const u8,
@@ -17,6 +17,7 @@ const HolderPlan = struct {
     api_mode: @import("../config_types.zig").ProviderEntry.ApiMode,
     chat_template_enable_thinking_param: bool,
     max_streaming_prompt_bytes: ?usize,
+    extra_body_params: ?[]const u8,
 };
 
 fn trimOptionalKey(raw_key: ?[]const u8) ?[]const u8 {
@@ -31,9 +32,9 @@ fn routerProviderIndex(
     plans: []const HolderPlan,
     provider_name: []const u8,
 ) ?usize {
-    if (std.mem.eql(u8, default_provider, provider_name)) return 0;
+    if (provider_names.providerNamesMatch(default_provider, provider_name)) return 0;
     for (plans, 0..) |plan, i| {
-        if (std.mem.eql(u8, plan.name, provider_name)) return i + 1;
+        if (provider_names.providerNamesMatch(plan.name, provider_name)) return i + 1;
     }
     return null;
 }
@@ -69,6 +70,7 @@ fn appendHolderPlan(
         .api_mode = cfg.getProviderApiMode(provider_name),
         .chat_template_enable_thinking_param = cfg.getProviderChatTemplateEnableThinkingParam(provider_name),
         .max_streaming_prompt_bytes = cfg.getProviderMaxStreamingPromptBytes(provider_name),
+        .extra_body_params = cfg.getProviderExtraBodyParams(provider_name),
     });
     return plans.items.len;
 }
@@ -124,6 +126,7 @@ pub const RuntimeProviderBundle = struct {
             cfg.getProviderApiMode(cfg.default_provider),
             cfg.getProviderMaxStreamingPromptBytes(cfg.default_provider),
             cfg.getProviderChatTemplateEnableThinkingParam(cfg.default_provider),
+            cfg.getProviderExtraBodyParams(cfg.default_provider),
         );
 
         if (cfg.model_routes.len > 0) {
@@ -139,7 +142,7 @@ pub const RuntimeProviderBundle = struct {
             defer route_entries.deinit(allocator);
 
             for (cfg.providers) |provider_cfg| {
-                if (std.mem.eql(u8, provider_cfg.name, cfg.default_provider)) continue;
+                if (provider_names.providerNamesMatch(provider_cfg.name, cfg.default_provider)) continue;
                 if (routerProviderIndex(cfg.default_provider, holder_plans.items, provider_cfg.name) != null) continue;
 
                 const resolved_key = api_key.resolveApiKeyFromConfig(
@@ -227,6 +230,7 @@ pub const RuntimeProviderBundle = struct {
                         plan.api_mode,
                         plan.max_streaming_prompt_bytes,
                         plan.chat_template_enable_thinking_param,
+                        plan.extra_body_params,
                     );
                     bundle.router_holders_initialized = i + 1;
                 }
@@ -300,6 +304,7 @@ pub const RuntimeProviderBundle = struct {
                     cfg.getProviderApiMode(provider_name),
                     cfg.getProviderMaxStreamingPromptBytes(provider_name),
                     cfg.getProviderChatTemplateEnableThinkingParam(provider_name),
+                    cfg.getProviderExtraBodyParams(provider_name),
                 );
                 bundle.extra_holders_initialized = extra_i + 1;
                 bundle.reliable_entries.?[extra_i] = .{
@@ -329,6 +334,7 @@ pub const RuntimeProviderBundle = struct {
                         cfg.getProviderApiMode(cfg.default_provider),
                         cfg.getProviderMaxStreamingPromptBytes(cfg.default_provider),
                         cfg.getProviderChatTemplateEnableThinkingParam(cfg.default_provider),
+                        cfg.getProviderExtraBodyParams(cfg.default_provider),
                     );
                     bundle.extra_holders_initialized = extra_i + 1;
                     bundle.reliable_entries.?[extra_i] = .{
@@ -383,45 +389,6 @@ pub const RuntimeProviderBundle = struct {
 
     pub fn primaryApiKey(self: *const RuntimeProviderBundle) ?[]const u8 {
         return self.primary_key;
-    }
-
-    /// Replace the primary provider with credentials from a `context.assign` event.
-    ///
-    /// Creates a new ProviderHolder for `entry.provider` / `entry.api_key`,
-    /// then atomically swaps it in as the primary holder, freeing the old one.
-    /// Router/reliable wrappers are NOT updated; hotSwap only affects the primary
-    /// (unseal channel always uses a simple single-provider bundle).
-    pub fn hotSwap(
-        self: *RuntimeProviderBundle,
-        allocator: std.mem.Allocator,
-        entry: unseal_provider_queue.ProviderEntryInput,
-    ) !void {
-        const new_holder = try allocator.create(ProviderHolder);
-        errdefer allocator.destroy(new_holder);
-        new_holder.* = ProviderHolder.fromConfigWithApiMode(
-            allocator,
-            entry.provider,
-            entry.api_key,
-            entry.base_url, // forwarded from context.assign agent.baseUrl
-            true, // native_tools
-            null, // user_agent
-            .chat_completions, // api_mode
-            null, // max_streaming_prompt_bytes
-            false, // chat_template_enable_thinking_param
-        );
-
-        const new_key = try allocator.dupe(u8, entry.api_key);
-        errdefer allocator.free(new_key);
-
-        // Swap: free old primary.
-        if (self.primary_holder) |old| {
-            old.deinit();
-            allocator.destroy(old);
-        }
-        if (self.primary_key) |old_key| allocator.free(old_key);
-
-        self.primary_holder = new_holder;
-        self.primary_key = new_key;
     }
 
     pub fn deinit(self: *RuntimeProviderBundle) void {
@@ -645,6 +612,30 @@ test "RuntimeProviderBundle threads chat_template_enable_thinking_param to prima
     try std.testing.expect(bundle.primary_holder.?.compatible.chat_template_enable_thinking_param);
 }
 
+test "RuntimeProviderBundle threads extra_body_params to primary provider" {
+    const providers_cfg = [_]@import("../config_types.zig").ProviderEntry{
+        .{
+            .name = "groq",
+            .api_key = "sk_test",
+            .extra_body_params = "{\"seed\":123}",
+        },
+    };
+    var cfg = Config{
+        .workspace_dir = "/tmp",
+        .config_path = "/tmp/config.json",
+        .allocator = std.testing.allocator,
+        .default_provider = "groq",
+        .providers = &providers_cfg,
+    };
+
+    var bundle = try RuntimeProviderBundle.init(std.testing.allocator, &cfg);
+    defer bundle.deinit();
+
+    try std.testing.expect(bundle.primary_holder != null);
+    try std.testing.expect(bundle.primary_holder.?.* == .compatible);
+    try std.testing.expectEqualStrings("{\"seed\":123}", bundle.primary_holder.?.compatible.extra_body_params.?);
+}
+
 test "RuntimeProviderBundle threads max_streaming_prompt_bytes to fallback providers" {
     // GAP-17: Fallback providers listed in reliability.fallback_providers must
     // also have their limit wired through from the per-provider config.
@@ -697,60 +688,30 @@ test "RuntimeProviderBundle builds router-backed provider when model routes are 
     try std.testing.expectEqualStrings("groq", bundle.router_provider_names.?[1]);
 }
 
-test "RuntimeProviderBundle.hotSwap replaces primary provider without crash or leak" {
+test "RuntimeProviderBundle reuses alias-matching provider entries for model routes" {
     var cfg = Config{
         .workspace_dir = "/tmp",
         .config_path = "/tmp/config.json",
         .allocator = std.testing.allocator,
-        .default_provider = "openai",
+        .default_provider = "azure-openai",
+        .default_model = "hint:azure",
+        .providers = &.{
+            .{
+                .name = "azure",
+                .api_key = "azure-test",
+                .base_url = "https://resource.openai.azure.com/openai/v1",
+            },
+        },
+        .model_routes = &.{
+            .{ .hint = "azure", .provider = "azure_openai", .model = "gpt-4.1" },
+        },
     };
-    cfg.reliability.provider_retries = 0;
 
     var bundle = try RuntimeProviderBundle.init(std.testing.allocator, &cfg);
     defer bundle.deinit();
 
-    try bundle.hotSwap(std.testing.allocator, .{
-        .api_key = "sk-ant-new",
-        .provider = "anthropic",
-        .model = "claude-opus-4-5",
-        .base_url = null,
-        .soul = null,
-        .expires_at_ms = std.time.milliTimestamp() + 3_600_000,
-    });
-
-    // Verify the new primary key is stored.
-    try std.testing.expect(bundle.primary_key != null);
-    try std.testing.expectEqualStrings("sk-ant-new", bundle.primary_key.?);
-}
-
-test "RuntimeProviderBundle.hotSwap can be called multiple times" {
-    var cfg = Config{
-        .workspace_dir = "/tmp",
-        .config_path = "/tmp/config.json",
-        .allocator = std.testing.allocator,
-        .default_provider = "openai",
-    };
-    cfg.reliability.provider_retries = 0;
-
-    var bundle = try RuntimeProviderBundle.init(std.testing.allocator, &cfg);
-    defer bundle.deinit();
-
-    try bundle.hotSwap(std.testing.allocator, .{
-        .api_key = "sk-first",
-        .provider = "anthropic",
-        .model = "claude-3-sonnet",
-        .base_url = null,
-        .soul = null,
-        .expires_at_ms = std.time.milliTimestamp() + 3_600_000,
-    });
-    try bundle.hotSwap(std.testing.allocator, .{
-        .api_key = "sk-second",
-        .provider = "openrouter",
-        .model = "openrouter/auto",
-        .base_url = null,
-        .soul = null,
-        .expires_at_ms = std.time.milliTimestamp() + 7_200_000,
-    });
-
-    try std.testing.expectEqualStrings("sk-second", bundle.primary_key.?);
+    try std.testing.expect(bundle.router_ptr != null);
+    try std.testing.expect(bundle.router_provider_names != null);
+    try std.testing.expectEqual(@as(usize, 1), bundle.router_provider_names.?.len);
+    try std.testing.expectEqualStrings("azure-openai", bundle.router_provider_names.?[0]);
 }

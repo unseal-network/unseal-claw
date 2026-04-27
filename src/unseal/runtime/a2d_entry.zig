@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 const protocol = @import("a2d_protocol.zig");
 const execution_request_mod = @import("execution_request.zig");
 const lease_mod = @import("lease.zig");
@@ -322,7 +323,7 @@ fn handleContextAssignFailureImpl(allocator: std.mem.Allocator) !void {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -540,7 +541,7 @@ fn expectRejectedContextAssign(content_json: []const u8, expected_error: anytype
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -569,7 +570,7 @@ test "context.assign through A2DEntry persists a lease and yields lease outcome"
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -614,7 +615,7 @@ test "context.assign replay with older expiry does not evict fresher active leas
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -667,7 +668,7 @@ test "context.assign same expiry different content replaces active lease" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -721,7 +722,7 @@ test "A2DEntry rejects valid-json non-object envelopes" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -782,7 +783,7 @@ test "task.execute with active lease yields execution request with resolved agen
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -834,7 +835,7 @@ test "A2DEntry routes by top-level msgtype even when nested content includes msg
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -883,7 +884,7 @@ test "tool.execute with active lease yields normalized tool request" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -935,7 +936,7 @@ test "task.execute derives thread binding from d2d payload in A2D entry" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -987,7 +988,7 @@ test "task.execute prefers canonical room_context over d2d payload compatibility
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -1039,7 +1040,7 @@ test "task.execute tolerates malformed d2d payload content when deriving thread 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -1092,7 +1093,7 @@ test "tool.execute tolerates malformed d2d payload content when deriving thread 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -1160,7 +1161,7 @@ test "task.execute without valid lease yields context-request-needed outcome" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -1193,7 +1194,7 @@ test "tool.execute without valid lease yields context-request-needed outcome" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
@@ -1226,7 +1227,7 @@ test "sender-pair resolution chooses freshest matching lease" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);

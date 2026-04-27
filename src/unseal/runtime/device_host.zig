@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 const c = @cImport({
     @cInclude("stdlib.h");
 });
@@ -475,7 +476,7 @@ fn writeCloudSkillObjects(
         defer allocator.free(file_path);
 
         if (std.fs.path.dirname(file_path)) |parent| {
-            try std.fs.cwd().makePath(parent);
+            try std_compat.fs.cwd().makePath(parent);
         }
 
         const file = try std.fs.createFileAbsolute(file_path, .{});
@@ -596,7 +597,7 @@ fn buildErrorMeta(
         .id = response_id,
         .agent_id = agent_id,
         .lease_id = null,
-        .ts = std.time.milliTimestamp(),
+        .ts = std_compat.time.milliTimestamp(),
         .attempt = envelope.attempt,
         .deadline_ms = null,
         .reply_to = reply_to,
@@ -985,7 +986,7 @@ fn buildErrorMetaFromHeader(
         .id = response_id,
         .agent_id = agent_id,
         .lease_id = null,
-        .ts = std.time.milliTimestamp(),
+        .ts = std_compat.time.milliTimestamp(),
         .attempt = header.attempt,
         .deadline_ms = null,
         .reply_to = reply_to,
@@ -1077,7 +1078,7 @@ fn buildReplyMeta(
         .id = response_id,
         .agent_id = agent_id,
         .lease_id = null,
-        .ts = std.time.milliTimestamp(),
+        .ts = std_compat.time.milliTimestamp(),
         .attempt = envelope.attempt,
         .deadline_ms = null,
         .reply_to = reply_to,
@@ -1475,7 +1476,7 @@ fn appendSkillTreeHash(allocator: std.mem.Allocator, hasher: *std.crypto.hash.sh
         switch (entry.kind) {
             .directory => try appendSkillTreeHash(allocator, hasher, root_path, absolute_path),
             .file => {
-                const contents = try std.fs.cwd().readFileAlloc(allocator, absolute_path, 1024 * 1024);
+                const contents = try std_compat.fs.cwd().readFileAlloc(allocator, absolute_path, 1024 * 1024);
                 defer allocator.free(contents);
                 appendHashBytes(hasher, contents);
             },
@@ -1547,7 +1548,7 @@ fn resolveSkillEntryPath(allocator: std.mem.Allocator, root_path: []const u8, en
     const joined = try std.fs.path.join(allocator, &.{ root_path, entry_path });
     defer allocator.free(joined);
 
-    const resolved = std.fs.cwd().realpathAlloc(allocator, joined) catch |err| switch (err) {
+    const resolved = std_compat.fs.cwd().realpathAlloc(allocator, joined) catch |err| switch (err) {
         error.FileNotFound => return error.SkillEntryNotFound,
         else => return err,
     };
@@ -1769,7 +1770,7 @@ pub const DeviceRuntimeHost = struct {
         self.txn_counter += 1;
         return std.fmt.allocPrint(self.allocator, "{s}-{d}-{d}", .{
             prefix,
-            std.time.nanoTimestamp(),
+            std_compat.time.nanoTimestamp(),
             self.txn_counter,
         });
     }
@@ -1803,7 +1804,7 @@ pub const DeviceRuntimeHost = struct {
         const known_lease_id = try self.loadKnownLeaseIdForSender(
             sender_user_id,
             sender_device_id,
-            std.time.milliTimestamp(),
+            std_compat.time.milliTimestamp(),
         );
         defer if (known_lease_id) |value| self.allocator.free(value);
 
@@ -1816,7 +1817,7 @@ pub const DeviceRuntimeHost = struct {
                 .lease_id = null,
                 .reply_to = null,
                 .causation_id = null,
-                .ts = std.time.milliTimestamp(),
+                .ts = std_compat.time.milliTimestamp(),
                 .attempt = 1,
                 .deadline_ms = null,
             },
@@ -2880,7 +2881,7 @@ pub const DeviceRuntimeHost = struct {
         };
         defer self.allocator.free(resolved_path);
 
-        const stat = std.fs.cwd().statFile(resolved_path) catch |err| switch (err) {
+        const stat = std_compat.fs.cwd().statFile(resolved_path) catch |err| switch (err) {
             error.IsDir => null,
             else => {
                 try self.sendSkillProtocolError(envelope, sender_user_id, sender_device_id, "skill_entry_not_found", "skill entry was not found", request.skill_id, if (request.entry_path.len > 0) request.entry_path else null);
@@ -2889,7 +2890,7 @@ pub const DeviceRuntimeHost = struct {
         };
 
         const file_contents = if (stat) |value|
-            if (value.kind == .file) try std.fs.cwd().readFileAlloc(self.allocator, resolved_path, 1024 * 1024) else null
+            if (value.kind == .file) try std_compat.fs.cwd().readFileAlloc(self.allocator, resolved_path, 1024 * 1024) else null
         else
             null;
         defer if (file_contents) |value| self.allocator.free(value);
@@ -2947,7 +2948,7 @@ pub const DeviceRuntimeHost = struct {
         };
         defer self.allocator.free(resolved_path);
 
-        const stat = std.fs.cwd().statFile(resolved_path) catch |err| switch (err) {
+        const stat = std_compat.fs.cwd().statFile(resolved_path) catch |err| switch (err) {
             error.IsDir => {
                 try self.sendSkillProtocolError(envelope, sender_user_id, sender_device_id, "skill_entry_not_file", "skill entry is not a file", request.skill_id, if (request.entry_path.len > 0) request.entry_path else null);
                 return;
@@ -2962,7 +2963,7 @@ pub const DeviceRuntimeHost = struct {
             return;
         }
 
-        const content = try std.fs.cwd().readFileAlloc(self.allocator, resolved_path, 1024 * 1024);
+        const content = try std_compat.fs.cwd().readFileAlloc(self.allocator, resolved_path, 1024 * 1024);
         defer self.allocator.free(content);
         const etag = try hashBytesHex(self.allocator, content);
         defer self.allocator.free(etag);
@@ -3880,7 +3881,7 @@ const DeviceHostFixture = struct {
 
     fn init(allocator: std.mem.Allocator) !DeviceHostFixture {
         var temp_dir = testing.tmpDir(.{});
-        const dir_path = try temp_dir.dir.realpathAlloc(allocator, ".");
+        const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(allocator, ".");
         errdefer allocator.free(dir_path);
 
         const state = try allocator.create(TestTransportState);
@@ -4425,10 +4426,10 @@ fn expectLeaseMismatchDetails(
 fn writeLocalSkillFixture(workspace_dir: []const u8, skill_name: []const u8) !void {
     const skill_dir = try std.fs.path.join(std.testing.allocator, &.{ workspace_dir, "skills", skill_name });
     defer std.testing.allocator.free(skill_dir);
-    try std.fs.cwd().makePath(skill_dir);
+    try std_compat.fs.cwd().makePath(skill_dir);
     const docs_dir = try std.fs.path.join(std.testing.allocator, &.{ skill_dir, "docs" });
     defer std.testing.allocator.free(docs_dir);
-    try std.fs.cwd().makePath(docs_dir);
+    try std_compat.fs.cwd().makePath(docs_dir);
 
     const skill_md_path = try std.fs.path.join(std.testing.allocator, &.{ skill_dir, "SKILL.md" });
     defer std.testing.allocator.free(skill_md_path);
@@ -4464,7 +4465,7 @@ test "context.assign hydrates agent working memory cache" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
 
     var state = TestTransportState.init(testing.allocator);
@@ -4499,7 +4500,7 @@ test "context.assign clears stale agent working memory when cloud returns null" 
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
 
     var state = TestTransportState.init(testing.allocator);
@@ -4537,7 +4538,7 @@ test "task.execute includes agent and room memory in prompt" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
 
     var state = TestTransportState.init(testing.allocator);
@@ -4607,7 +4608,7 @@ test "DeviceRuntimeHost emits tool.accepted then tool.result for tool.execute" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
 
     var state = TestTransportState.init(testing.allocator);
@@ -4808,7 +4809,7 @@ test "DeviceRuntimeHost replies to capability.list with visible skills when requ
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -4858,7 +4859,7 @@ test "DeviceRuntimeHost degrades capability.list when cloud catalog fetch fails"
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -4903,7 +4904,7 @@ test "DeviceRuntimeHost replies to capability.describe for a visible skill" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -4962,7 +4963,7 @@ test "DeviceRuntimeHost returns explicit error when selected cloud skill cannot 
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
 
     var state = TestTransportState.init(testing.allocator);
@@ -5014,7 +5015,7 @@ test "DeviceRuntimeHost materializes a selected cloud skill on demand" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -5102,7 +5103,7 @@ test "DeviceRuntimeHost reuses a cached cloud skill without re-downloading" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -5134,7 +5135,7 @@ test "DeviceRuntimeHost reuses a cached cloud skill without re-downloading" {
     defer testing.allocator.free(version_key);
     const materialized_root = try std.fs.path.join(testing.allocator, &.{ cache_root, "cloud-docs", version_key });
     defer testing.allocator.free(materialized_root);
-    try std.fs.cwd().makePath(materialized_root);
+    try std_compat.fs.cwd().makePath(materialized_root);
     const cached_skill_md = try std.fs.path.join(testing.allocator, &.{ materialized_root, "SKILL.md" });
     defer testing.allocator.free(cached_skill_md);
     var cached_file = try std.fs.createFileAbsolute(cached_skill_md, .{});
@@ -5172,7 +5173,7 @@ test "DeviceRuntimeHost fails selected cloud skill materialization explicitly" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -5226,7 +5227,7 @@ test "DeviceRuntimeHost injects selected cloud skill roots into execution reques
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
 
     const previous_home = try setTestHome(testing.allocator, dir_path);
@@ -5261,7 +5262,7 @@ test "DeviceRuntimeHost injects selected cloud skill roots into execution reques
     defer testing.allocator.free(version_key);
     const materialized_root = try std.fs.path.join(testing.allocator, &.{ cache_root, "cloud-docs", version_key });
     defer testing.allocator.free(materialized_root);
-    try std.fs.cwd().makePath(materialized_root);
+    try std_compat.fs.cwd().makePath(materialized_root);
     const cached_skill_md = try std.fs.path.join(testing.allocator, &.{ materialized_root, "SKILL.md" });
     defer testing.allocator.free(cached_skill_md);
     var cached_file = try std.fs.createFileAbsolute(cached_skill_md, .{});
@@ -5308,7 +5309,7 @@ test "DeviceRuntimeHost refreshes selected cloud skill roots with current catalo
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
 
     const previous_home = try setTestHome(testing.allocator, dir_path);
@@ -5414,7 +5415,7 @@ test "DeviceRuntimeHost buildLocalSkillEntries falls back to cached selected clo
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
 
     const previous_home = try setTestHome(testing.allocator, dir_path);
@@ -5489,7 +5490,7 @@ test "DeviceRuntimeHost keeps cached selected cloud roots when refresh materiali
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
 
     const previous_home = try setTestHome(testing.allocator, dir_path);
@@ -5569,7 +5570,7 @@ test "DeviceRuntimeHost cloneConversationRequestWithPrompt falls back to cached 
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
 
     const previous_home = try setTestHome(testing.allocator, dir_path);
@@ -5661,7 +5662,7 @@ test "DeviceRuntimeHost replies to capability.describe for a local skill with ve
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -5706,7 +5707,7 @@ test "DeviceRuntimeHost replies to skill.catalog with local inspectable skills" 
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -5743,7 +5744,7 @@ test "DeviceRuntimeHost replies to skill.entries for local skill root" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -5778,7 +5779,7 @@ test "DeviceRuntimeHost replies to skill.entry.stat and read for local file" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -5828,7 +5829,7 @@ test "DeviceRuntimeHost rejects skill.entry.read for directory" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -5890,7 +5891,7 @@ test "DeviceRuntimeHost returns skill_not_found for unknown local skill" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
 
     var state = TestTransportState.init(testing.allocator);
@@ -5923,7 +5924,7 @@ test "DeviceRuntimeHost rejects path traversal in skill.entry.read" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -5957,7 +5958,7 @@ test "tool.execute can invoke direct-callable local skill" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -6004,7 +6005,7 @@ test "materializeCloudSkillObjects writes a direct skill root loadable by the lo
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(allocator, ".");
+    const base = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(base);
     const materialized_root = try std.fs.path.join(allocator, &.{ base, "cloud-cache", "cloud-docs", "version-a" });
     defer allocator.free(materialized_root);
@@ -6050,7 +6051,7 @@ test "materializeCloudSkillObjects rejects object keys that escape the materiali
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(allocator, ".");
+    const base = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(base);
     const materialized_root = try std.fs.path.join(allocator, &.{ base, "cloud-cache", "cloud-docs", "version-a" });
     defer allocator.free(materialized_root);
@@ -6075,7 +6076,7 @@ test "materializeCloudSkillObjects rejects object keys outside the selected skil
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(allocator, ".");
+    const base = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(base);
     const materialized_root = try std.fs.path.join(allocator, &.{ base, "cloud-cache", "cloud-docs", "version-a" });
     defer allocator.free(materialized_root);
@@ -6174,7 +6175,7 @@ test "tool.execute skill discovery merges cloud and local catalogs" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -6233,7 +6234,7 @@ test "tool.execute skill discovery degrades when cloud catalog fetch fails" {
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
     try writeLocalSkillFixture(dir_path, "local-helper");
 
@@ -6279,7 +6280,7 @@ test "tool.execute unseal_a2d_reply can emit task.progress before returning tool
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
 
     var state = TestTransportState.init(testing.allocator);
@@ -6337,7 +6338,7 @@ test "tool.execute unseal_a2d_reply can emit tool.progress then tool.output befo
     var temp_dir = testing.tmpDir(.{});
     defer temp_dir.cleanup();
 
-    const dir_path = try temp_dir.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try std_compat.fs.Dir.wrap(temp_dir.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(dir_path);
 
     var state = TestTransportState.init(testing.allocator);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 
 const store_mod = @import("../matrix/store.zig");
 const ops_models_mod = @import("ops_models.zig");
@@ -682,7 +683,7 @@ pub inline fn readMatrixRuntimeHealth(
     store: anytype,
     allocator: std.mem.Allocator,
 ) !MatrixRuntimeHealth {
-    return try readMatrixRuntimeHealthAt(store, allocator, std.time.milliTimestamp());
+    return try readMatrixRuntimeHealthAt(store, allocator, std_compat.time.milliTimestamp());
 }
 
 pub inline fn readMatrixRuntimeHealthAt(
@@ -706,7 +707,7 @@ pub inline fn readMatrixRuntimeReadiness(
     store: anytype,
     allocator: std.mem.Allocator,
 ) !MatrixRuntimeReadiness {
-    return try readMatrixRuntimeReadinessAt(store, allocator, std.time.milliTimestamp());
+    return try readMatrixRuntimeReadinessAt(store, allocator, std_compat.time.milliTimestamp());
 }
 
 pub inline fn readMatrixRuntimeReadinessAt(

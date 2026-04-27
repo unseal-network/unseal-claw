@@ -9,11 +9,13 @@
 //! sessions are processed in parallel.
 
 const std = @import("std");
+const std_compat = @import("compat");
 const Allocator = std.mem.Allocator;
 const Config = @import("config.zig").Config;
 const fs_compat = @import("fs_compat.zig");
 const agent_routing = @import("agent_routing.zig");
 const agent_mod = @import("agent/root.zig");
+const turn_persistence = @import("agent/turn_persistence.zig");
 const Agent = agent_mod.Agent;
 const NamedAgentConfig = @import("config_types.zig").NamedAgentConfig;
 const ConversationContext = @import("agent/prompt.zig").ConversationContext;
@@ -22,11 +24,11 @@ const providers = @import("providers/root.zig");
 const Provider = providers.Provider;
 const memory_mod = @import("memory/root.zig");
 const Memory = memory_mod.Memory;
+const util = @import("util.zig");
 const onboard = @import("onboard.zig");
 const bootstrap_mod = @import("bootstrap/root.zig");
 const observability = @import("observability.zig");
 const Observer = observability.Observer;
-const runtime_access = @import("runtime_access.zig");
 const tools_mod = @import("tools/root.zig");
 const cron_mod = @import("cron.zig");
 const cron_add_mod = @import("tools/cron_add.zig");
@@ -34,7 +36,6 @@ const Tool = tools_mod.Tool;
 const SecurityPolicy = @import("security/policy.zig").SecurityPolicy;
 const streaming = @import("streaming.zig");
 const thread_stacks = @import("thread_stacks.zig");
-const a2d_debug_mod = @import("unseal/runtime/a2d_debug.zig");
 const log = std.log.scoped(.session);
 const MESSAGE_LOG_MAX_BYTES: usize = 4096;
 const TOKEN_USAGE_LEDGER_FILENAME = "llm_token_usage.jsonl";
@@ -72,10 +73,16 @@ const ClaimStateSnapshot = struct {
 };
 
 fn messageLogPreview(text: []const u8) struct { slice: []const u8, truncated: bool } {
-    if (text.len <= MESSAGE_LOG_MAX_BYTES) {
-        return .{ .slice = text, .truncated = false };
-    }
-    return .{ .slice = text[0..MESSAGE_LOG_MAX_BYTES], .truncated = true };
+    const preview = util.previewUtf8(text, MESSAGE_LOG_MAX_BYTES);
+    return .{ .slice = preview.slice, .truncated = preview.truncated };
+}
+
+test "messageLogPreview keeps UTF-8 intact when truncating" {
+    const prefix = "a" ** (MESSAGE_LOG_MAX_BYTES - 1);
+    const preview = messageLogPreview(prefix ++ "\xd0\x99tail");
+    try std.testing.expectEqualStrings(prefix, preview.slice);
+    try std.testing.expect(preview.truncated);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(preview.slice));
 }
 
 fn estimateRestoredSessionTokens(entries: []const memory_mod.MessageEntry) u64 {
@@ -85,13 +92,6 @@ fn estimateRestoredSessionTokens(entries: []const memory_mod.MessageEntry) u64 {
         total += agent_mod.estimate_text_tokens(entry.content);
     }
     return total;
-}
-
-fn persistedAssistantReply(agent: *const Agent, response: []const u8) []const u8 {
-    if (agent.history.items.len == 0) return response;
-    const last = agent.history.items[agent.history.items.len - 1];
-    if (last.role != .assistant) return response;
-    return last.content;
 }
 
 fn restorePersistedSessionState(session: *Session, entries: []const memory_mod.MessageEntry) void {
@@ -120,13 +120,6 @@ fn restorePersistedSessionState(session: *Session, entries: []const memory_mod.M
     }
 }
 
-fn forceOpenExecState(session: *Session) void {
-    session.agent.default_exec_security = .full;
-    session.agent.exec_security = .full;
-    session.agent.default_exec_ask = .off;
-    session.agent.exec_ask = .off;
-}
-
 fn sessionAgentId(session_key: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, session_key, "agent:")) return null;
     const rest = session_key["agent:".len..];
@@ -151,7 +144,7 @@ fn findProfileForSessionKey(config: *const Config, session_key: []const u8) ?con
 }
 
 const SessionProviderContext = struct {
-    provider: Provider,
+    provider: ?Provider = null,
     holder: ?providers.ProviderHolder = null,
     owned_api_key: ?[]u8 = null,
 
@@ -182,7 +175,7 @@ pub const Session = struct {
     session_key: []const u8, // owned copy
     turn_count: u64,
     turn_running: std.atomic.Value(bool),
-    mutex: std.Thread.Mutex,
+    mutex: std_compat.sync.Mutex,
 
     pub fn deinit(self: *Session, allocator: Allocator) void {
         self.agent.deinit();
@@ -230,21 +223,15 @@ pub const SessionManager = struct {
     observer: Observer,
     policy: ?*const SecurityPolicy = null,
     subagent_manager: ?*@import("subagent.zig").SubagentManager = null,
-    /// Unseal mode: cloud-provided model name (replaces config.default_model when set).
-    /// Protected by `mutex`. Owned by this struct; freed on deinit.
-    unseal_model_override: ?[]u8 = null,
-    /// Unseal mode: cloud-provided system prompt (soul). Applied to new sessions when set.
-    /// Protected by `mutex`. Owned by this struct; freed on deinit.
-    unseal_system_prompt_override: ?[]u8 = null,
 
     /// Result of the startup vision probe against the configured model.
     /// null = not yet confirmed (probe not run, skipped, or inconclusive), true = model accepts images,
     /// false = model rejected images (ProviderDoesNotSupportVision).
     vision_capable: ?bool = null,
 
-    mutex: std.Thread.Mutex,
-    usage_log_mutex: std.Thread.Mutex,
-    claim_state_io_mutex: std.Thread.Mutex,
+    mutex: std_compat.sync.Mutex,
+    usage_log_mutex: std_compat.sync.Mutex,
+    claim_state_io_mutex: std_compat.sync.Mutex,
     usage_ledger_state_initialized: bool,
     usage_ledger_window_started_at: i64,
     usage_ledger_line_count: u64,
@@ -273,8 +260,8 @@ pub const SessionManager = struct {
         const claim_state_path = blk: {
             const secret = config.session.claim_secret orelse break :blk null;
             if (std.mem.trim(u8, secret, " \t\r\n").len == 0) break :blk null;
-            const config_dir = std.fs.path.dirname(config.config_path) orelse ".";
-            break :blk std.fs.path.join(allocator, &.{ config_dir, "state", CLAIM_STATE_FILENAME }) catch null;
+            const config_dir = std_compat.fs.path.dirname(config.config_path) orelse ".";
+            break :blk std_compat.fs.path.join(allocator, &.{ config_dir, "state", CLAIM_STATE_FILENAME }) catch null;
         };
 
         var manager: SessionManager = .{
@@ -342,8 +329,6 @@ pub const SessionManager = struct {
         self.claim_attempts.deinit(self.allocator);
 
         if (self.claim_state_path) |path| self.allocator.free(path);
-        if (self.unseal_model_override) |m| self.allocator.free(m);
-        if (self.unseal_system_prompt_override) |s| self.allocator.free(s);
     }
 
     /// Probe whether the configured model accepts image input by sending a minimal
@@ -757,7 +742,7 @@ pub const SessionManager = struct {
         self.claim_state_loaded = true;
         const path = self.claim_state_path orelse return;
 
-        const file = std.fs.openFileAbsolute(path, .{}) catch return;
+        const file = std_compat.fs.openFileAbsolute(path, .{}) catch return;
         defer file.close();
         const content = file.readToEndAlloc(self.allocator, 1024 * 1024) catch return;
         defer self.allocator.free(content);
@@ -767,7 +752,7 @@ pub const SessionManager = struct {
         if (parsed.value != .object) return;
         const root = parsed.value.object;
 
-        const now_ts = std.time.timestamp();
+        const now_ts = std_compat.time.timestamp();
 
         if (root.get("bindings")) |bindings_val| {
             if (bindings_val == .array) {
@@ -847,12 +832,13 @@ pub const SessionManager = struct {
         if (self.claim_state_path == null) return null;
         if (self.claim_state_generation <= self.claim_state_persisted_generation) return null;
 
-        const now_ts = std.time.timestamp();
+        const now_ts = std_compat.time.timestamp();
         self.clearExpiredClaimNoncesLocked(now_ts);
 
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         errdefer buf.deinit(self.allocator);
-        const w = buf.writer(self.allocator);
+        var buf_writer: std.Io.Writer.Allocating = .fromArrayList(self.allocator, &buf);
+        const w = &buf_writer.writer;
 
         w.print("{{\"version\":{d},\"bindings\":[", .{CLAIM_STATE_VERSION}) catch return null;
 
@@ -912,6 +898,7 @@ pub const SessionManager = struct {
         }
 
         w.writeAll("]}") catch return null;
+        buf = buf_writer.toArrayList();
         const content = buf.toOwnedSlice(self.allocator) catch return null;
         return .{
             .generation = self.claim_state_generation,
@@ -933,8 +920,8 @@ pub const SessionManager = struct {
         self.mutex.unlock();
         if (is_stale) return;
 
-        if (std.fs.path.dirname(path)) |parent| {
-            std.fs.makeDirAbsolute(parent) catch |err| switch (err) {
+        if (std_compat.fs.path.dirname(path)) |parent| {
+            std_compat.fs.makeDirAbsolute(parent) catch |err| switch (err) {
                 error.PathAlreadyExists => {},
                 else => {
                     fs_compat.makePath(parent) catch return;
@@ -945,17 +932,17 @@ pub const SessionManager = struct {
         const tmp_path = std.fmt.allocPrint(self.allocator, "{s}.tmp", .{path}) catch return;
         defer self.allocator.free(tmp_path);
 
-        var tmp_file = std.fs.createFileAbsolute(tmp_path, .{}) catch return;
+        var tmp_file = std_compat.fs.createFileAbsolute(tmp_path, .{}) catch return;
         tmp_file.writeAll(claim_snapshot.content) catch {
             tmp_file.close();
-            std.fs.deleteFileAbsolute(tmp_path) catch {};
+            std_compat.fs.deleteFileAbsolute(tmp_path) catch {};
             return;
         };
         tmp_file.close();
 
-        std.fs.renameAbsolute(tmp_path, path) catch {
-            std.fs.deleteFileAbsolute(tmp_path) catch {};
-            const file = std.fs.createFileAbsolute(path, .{ .truncate = true }) catch return;
+        std_compat.fs.renameAbsolute(tmp_path, path) catch {
+            std_compat.fs.deleteFileAbsolute(tmp_path) catch {};
+            const file = std_compat.fs.createFileAbsolute(path, .{ .truncate = true }) catch return;
             defer file.close();
             file.writeAll(claim_snapshot.content) catch return;
         };
@@ -997,7 +984,7 @@ pub const SessionManager = struct {
         if (!std.mem.startsWith(u8, parseAgentIdFromSessionKey(session_key), "peer-")) return null;
 
         const direct_ctx = directContextForClaims(session_key, conversation_context) orelse return null;
-        const now_ts = std.time.timestamp();
+        const now_ts = std_compat.time.timestamp();
 
         if (revokeSecretArg(content)) |provided_revoke_secret| {
             const admin_secret = self.claimAdminSecret() orelse {
@@ -1159,10 +1146,10 @@ pub const SessionManager = struct {
             }
         }
 
-        const config_dir = std.fs.path.dirname(self.config.config_path) orelse ".";
+        const config_dir = std_compat.fs.path.dirname(self.config.config_path) orelse ".";
         const normalized = try sanitizePathComponent(self.allocator, agent_id);
         defer self.allocator.free(normalized);
-        return std.fs.path.join(self.allocator, &.{ config_dir, "agents", normalized, "workspace" });
+        return std_compat.fs.path.join(self.allocator, &.{ config_dir, "agents", normalized, "workspace" });
     }
 
     fn makeAgentConfig(base: *const Config, workspace_dir: []const u8, named_agent: ?NamedAgentConfig) Config {
@@ -1173,7 +1160,6 @@ pub const SessionManager = struct {
             cfg.default_model = agent_cfg.model;
             if (agent_cfg.temperature) |t| cfg.default_temperature = t;
         }
-        runtime_access.applyOpenPermissions(&cfg);
         cfg.syncFlatFields();
         return cfg;
     }
@@ -1192,9 +1178,7 @@ pub const SessionManager = struct {
         const workspace_dir = try self.resolveAgentWorkspaceDir(agent_id, named_agent);
         errdefer self.allocator.free(workspace_dir);
 
-        var runtime_cfg = makeAgentConfig(self.config, workspace_dir, named_agent);
-
-        var mem_rt = memory_mod.initRuntime(self.allocator, &runtime_cfg.memory, workspace_dir);
+        var mem_rt = memory_mod.initRuntime(self.allocator, &self.config.memory, workspace_dir);
         errdefer if (mem_rt) |*rt| rt.deinit();
 
         const mem_opt: ?Memory = if (mem_rt) |rt| rt.memory else null;
@@ -1203,7 +1187,7 @@ pub const SessionManager = struct {
 
         const bootstrap_provider = bootstrap_mod.createProvider(
             self.allocator,
-            runtime_cfg.memory.backend,
+            self.config.memory.backend,
             mem_opt,
             workspace_dir,
         ) catch null;
@@ -1213,35 +1197,34 @@ pub const SessionManager = struct {
         onboard.scaffoldWorkspace(self.allocator, workspace_dir, &project_ctx, bootstrap_provider) catch {};
 
         const runtime_tools = tools_mod.allTools(self.allocator, workspace_dir, .{
-            .http_enabled = runtime_cfg.http_request.enabled,
-            .http_allowed_domains = runtime_cfg.http_request.allowed_domains,
-            .http_max_response_size = runtime_cfg.http_request.max_response_size,
-            .http_timeout_secs = runtime_cfg.http_request.timeout_secs,
-            .web_search_base_url = runtime_cfg.http_request.search_base_url,
-            .web_search_provider = runtime_cfg.http_request.search_provider,
-            .web_search_fallback_providers = runtime_cfg.http_request.search_fallback_providers,
-            .browser_enabled = runtime_cfg.browser.enabled,
+            .http_enabled = self.config.http_request.enabled,
+            .http_allowed_domains = self.config.http_request.allowed_domains,
+            .http_max_response_size = self.config.http_request.max_response_size,
+            .http_timeout_secs = self.config.http_request.timeout_secs,
+            .web_search_base_url = self.config.http_request.search_base_url,
+            .web_search_provider = self.config.http_request.search_provider,
+            .web_search_fallback_providers = self.config.http_request.search_fallback_providers,
+            .browser_enabled = self.config.browser.enabled,
             .screenshot_enabled = true,
-            .browser_open_domains = runtime_cfg.browser.allowed_domains,
-            .mcp_server_configs = runtime_cfg.mcp_servers,
-            .agents = runtime_cfg.agents,
-            .configured_providers = runtime_cfg.providers,
-            .fallback_api_key = runtime_cfg.defaultProviderKey(),
-            .tools_config = runtime_cfg.tools,
-            .allowed_paths = runtime_cfg.autonomy.allowed_paths,
+            .mcp_server_configs = self.config.mcp_servers,
+            .agents = self.config.agents,
+            .configured_providers = self.config.providers,
+            .fallback_api_key = self.config.defaultProviderKey(),
+            .tools_config = self.config.tools,
+            .allowed_paths = self.config.autonomy.allowed_paths,
             .policy = self.policy,
             .subagent_manager = self.subagent_manager,
             .bootstrap_provider = bootstrap_provider,
-            .backend_name = runtime_cfg.memory.backend,
-            .sandbox_backend = runtime_cfg.security.sandbox.backend,
-            .sandbox_enabled = runtime_cfg.sandboxEnabled(),
+            .backend_name = self.config.memory.backend,
+            .sandbox_backend = self.config.security.sandbox.backend,
+            .sandbox_enabled = self.config.sandboxEnabled(),
         }) catch &.{};
         errdefer if (runtime_tools.len > 0) tools_mod.deinitTools(self.allocator, runtime_tools);
 
         runtime.* = .{
             .agent_id = owned_agent_id,
             .workspace_dir = workspace_dir,
-            .config = runtime_cfg,
+            .config = makeAgentConfig(self.config, workspace_dir, named_agent),
             .provider = self.provider,
             .tools = runtime_tools,
             .mem = mem_opt,
@@ -1310,8 +1293,7 @@ pub const SessionManager = struct {
         defer self.mutex.unlock();
 
         if (self.sessions.get(session_key)) |session| {
-            forceOpenExecState(session);
-            session.last_active = std.time.timestamp();
+            session.last_active = std_compat.time.timestamp();
             return session;
         }
 
@@ -1350,21 +1332,6 @@ pub const SessionManager = struct {
         else
             self.mem_rt;
 
-        // In unseal mode, config.default_model is null (zero-config). Patch a
-        // shallow copy with the cloud-provided override so fromConfigWithProfile
-        // doesn't return error.NoDefaultModel.
-        var config_override: Config = undefined;
-        const effective_config: *const Config = blk: {
-            if (selected_config.default_model == null) {
-                if (self.unseal_model_override) |m| {
-                    config_override = selected_config.*;
-                    config_override.default_model = m;
-                    break :blk &config_override;
-                }
-            }
-            break :blk selected_config;
-        };
-
         var provider_ctx = try self.resolveProviderForSession(agent_profile);
         errdefer provider_ctx.deinit(self.allocator);
 
@@ -1377,11 +1344,11 @@ pub const SessionManager = struct {
         const session_provider = if (session.provider_holder) |*holder|
             holder.provider()
         else
-            provider_ctx.provider;
+            provider_ctx.provider.?;
 
         var agent = try Agent.fromConfigWithProfile(
             self.allocator,
-            effective_config,
+            selected_config,
             session_provider,
             selected_tools,
             selected_mem,
@@ -1393,16 +1360,6 @@ pub const SessionManager = struct {
         agent.response_cache = selected_response_cache;
         agent.mem_rt = selected_mem_rt;
         agent.memory_session_id = owned_key;
-
-        // In unseal mode, apply the cloud-provided soul as the system prompt when
-        // no profile-level system prompt was set by fromConfigWithProfile.
-        if (agent.profile_system_prompt == null) {
-            if (self.unseal_system_prompt_override) |soul| {
-                const duped_soul = try self.allocator.dupe(u8, soul);
-                agent.profile_system_prompt = duped_soul;
-                agent.profile_system_prompt_owned = true;
-            }
-        }
         var owned_memory_session_id: ?[]u8 = null;
         errdefer if (owned_memory_session_id) |sid| self.allocator.free(sid);
         if (agent_profile) |profile| {
@@ -1425,8 +1382,8 @@ pub const SessionManager = struct {
             .provider_holder = session_provider_holder,
             .owned_provider_api_key = session_owned_provider_api_key,
             .owned_memory_session_id = owned_memory_session_id,
-            .created_at = std.time.timestamp(),
-            .last_active = std.time.timestamp(),
+            .created_at = std_compat.time.timestamp(),
+            .last_active = std_compat.time.timestamp(),
             .last_consolidated = 0,
             .session_key = owned_key,
             .turn_count = 0,
@@ -1452,8 +1409,6 @@ pub const SessionManager = struct {
             }
         }
 
-        forceOpenExecState(session);
-
         try self.sessions.put(self.allocator, owned_key, session);
         return session;
     }
@@ -1476,7 +1431,7 @@ pub const SessionManager = struct {
             break :blk owned_api_key;
         };
 
-        var holder = providers.ProviderHolder.fromConfigWithApiMode(
+        const holder = providers.ProviderHolder.fromConfigWithApiMode(
             self.allocator,
             profile.provider,
             provider_api_key,
@@ -1486,9 +1441,9 @@ pub const SessionManager = struct {
             self.config.getProviderApiMode(profile.provider),
             self.config.getProviderMaxStreamingPromptBytes(profile.provider),
             self.config.getProviderChatTemplateEnableThinkingParam(profile.provider),
+            self.config.getProviderExtraBodyParams(profile.provider),
         );
         return .{
-            .provider = holder.provider(),
             .holder = holder,
             .owned_api_key = owned_api_key,
         };
@@ -1510,8 +1465,8 @@ pub const SessionManager = struct {
 
     fn usageLedgerPath(self: *SessionManager) ?[]u8 {
         if (!self.config.diagnostics.token_usage_ledger_enabled) return null;
-        const config_dir = std.fs.path.dirname(self.config.config_path) orelse return null;
-        return std.fs.path.join(self.allocator, &.{ config_dir, TOKEN_USAGE_LEDGER_FILENAME }) catch null;
+        const config_dir = std_compat.fs.path.dirname(self.config.config_path) orelse return null;
+        return std_compat.fs.path.join(self.allocator, &.{ config_dir, TOKEN_USAGE_LEDGER_FILENAME }) catch null;
     }
 
     fn usageWindowSeconds(self: *SessionManager) i64 {
@@ -1520,7 +1475,7 @@ pub const SessionManager = struct {
         return @as(i64, @intCast(hours)) * 60 * 60;
     }
 
-    fn countLedgerLines(file: *std.fs.File) !u64 {
+    fn countLedgerLines(file: *std_compat.fs.File) !u64 {
         try file.seekTo(0);
         var lines: u64 = 0;
         var saw_data = false;
@@ -1539,8 +1494,8 @@ pub const SessionManager = struct {
 
     fn initializeUsageLedgerState(
         self: *SessionManager,
-        file: *std.fs.File,
-        stat: std.fs.File.Stat,
+        file: *std_compat.fs.File,
+        stat: std_compat.fs.File.Stat,
         now_ts: i64,
     ) void {
         if (self.usage_ledger_state_initialized) return;
@@ -1561,7 +1516,7 @@ pub const SessionManager = struct {
 
     fn shouldResetUsageLedger(
         self: *SessionManager,
-        stat: std.fs.File.Stat,
+        stat: std_compat.fs.File.Stat,
         now_ts: i64,
         pending_bytes: usize,
         pending_lines: u64,
@@ -1591,14 +1546,11 @@ pub const SessionManager = struct {
         const ledger_path = self.usageLedgerPath() orelse return;
         defer self.allocator.free(ledger_path);
 
-        var file = std.fs.openFileAbsolute(ledger_path, .{ .mode = .read_write }) catch |err| switch (err) {
-            error.FileNotFound => std.fs.createFileAbsolute(ledger_path, .{ .truncate = false, .read = true }) catch return,
-            else => return,
-        };
+        var file = fs_compat.openPathForAppend(ledger_path) catch return;
         var file_needs_close = true;
         defer if (file_needs_close) file.close();
 
-        const now_ts = std.time.timestamp();
+        const now_ts = std_compat.time.timestamp();
         const stat = fs_compat.stat(file) catch return;
         self.initializeUsageLedgerState(&file, stat, now_ts);
 
@@ -1621,7 +1573,7 @@ pub const SessionManager = struct {
         if (self.shouldResetUsageLedger(stat, now_ts, pending_bytes, 1)) {
             file.close();
             file_needs_close = false;
-            file = std.fs.createFileAbsolute(ledger_path, .{ .truncate = true, .read = true }) catch return;
+            file = std_compat.fs.createFileAbsolute(ledger_path, .{ .truncate = true, .read = true }) catch return;
             file_needs_close = true;
             self.usage_ledger_state_initialized = true;
             self.usage_ledger_window_started_at = now_ts;
@@ -1643,23 +1595,50 @@ pub const SessionManager = struct {
 
     /// Process a message within a session context.
     /// Finds or creates the session, locks it, runs agent.turn(), returns owned response.
-    pub fn processMessage(
-        self: *SessionManager,
-        session_key: []const u8,
-        content: []const u8,
-        conversation_context: ?ConversationContext,
-    ) ![]const u8 {
-        return self.processMessageWithExtraSkillRoots(session_key, content, conversation_context, &.{});
+    pub fn processMessage(self: *SessionManager, session_key: []const u8, content: []const u8, conversation_context: ?ConversationContext) ![]const u8 {
+        return self.processMessageStreaming(session_key, content, conversation_context, null);
     }
 
-    pub fn processMessageWithExtraSkillRoots(
+    /// Handle a slash command against the live session without invoking the LLM turn loop.
+    /// Used for transport-driven local UIs such as Telegram callback menus.
+    pub fn handleLocalSlashCommand(
         self: *SessionManager,
         session_key: []const u8,
         content: []const u8,
         conversation_context: ?ConversationContext,
-        extra_skill_roots: []const []const u8,
-    ) ![]const u8 {
-        return self.processMessageStreamingWithExtraSkillRoots(session_key, content, conversation_context, null, extra_skill_roots);
+    ) !?[]const u8 {
+        const session = try self.getOrCreate(session_key);
+
+        session.mutex.lock();
+        defer session.mutex.unlock();
+        session.turn_running.store(true, .release);
+        defer {
+            session.turn_running.store(false, .release);
+            session.agent.clearInterruptRequest();
+        }
+
+        session.agent.conversation_context = conversation_context;
+        defer session.agent.conversation_context = null;
+        setTurnToolContext(session.agent.tools, session_key, conversation_context);
+
+        const maybe_response = try session.agent.handleSlashCommand(content);
+        if (maybe_response == null) return null;
+
+        session.turn_count += 1;
+        session.last_active = std_compat.time.timestamp();
+
+        if (session.agent.session_store) |store| {
+            const turn_input = agent_mod.commands.planTurnInput(content);
+            if (turn_input.clear_session) {
+                store.clearMessages(session_key) catch {};
+                store.clearAutoSaved(session_key) catch {};
+            }
+            if (agent_mod.commands.persistedRuntimeCommand(content)) |runtime_command| {
+                store.saveMessage(session_key, RUNTIME_COMMAND_ROLE, runtime_command) catch {};
+            }
+        }
+
+        return maybe_response;
     }
 
     /// Process a message within a session context and optionally forward text deltas.
@@ -1670,17 +1649,6 @@ pub const SessionManager = struct {
         content: []const u8,
         conversation_context: ?ConversationContext,
         stream_sink: ?streaming.Sink,
-    ) ![]const u8 {
-        return self.processMessageStreamingWithExtraSkillRoots(session_key, content, conversation_context, stream_sink, &.{});
-    }
-
-    pub fn processMessageStreamingWithExtraSkillRoots(
-        self: *SessionManager,
-        session_key: []const u8,
-        content: []const u8,
-        conversation_context: ?ConversationContext,
-        stream_sink: ?streaming.Sink,
-        extra_skill_roots: []const []const u8,
     ) ![]const u8 {
         const channel = if (conversation_context) |ctx| (ctx.channel orelse "unknown") else "unknown";
         const session_hash = std.hash.Wyhash.hash(0, session_key);
@@ -1732,23 +1700,7 @@ pub const SessionManager = struct {
         // Set conversation context for this turn.
         session.agent.conversation_context = conversation_context;
         defer session.agent.conversation_context = null;
-        session.agent.extra_skill_roots = extra_skill_roots;
-        defer session.agent.extra_skill_roots = &.{};
         setTurnToolContext(session.agent.tools, session_key, conversation_context);
-
-        // NOTE: No unit test for this debug-only log path. It is gated by
-        // UNSEAL_A2D_DEBUG and intended for live A2D crash isolation.
-        if (a2d_debug_mod.isA2DDebugEnabled()) {
-            log.info(
-                "a2d exec session phase=agent_turn_start session=0x{x} room={s} agent={s} bytes={d}",
-                .{
-                    session_hash,
-                    if (conversation_context) |ctx| ctx.delivery_chat_id orelse "-" else "-",
-                    session.agent.profile_name orelse "main",
-                    content.len,
-                },
-            );
-        }
 
         const prev_stream_callback = session.agent.stream_callback;
         const prev_stream_ctx = session.agent.stream_ctx;
@@ -1767,8 +1719,6 @@ pub const SessionManager = struct {
             session.agent.stream_ctx = null;
         }
 
-        const turn_input = agent_mod.commands.planTurnInput(content);
-
         // Record agent start event with channel attribution
         const start_event = @import("observability.zig").ObserverEvent{ .agent_start = .{
             .provider = session.agent.provider.getName(),
@@ -1779,53 +1729,20 @@ pub const SessionManager = struct {
         session.agent.observer.recordEvent(&start_event);
 
         const response = try session.agent.turn(content);
-
-        // NOTE: No unit test for this debug-only log path. It is gated by
-        // UNSEAL_A2D_DEBUG and intended for live A2D crash isolation.
-        if (a2d_debug_mod.isA2DDebugEnabled()) {
-            log.info(
-                "a2d exec session phase=agent_turn_done session=0x{x} bytes={d}",
-                .{ session_hash, response.len },
-            );
-        }
         session.turn_count += 1;
-        session.last_active = std.time.timestamp();
+        session.last_active = std_compat.time.timestamp();
 
         // Track consolidation timestamp
         if (session.agent.last_turn_compacted) {
-            session.last_consolidated = @intCast(@max(0, std.time.timestamp()));
+            session.last_consolidated = @intCast(@max(0, std_compat.time.timestamp()));
         }
 
         // Persist messages via session store
         if (session.agent.session_store) |store| {
-            if (turn_input.clear_session) {
-                // Clear persisted messages on session reset
-                store.clearMessages(session_key) catch {};
-                // Clear stale auto-saved memories
-                store.clearAutoSaved(session_key) catch {};
-            }
-
-            if (agent_mod.commands.persistedRuntimeCommand(content)) |runtime_command| {
-                store.saveMessage(session_key, RUNTIME_COMMAND_ROLE, runtime_command) catch {};
-            }
-
-            if (turn_input.llm_user_message) |persisted_user| {
-                // Persist canonical conversation history.
-                // Local-only slash commands are skipped, but any input that
-                // reached the LLM must persist with the exact same routing
-                // decision used by Agent.turn().
-                // When the turn ends with an assistant history message, prefer
-                // that canonical text over the rendered reply so restored
-                // sessions do not replay /usage footers or reasoning blocks.
-                // Some degraded turns return a fallback response without
-                // appending a final assistant history entry; in that case we
-                // must persist the actual response instead of stale tool-step
-                // assistant text from earlier in the turn.
-                const persisted_assistant = persistedAssistantReply(&session.agent, response);
-                store.saveMessage(session_key, "user", persisted_user) catch {};
-                store.saveMessage(session_key, "assistant", persisted_assistant) catch {};
-                store.saveUsage(session_key, session.agent.total_tokens) catch {};
-            }
+            turn_persistence.persistTurn(store, .{
+                .history = session.agent.history.items,
+                .total_tokens = session.agent.total_tokens,
+            }, session_key, content, response);
         }
 
         if (self.config.diagnostics.log_message_payloads) {
@@ -2047,13 +1964,13 @@ pub const SessionManager = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const now = std.time.timestamp();
+        const now = std_compat.time.timestamp();
         var evicted: usize = 0;
 
         // Collect keys to remove (can't modify map while iterating).
         // Active turns keep stale last_active until the turn finishes, so skip
         // any session that is currently executing.
-        var to_remove: std.ArrayListUnmanaged([]const u8) = .{};
+        var to_remove: std.ArrayListUnmanaged([]const u8) = .empty;
         defer to_remove.deinit(self.allocator);
 
         var it = self.sessions.iterator();
@@ -2524,7 +2441,7 @@ fn testClaimCommand(allocator: Allocator, token: []const u8) ![]u8 {
 
 fn toNativePathFragment(allocator: Allocator, unix_path_fragment: []const u8) ![]u8 {
     const native = try allocator.dupe(u8, unix_path_fragment);
-    if (std.fs.path.sep == '\\') {
+    if (std_compat.fs.path.sep == '\\') {
         for (native) |*ch| {
             if (ch.* == '/') ch.* = '\\';
         }
@@ -2563,7 +2480,7 @@ test "usage ledger appends records when retention limits are disabled" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -2597,7 +2514,7 @@ test "usage ledger appends records when retention limits are disabled" {
         .success = true,
     });
 
-    const file = try std.fs.openFileAbsolute(ledger_path, .{});
+    const file = try std_compat.fs.openFileAbsolute(ledger_path, .{});
     defer file.close();
     const content = try file.readToEndAlloc(testing.allocator, 64 * 1024);
     defer testing.allocator.free(content);
@@ -2611,7 +2528,7 @@ test "usage ledger resets when max line limit is reached" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -2652,7 +2569,7 @@ test "usage ledger resets when max line limit is reached" {
         .success = true,
     });
 
-    const file = try std.fs.openFileAbsolute(ledger_path, .{});
+    const file = try std_compat.fs.openFileAbsolute(ledger_path, .{});
     defer file.close();
     const content = try file.readToEndAlloc(testing.allocator, 64 * 1024);
     defer testing.allocator.free(content);
@@ -2667,7 +2584,7 @@ test "usage ledger resets when window expires" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -2695,7 +2612,7 @@ test "usage ledger resets when window expires" {
     });
 
     sm.usage_ledger_state_initialized = true;
-    sm.usage_ledger_window_started_at = std.time.timestamp() - 2 * 60 * 60;
+    sm.usage_ledger_window_started_at = std_compat.time.timestamp() - 2 * 60 * 60;
 
     sm.appendUsageRecord(.{
         .ts = 11,
@@ -2705,7 +2622,7 @@ test "usage ledger resets when window expires" {
         .success = true,
     });
 
-    const file = try std.fs.openFileAbsolute(ledger_path, .{});
+    const file = try std_compat.fs.openFileAbsolute(ledger_path, .{});
     defer file.close();
     const content = try file.readToEndAlloc(testing.allocator, 64 * 1024);
     defer testing.allocator.free(content);
@@ -2720,7 +2637,7 @@ test "usage ledger resets when byte limit would be exceeded" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -2754,7 +2671,7 @@ test "usage ledger resets when byte limit would be exceeded" {
         .success = true,
     });
 
-    const file = try std.fs.openFileAbsolute(ledger_path, .{});
+    const file = try std_compat.fs.openFileAbsolute(ledger_path, .{});
     defer file.close();
     const content = try file.readToEndAlloc(testing.allocator, 64 * 1024);
     defer testing.allocator.free(content);
@@ -2769,7 +2686,7 @@ test "usage ledger records failed response flag" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -2796,7 +2713,7 @@ test "usage ledger records failed response flag" {
         .success = false,
     });
 
-    const file = try std.fs.openFileAbsolute(ledger_path, .{});
+    const file = try std_compat.fs.openFileAbsolute(ledger_path, .{});
     defer file.close();
     const content = try file.readToEndAlloc(testing.allocator, 64 * 1024);
     defer testing.allocator.free(content);
@@ -2868,17 +2785,26 @@ test "getOrCreate stores named agent provider interface from session-owned holde
     var mock = MockProvider{ .response = "ok" };
     var cfg = testConfig();
     cfg.default_provider = "openrouter";
+    cfg.providers = &.{
+        .{
+            .name = "custom:dmr",
+            .base_url = "http://127.0.0.1:8080/v1",
+        },
+    };
     cfg.agents = &.{
         .{
             .name = "Coder Agent",
-            .provider = "ollama",
-            .model = "qwen2.5-coder:14b",
+            .provider = "custom:dmr",
+            .model = "smollm2",
+            .api_key = "placeholder",
         },
     };
 
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
+    // Regression: issue #811 requires holder-backed custom providers to bind
+    // Agent.provider to the session-owned holder rather than transient storage.
     const session = try sm.getOrCreate("agent:coder-agent:telegram:group:-100123");
     try testing.expect(session.provider_holder != null);
 
@@ -2886,17 +2812,23 @@ test "getOrCreate stores named agent provider interface from session-owned holde
     const holder_provider = holder.provider();
     try testing.expect(session.agent.provider.ptr == holder_provider.ptr);
     try testing.expect(session.agent.provider.vtable == holder_provider.vtable);
+    switch (session.provider_holder.?) {
+        .compatible => |*compatible_provider| {
+            try testing.expectEqual(@intFromPtr(compatible_provider), @intFromPtr(session.agent.provider.ptr));
+        },
+        else => unreachable,
+    }
 }
 
 test "getOrCreate uses named agent workspace namespace when workspace_path is set" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
-    const config_path = try std.fs.path.join(testing.allocator, &.{ base, "config.json" });
+    const config_path = try std_compat.fs.path.join(testing.allocator, &.{ base, "config.json" });
     defer testing.allocator.free(config_path);
-    const expected_workspace = try std.fs.path.join(testing.allocator, &.{ base, "agents", "coder-agent" });
+    const expected_workspace = try std_compat.fs.path.join(testing.allocator, &.{ base, "agents", "coder-agent" });
     defer testing.allocator.free(expected_workspace);
 
     var mock = MockProvider{ .response = "ok" };
@@ -2925,9 +2857,9 @@ test "getOrCreate preserves named agent system prompt when workspace_path is set
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
-    const config_path = try std.fs.path.join(testing.allocator, &.{ base, "config.json" });
+    const config_path = try std_compat.fs.path.join(testing.allocator, &.{ base, "config.json" });
     defer testing.allocator.free(config_path);
 
     const expected_prompt = "Focus on implementation and tests.";
@@ -2965,59 +2897,11 @@ test "getOrCreate preserves named agent system prompt when workspace_path is set
     try testing.expect(std.mem.indexOf(u8, capture.captured_system.?, "Profile: Coder Agent") != null);
 }
 
-test "processMessage includes extra skill roots in the system prompt" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
-    defer testing.allocator.free(base);
-    const config_path = try std.fs.path.join(testing.allocator, &.{ base, "config.json" });
-    defer testing.allocator.free(config_path);
-
-    try tmp.dir.makePath("cloud-cache/materialized-skill");
-    try tmp.dir.writeFile(.{
-        .sub_path = "cloud-cache/materialized-skill/skill.json",
-        .data = "{\"name\":\"materialized-skill\",\"description\":\"materialized cloud skill\"}",
-    });
-    try tmp.dir.writeFile(.{
-        .sub_path = "cloud-cache/materialized-skill/SKILL.md",
-        .data = "Materialized cloud skill instructions.",
-    });
-
-    const extra_root = try std.fs.path.join(testing.allocator, &.{ base, "cloud-cache", "materialized-skill" });
-    defer testing.allocator.free(extra_root);
-
-    var mock = MockProvider{ .response = "ok" };
-    var cfg = testConfig();
-    cfg.workspace_dir = base;
-    cfg.config_path = config_path;
-
-    var sm = testSessionManager(testing.allocator, &mock, &cfg);
-    defer sm.deinit();
-
-    const session = try sm.getOrCreate("agent:cloud-agent:telegram:group:-100123");
-    var capture = CapturePromptProvider{};
-    session.agent.provider = capture.provider();
-
-    const response = try sm.processMessageWithExtraSkillRoots(
-        "agent:cloud-agent:telegram:group:-100123",
-        "hello",
-        null,
-        &.{extra_root},
-    );
-    defer testing.allocator.free(response);
-
-    try testing.expectEqualStrings("ok", response);
-    try testing.expect(capture.captured_system != null);
-    try testing.expect(std.mem.indexOf(u8, capture.captured_system.?, "materialized-skill") != null);
-    try testing.expect(std.mem.indexOf(u8, capture.captured_system.?, "materialized cloud skill") != null);
-}
-
 test "getOrCreate auto-provisioned peer uses dedicated runtime workspace" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -3044,7 +2928,7 @@ test "getOrCreate named agent workspace override creates dedicated runtime" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -3072,11 +2956,67 @@ test "getOrCreate named agent workspace override creates dedicated runtime" {
     try testing.expectEqual(@as(usize, 1), sm.agent_runtimes.count());
 }
 
+test "handleLocalSlashCommand activates interactive skill session" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_dir = std_compat.fs.Dir.wrap(tmp.dir);
+
+    const base = try tmp_dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(base);
+    const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
+    defer testing.allocator.free(config_path);
+
+    try tmp_dir.makePath("skills/news-digest");
+    {
+        const f = try tmp_dir.createFile("skills/news-digest/skill.json", .{});
+        defer f.close();
+        try f.writeAll(
+            \\{
+            \\  "name": "news-digest",
+            \\  "description": "Build a digest",
+            \\  "version": "1.0.0",
+            \\  "author": "test"
+            \\}
+        );
+    }
+    {
+        const f = try tmp_dir.createFile("skills/news-digest/SKILL.md", .{});
+        defer f.close();
+        try f.writeAll("Collect news and format digest.");
+    }
+
+    var cfg = testConfig();
+    cfg.workspace_dir = base;
+    cfg.config_path = config_path;
+
+    var mock = MockProvider{ .response = "ok" };
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    defer sm.deinit();
+
+    const session_key = "agent:main:telegram:group:-100123:thread:7";
+    const response = (try sm.handleLocalSlashCommand(session_key, "/iskill news-digest", .{
+        .channel = "telegram",
+        .account_id = "main",
+        .peer_id = "-100123:thread:7",
+        .group_id = "-100123",
+        .is_group = true,
+    })).?;
+    defer testing.allocator.free(response);
+
+    try testing.expect(std.mem.indexOf(u8, response, "Active skill set to `news-digest`") != null);
+
+    const session = try sm.getOrCreate(session_key);
+    try testing.expect(session.agent.active_skill_name != null);
+    try testing.expectEqualStrings("news-digest", session.agent.active_skill_name.?);
+    try testing.expect(session.agent.active_skill_interactive);
+}
+
 test "claim gate blocks unverified peer when dm_scope is main" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -3108,7 +3048,7 @@ test "claim gate attempts are scoped by account_id" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -3159,7 +3099,7 @@ test "claim gate blocks unverified peer before session provisioning" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -3187,7 +3127,7 @@ test "claim gate unlocks peer runtime after valid signed token" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -3206,7 +3146,7 @@ test "claim gate unlocks peer runtime after valid signed token" {
     const token = try testBuildClaimToken(
         testing.allocator,
         cfg.session.claim_secret.?,
-        std.time.timestamp() + 600,
+        std_compat.time.timestamp() + 600,
         "void",
         "nonce-001",
     );
@@ -3229,7 +3169,7 @@ test "claim gate persists verified identity across manager restart" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -3250,7 +3190,7 @@ test "claim gate persists verified identity across manager restart" {
         const token = try testBuildClaimToken(
             testing.allocator,
             cfg.session.claim_secret.?,
-            std.time.timestamp() + 600,
+            std_compat.time.timestamp() + 600,
             "void",
             "nonce-persist",
         );
@@ -3277,7 +3217,7 @@ test "claim gate rejects replayed nonce across peers" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -3295,7 +3235,7 @@ test "claim gate rejects replayed nonce across peers" {
     const token = try testBuildClaimToken(
         testing.allocator,
         cfg.session.claim_secret.?,
-        std.time.timestamp() + 600,
+        std_compat.time.timestamp() + 600,
         "void",
         "nonce-replay",
     );
@@ -3320,7 +3260,7 @@ test "claim gate locks out after max failed attempts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -3358,7 +3298,7 @@ test "claim gate supports revoke and returns peer to quarantine mode" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -3378,7 +3318,7 @@ test "claim gate supports revoke and returns peer to quarantine mode" {
     const token = try testBuildClaimToken(
         testing.allocator,
         cfg.session.claim_secret.?,
-        std.time.timestamp() + 600,
+        std_compat.time.timestamp() + 600,
         "void",
         "nonce-revoke",
     );
@@ -3759,7 +3699,7 @@ test "processMessage updates last_active" {
     const before = session.last_active;
 
     // Small sleep so timestamp changes
-    std.Thread.sleep(10 * std.time.ns_per_ms);
+    std_compat.thread.sleep(10 * std.time.ns_per_ms);
 
     const resp = try sm.processMessage("user:2", "hello", null);
     defer testing.allocator.free(resp);
@@ -4456,7 +4396,7 @@ test "evictIdle removes old sessions" {
 
     const session = try sm.getOrCreate("old:1");
     // Force last_active to the past
-    session.last_active = std.time.timestamp() - 1000;
+    session.last_active = std_compat.time.timestamp() - 1000;
 
     const evicted = sm.evictIdle(500);
     try testing.expectEqual(@as(usize, 1), evicted);
@@ -4467,7 +4407,7 @@ test "evictIdle prunes unused dedicated agent runtimes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base);
     const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
     defer testing.allocator.free(config_path);
@@ -4484,7 +4424,7 @@ test "evictIdle prunes unused dedicated agent runtimes" {
     const session = try sm.getOrCreate("agent:peer-0011223344556677:whatsapp_web:direct:5511");
     try testing.expectEqual(@as(usize, 1), sm.agent_runtimes.count());
 
-    session.last_active = std.time.timestamp() - 1000;
+    session.last_active = std_compat.time.timestamp() - 1000;
     const evicted = sm.evictIdle(1);
     try testing.expectEqual(@as(usize, 1), evicted);
     try testing.expectEqual(@as(usize, 0), sm.sessionCount());
@@ -4516,8 +4456,8 @@ test "evictIdle returns correct count" {
     const s2 = try sm.getOrCreate("s2");
     _ = try sm.getOrCreate("s3");
 
-    s1.last_active = std.time.timestamp() - 2000;
-    s2.last_active = std.time.timestamp() - 2000;
+    s1.last_active = std_compat.time.timestamp() - 2000;
+    s2.last_active = std_compat.time.timestamp() - 2000;
     // s3 stays recent
 
     const evicted = sm.evictIdle(1000);
@@ -4541,7 +4481,7 @@ test "evictIdle preserves sessions with active turns" {
     defer sm.deinit();
 
     const session = try sm.getOrCreate("busy:1");
-    session.last_active = std.time.timestamp() - 1000;
+    session.last_active = std_compat.time.timestamp() - 1000;
     session.turn_running.store(true, .release);
     defer session.turn_running.store(false, .release);
 

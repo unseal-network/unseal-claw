@@ -72,10 +72,9 @@ pub const Stream = struct {
     }
 
     pub fn read(self: Stream, buffer: []u8) ReadError!usize {
-        var stream_reader = self.toInner().reader(shared.io(), &[_]u8{});
-        return stream_reader.interface.readSliceShort(buffer) catch |err| switch (err) {
-            error.ReadFailed => return stream_reader.err orelse error.Unexpected,
-        };
+        const io = shared.io();
+        var slices = [1][]u8{buffer};
+        return io.vtable.netRead(io.userdata, self.handle, &slices);
     }
 
     pub fn write(self: Stream, bytes: []const u8) WriteError!usize {
@@ -442,6 +441,25 @@ test "compat net normalizes listener and stream blocking mode" {
     defer conn.stream.close();
 
     try std.testing.expect(!socketIsNonblocking(conn.stream.handle));
+}
+
+test "compat net stream read receives peer bytes" {
+    const addr = try Address.resolveIp("127.0.0.1", 0);
+    var server = try addr.listen(.{});
+    defer server.deinit();
+
+    const client = try tcpConnectToAddress(server.listen_address);
+    defer client.close();
+
+    var conn = try server.accept();
+    defer conn.stream.close();
+
+    try client.writeAll("hello");
+
+    var buffer: [16]u8 = undefined;
+    const read_len = try conn.stream.read(&buffer);
+    try std.testing.expectEqual(@as(usize, 5), read_len);
+    try std.testing.expectEqualStrings("hello", buffer[0..read_len]);
 }
 
 fn socketIsNonblocking(handle: IoNet.Socket.Handle) bool {

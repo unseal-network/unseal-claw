@@ -21,6 +21,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const std_compat = @import("compat");
 
 const d2d_mod = if (builtin.is_test) test_d2d else @import("protocol/d2d.zig");
 
@@ -198,7 +199,7 @@ pub const ApprovalTable = struct {
 
         try self.pending.put(key, PendingRequest{
             .request_id = req_id,
-            .sent_at_ms = std.time.milliTimestamp(),
+            .sent_at_ms = std_compat.time.milliTimestamp(),
         });
     }
 
@@ -310,7 +311,7 @@ pub fn buildAuthRequestJson(
         .task_id = task_id_owned,
         .capability = capability_owned,
         .payload_preview = preview_owned,
-        .requested_at = std.time.milliTimestamp(),
+        .requested_at = std_compat.time.milliTimestamp(),
         .timeout_ms = timeout_ms,
     };
     defer req.deinit(allocator);

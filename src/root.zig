@@ -5,20 +5,12 @@
 //!   hardware, health, heartbeat, memory, observability,
 //!   onboard, providers, security, skills, tools
 
-const builtin = @import("builtin");
-
 // Shared utilities
 pub const json_util = @import("json_util.zig");
+pub const admin_output = @import("admin_output.zig");
 pub const http_util = @import("http_util.zig");
 pub const net_security = @import("net_security.zig");
 pub const websocket = @import("websocket.zig");
-
-// Crypto utilities
-pub const crypto = struct {
-    pub const megolm = @import("crypto/megolm.zig");
-    pub const olm = @import("crypto/olm.zig");
-    pub const sessions = @import("crypto/sessions.zig");
-};
 
 // Phase 1: Core
 pub const bus = @import("bus.zig");
@@ -40,7 +32,8 @@ pub const control_plane = @import("control_plane.zig");
 pub const channel_loop = @import("channel_loop.zig");
 pub const channel_manager = @import("channel_manager.zig");
 pub const channel_catalog = @import("channel_catalog.zig");
-pub const provider_queue = @import("unseal/provider_queue.zig");
+pub const channel_admin = @import("channel_admin.zig");
+pub const mcp_admin = @import("mcp_admin.zig");
 pub const migration = @import("migration.zig");
 pub const sse_client = @import("sse_client.zig");
 pub const update = @import("update.zig");
@@ -50,16 +43,7 @@ pub const provider_probe = @import("provider_probe.zig");
 pub const channel_probe = @import("channel_probe.zig");
 pub const from_json = @import("from_json.zig");
 pub const inbound_debounce = @import("inbound_debounce.zig");
-// Unseal product entrypoints live under src/unseal/ so shared startup code stays isolated there.
-pub const unseal_runtime = @import("unseal/runtime/root.zig");
-pub const unseal_runtime_ingress = if (builtin.is_test)
-    struct {}
-else
-    @import("unseal/runtime/ingress.zig");
-pub const unseal_setup = @import("unseal/setup.zig");
-pub const unseal_ops = @import("unseal/ops.zig");
-pub const unseal_chat = @import("unseal/chat.zig");
-pub const unseal_test_exports = @import("unseal/test_exports.zig");
+
 // Phase 2: Agent core
 pub const agent = @import("agent.zig");
 pub const session = @import("session.zig");
@@ -88,6 +72,7 @@ pub const runtime = @import("runtime.zig");
 pub const mcp = @import("mcp.zig");
 pub const subagent = @import("subagent.zig");
 pub const subagent_runner = @import("subagent_runner.zig");
+pub const agent_runner = @import("agent_runner.zig");
 
 // Phase 4c: Auth
 pub const auth = @import("auth.zig");
@@ -97,9 +82,6 @@ pub const multimodal = @import("multimodal.zig");
 
 // Phase 4e: Agent Routing
 pub const agent_routing = @import("agent_routing.zig");
-
-// Matrix module (store requires sqlite)
-pub const matrix = @import("matrix/root.zig");
 
 // Phase 5: Hardware & Integrations
 pub const hardware = @import("hardware.zig");

@@ -4,6 +4,7 @@
 //! for a mock in tests without touching any networking code.
 
 const std = @import("std");
+const std_compat = @import("../compat.zig");
 
 pub const HttpRequest = struct {
     method: []const u8,
@@ -47,9 +48,9 @@ fn loggedTransport(allocator: std.mem.Allocator, req: HttpRequest) anyerror!Http
         }
     }
 
-    const start_time = std.time.milliTimestamp();
+    const start_time = std_compat.time.milliTimestamp();
     const resp = try current_transport(allocator, req);
-    const elapsed = std.time.milliTimestamp() - start_time;
+    const elapsed = std_compat.time.milliTimestamp() - start_time;
 
     if (cfg.enabled) {
         std.log.debug("{s} Response status: {d} ({d}ms)", .{ cfg.log_prefix, resp.status, elapsed });

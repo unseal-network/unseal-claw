@@ -4,6 +4,7 @@
 //! DB path: ~/.nullclaw/matrix.db
 
 const std = @import("std");
+const std_compat = @import("../compat.zig");
 
 pub const c = @cImport({
     @cInclude("sqlite3.h");
@@ -286,7 +287,7 @@ pub const MatrixStore = struct {
         try bindText(stmt, 1, room_id);
         try bindTextOrNull(stmt, 2, name);
         try bindTextOrNull(stmt, 3, encryption_algorithm);
-        try bindInt64(stmt, 4, std.time.milliTimestamp());
+        try bindInt64(stmt, 4, std_compat.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -341,7 +342,7 @@ pub const MatrixStore = struct {
         try bindText(stmt, 3, sender);
         try bindText(stmt, 4, content_json);
         try bindTextOrNull(stmt, 5, decrypted_json);
-        try bindInt64(stmt, 6, std.time.milliTimestamp());
+        try bindInt64(stmt, 6, std_compat.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -424,7 +425,7 @@ pub const MatrixStore = struct {
         try bindText(stmt, 1, pickle);
         try bindText(stmt, 2, identity_key);
         try bindText(stmt, 3, signing_key);
-        try bindInt64(stmt, 4, std.time.milliTimestamp());
+        try bindInt64(stmt, 4, std_compat.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }
@@ -468,7 +469,7 @@ pub const MatrixStore = struct {
         try bindText(stmt, 1, session_id);
         try bindText(stmt, 2, sender_key);
         try bindText(stmt, 3, pickle);
-        try bindInt64(stmt, 4, std.time.milliTimestamp());
+        try bindInt64(stmt, 4, std_compat.time.milliTimestamp());
         rc = c.sqlite3_step(stmt);
         if (rc != c.SQLITE_DONE) return error.StepFailed;
     }

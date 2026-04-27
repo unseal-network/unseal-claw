@@ -4,6 +4,7 @@
 //! for a mock in tests without touching any networking code.
 
 const std = @import("std");
+const std_compat = @import("compat");
 const runtime_auth_mod = @import("../runtime_auth.zig");
 const setup_mod = @import("../setup.zig");
 const user_agent_mod = @import("../user_agent.zig");
@@ -752,9 +753,9 @@ pub const MatrixClient = struct {
             }
         }
 
-        const start_time = std.time.milliTimestamp();
+        const start_time = std_compat.time.milliTimestamp();
         const resp = try self.transport(self.allocator, req);
-        const elapsed = std.time.milliTimestamp() - start_time;
+        const elapsed = std_compat.time.milliTimestamp() - start_time;
 
         if (cfg.enabled) {
             std.log.debug("{s} Response status: {d} ({d}ms)", .{ cfg.log_prefix, resp.status, elapsed });

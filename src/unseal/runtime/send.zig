@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 
 const api_unseal_mod = @import("../matrix/api_unseal.zig");
 const client_mod = @import("../matrix/client.zig");
@@ -27,7 +28,7 @@ const TempStoreFixture = struct {
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
 
-        const root = try tmp.dir.realpathAlloc(allocator, ".");
+        const root = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
         errdefer allocator.free(root);
 
         const db_path = try std.fs.path.join(allocator, &.{ root, "matrix.db" });
@@ -50,7 +51,7 @@ const TempStoreFixture = struct {
 
 fn nextTxnId(allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
     const nonce = @atomicRmw(u64, &next_txn_nonce, .Add, 1, .monotonic);
-    return std.fmt.allocPrint(allocator, "{s}-{d}-{d}", .{ prefix, std.time.nanoTimestamp(), nonce });
+    return std.fmt.allocPrint(allocator, "{s}-{d}-{d}", .{ prefix, std_compat.time.nanoTimestamp(), nonce });
 }
 
 fn appendJsonString(writer: anytype, value: []const u8) !void {
@@ -84,7 +85,7 @@ fn buildContextRequestJson(
             .lease_id = null,
             .reply_to = null,
             .causation_id = null,
-            .ts = std.time.milliTimestamp(),
+            .ts = std_compat.time.milliTimestamp(),
             .attempt = 1,
             .deadline_ms = null,
         },
@@ -418,7 +419,7 @@ pub fn sendDirectMessage(
     );
     errdefer allocator.free(event_id);
 
-    const confirmed_at_ms = std.time.milliTimestamp();
+    const confirmed_at_ms = std_compat.time.milliTimestamp();
     var route_confirmed_at_ms: ?i64 = confirmed_at_ms;
     store.upsertDirectMessageRoute(
         sender_user_id,
@@ -446,7 +447,7 @@ pub fn sendDirectMessage(
             "m.room.message",
             content_json,
             content_json,
-            std.time.milliTimestamp(),
+            std_compat.time.milliTimestamp(),
         ) catch |err| {
             log.warn("failed to persist local direct-message anchor after send: {}", .{err});
         };

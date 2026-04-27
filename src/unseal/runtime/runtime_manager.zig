@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 
 const execution_planner_mod = @import("execution_planner.zig");
 const execution_request_mod = @import("execution_request.zig");
@@ -758,9 +759,9 @@ test "runtime manager blocks warmRuntime while a turn is executing for the same 
     while (!started.load(.acquire)) std.Thread.yield() catch {};
     std.Thread.sleep(5 * std.time.ns_per_ms);
 
-    const warm_start_ms = std.time.milliTimestamp();
+    const warm_start_ms = std_compat.time.milliTimestamp();
     try manager.warmRuntime(spec_b, sender_user_id, sender_device_id, agent_id);
-    const warm_elapsed_ms = std.time.milliTimestamp() - warm_start_ms;
+    const warm_elapsed_ms = std_compat.time.milliTimestamp() - warm_start_ms;
 
     exec_handle.join();
 

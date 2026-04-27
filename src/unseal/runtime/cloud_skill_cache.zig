@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 
 const VERSION_KEY_DOMAIN = "unseal.runtime.cloud_skill_cache.version.v1";
 
@@ -84,7 +85,7 @@ test "publish directory renames temp path atomically" {
     try tmp.dir.makeDir("source");
     try tmp.dir.writeFile(.{ .sub_path = "source/payload.txt", .data = "payload" });
 
-    const base_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base_path);
     const temp_path = try std.fs.path.join(testing.allocator, &.{ base_path, "source" });
     defer testing.allocator.free(temp_path);

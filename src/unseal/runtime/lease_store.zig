@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 const lease_mod = @import("lease.zig");
 const LeaseRecord = lease_mod.RuntimeLeaseRecord;
 
@@ -93,7 +94,7 @@ fn saveFailureImpl(allocator: std.mem.Allocator) !void {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(allocator, lease_dir);
@@ -110,7 +111,7 @@ fn saveFailureImpl(allocator: std.mem.Allocator) !void {
         .soul = try testing.allocator.dupe(u8, "helpful"),
         .sts = try testing.allocator.dupe(u8, "{\"role\":\"device\"}"),
         .assigned_at_ms = 100,
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer lease.deinit(testing.allocator);
@@ -252,7 +253,7 @@ pub const LeaseStore = struct {
 
     pub fn init(allocator: std.mem.Allocator, lease_dir: []const u8) !LeaseStore {
         if (!std.fs.path.isAbsolute(lease_dir)) return error.InvalidLeaseDir;
-        try std.fs.cwd().makePath(lease_dir);
+        try std_compat.fs.cwd().makePath(lease_dir);
         return .{
             .allocator = allocator,
             .lease_dir = try allocator.dupe(u8, lease_dir),
@@ -474,7 +475,7 @@ test "LeaseStore round trips lease storage" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -491,7 +492,7 @@ test "LeaseStore round trips lease storage" {
         .soul = try testing.allocator.dupe(u8, "helpful"),
         .sts = try testing.allocator.dupe(u8, "{\"role\":\"device\"}"),
         .assigned_at_ms = 100,
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer lease.deinit(testing.allocator);
@@ -501,7 +502,7 @@ test "LeaseStore round trips lease storage" {
 
     _ = try store.save(lease);
 
-    var loaded = try store.load(testing.allocator, lease.key(), std.time.milliTimestamp());
+    var loaded = try store.load(testing.allocator, lease.key(), std_compat.time.milliTimestamp());
     try testing.expect(loaded != null);
     defer if (loaded) |*value| value.deinit(testing.allocator);
 
@@ -517,7 +518,7 @@ test "LeaseStore.loadActiveForSelector returns freshest lease for agent or sende
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -534,7 +535,7 @@ test "LeaseStore.loadActiveForSelector returns freshest lease for agent or sende
         .soul = try testing.allocator.dupe(u8, "helpful"),
         .sts = try testing.allocator.dupe(u8, "{\"role\":\"device\"}"),
         .assigned_at_ms = 100,
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer older.deinit(testing.allocator);
@@ -551,18 +552,18 @@ test "LeaseStore.loadActiveForSelector returns freshest lease for agent or sende
         .soul = try testing.allocator.dupe(u8, "helpful"),
         .sts = try testing.allocator.dupe(u8, "{\"role\":\"device\"}"),
         .assigned_at_ms = 200,
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer newer.deinit(testing.allocator);
     _ = try store.save(newer);
 
-    var by_agent = try store.loadActiveForSelector(testing.allocator, "Cloud Agent", std.time.milliTimestamp());
+    var by_agent = try store.loadActiveForSelector(testing.allocator, "Cloud Agent", std_compat.time.milliTimestamp());
     try testing.expect(by_agent != null);
     defer if (by_agent) |*value| value.deinit(testing.allocator);
     try testing.expectEqualStrings("DEVICE-B", by_agent.?.sender_device_id);
 
-    var by_user = try store.loadActiveForSelector(testing.allocator, "@agent:example.com", std.time.milliTimestamp());
+    var by_user = try store.loadActiveForSelector(testing.allocator, "@agent:example.com", std_compat.time.milliTimestamp());
     try testing.expect(by_user != null);
     defer if (by_user) |*value| value.deinit(testing.allocator);
     try testing.expectEqualStrings("DEVICE-B", by_user.?.sender_device_id);
@@ -578,7 +579,7 @@ test "LeaseStore.load propagates path allocation failures" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -593,7 +594,7 @@ test "LeaseStore.load propagates path allocation failures" {
         .agent_id = "agent-a",
     };
 
-    try testing.expectError(error.OutOfMemory, store.load(failing_alloc, key, std.time.milliTimestamp()));
+    try testing.expectError(error.OutOfMemory, store.load(failing_alloc, key, std_compat.time.milliTimestamp()));
 }
 
 test "LeaseStore prunes expired lease entries" {
@@ -601,7 +602,7 @@ test "LeaseStore prunes expired lease entries" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -618,14 +619,14 @@ test "LeaseStore prunes expired lease entries" {
         .soul = null,
         .sts = null,
         .assigned_at_ms = 100,
-        .expires_at_ms = std.time.milliTimestamp() - 1,
+        .expires_at_ms = std_compat.time.milliTimestamp() - 1,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer lease.deinit(testing.allocator);
 
     _ = try store.save(lease);
-    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
-    var loaded = try store.load(testing.allocator, lease.key(), std.time.milliTimestamp());
+    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std_compat.time.milliTimestamp()));
+    var loaded = try store.load(testing.allocator, lease.key(), std_compat.time.milliTimestamp());
     defer if (loaded) |*value| value.deinit(testing.allocator);
     try testing.expect(loaded == null);
 }
@@ -635,7 +636,7 @@ fn pruneExpiredPreservesLeaseOnOomAtFailIndex(fail_index: usize) !bool {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -652,7 +653,7 @@ fn pruneExpiredPreservesLeaseOnOomAtFailIndex(fail_index: usize) !bool {
         .soul = null,
         .sts = null,
         .assigned_at_ms = 100,
-        .expires_at_ms = std.time.milliTimestamp() - 1,
+        .expires_at_ms = std_compat.time.milliTimestamp() - 1,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer lease.deinit(testing.allocator);
@@ -666,7 +667,7 @@ fn pruneExpiredPreservesLeaseOnOomAtFailIndex(fail_index: usize) !bool {
     store.allocator = failing.allocator();
     defer store.allocator = original_allocator;
 
-    const pruned = store.pruneExpired(std.time.milliTimestamp()) catch |err| switch (err) {
+    const pruned = store.pruneExpired(std_compat.time.milliTimestamp()) catch |err| switch (err) {
         error.OutOfMemory => {
             try std.fs.accessAbsolute(path, .{});
             return true;
@@ -697,7 +698,7 @@ test "LeaseStore.loadActiveForSender chooses freshest matching lease" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -714,7 +715,7 @@ test "LeaseStore.loadActiveForSender chooses freshest matching lease" {
         .soul = try testing.allocator.dupe(u8, "older"),
         .sts = null,
         .assigned_at_ms = 100,
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer older.deinit(testing.allocator);
@@ -740,7 +741,7 @@ test "LeaseStore.loadActiveForSender chooses freshest matching lease" {
         testing.allocator,
         "@alice:example.com",
         "device-a",
-        std.time.milliTimestamp(),
+        std_compat.time.milliTimestamp(),
     );
     defer if (loaded) |*value| value.deinit(testing.allocator);
 
@@ -753,7 +754,7 @@ test "LeaseStore.save removes older active leases for the same sender pair" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -770,7 +771,7 @@ test "LeaseStore.save removes older active leases for the same sender pair" {
         .soul = try testing.allocator.dupe(u8, "old"),
         .sts = null,
         .assigned_at_ms = 100,
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer older.deinit(testing.allocator);
@@ -797,13 +798,13 @@ test "LeaseStore.save removes older active leases for the same sender pair" {
         testing.allocator,
         "@alice:example.com",
         "device-a",
-        std.time.milliTimestamp(),
+        std_compat.time.milliTimestamp(),
     );
     defer if (active) |*value| value.deinit(testing.allocator);
 
-    var old_loaded = try store.load(testing.allocator, older.key(), std.time.milliTimestamp());
+    var old_loaded = try store.load(testing.allocator, older.key(), std_compat.time.milliTimestamp());
     defer if (old_loaded) |*value| value.deinit(testing.allocator);
-    var new_loaded = try store.load(testing.allocator, newer.key(), std.time.milliTimestamp());
+    var new_loaded = try store.load(testing.allocator, newer.key(), std_compat.time.milliTimestamp());
     defer if (new_loaded) |*value| value.deinit(testing.allocator);
 
     try testing.expect(active != null);
@@ -817,7 +818,7 @@ test "LeaseStore.save ignores replayed older lease for the same sender pair" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -834,7 +835,7 @@ test "LeaseStore.save ignores replayed older lease for the same sender pair" {
         .soul = try testing.allocator.dupe(u8, "current"),
         .sts = null,
         .assigned_at_ms = 100,
-        .expires_at_ms = std.time.milliTimestamp() + 120_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 120_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer current.deinit(testing.allocator);
@@ -861,14 +862,14 @@ test "LeaseStore.save ignores replayed older lease for the same sender pair" {
         testing.allocator,
         "@alice:example.com",
         "device-a",
-        std.time.milliTimestamp(),
+        std_compat.time.milliTimestamp(),
     );
     defer if (active) |*value| value.deinit(testing.allocator);
     try testing.expect(active != null);
     try testing.expectEqualStrings("agent-new", active.?.agent_id);
     try testing.expectEqualStrings("current", active.?.soul.?);
 
-    var stale_loaded = try store.load(testing.allocator, replay.key(), std.time.milliTimestamp());
+    var stale_loaded = try store.load(testing.allocator, replay.key(), std_compat.time.milliTimestamp());
     defer if (stale_loaded) |*value| value.deinit(testing.allocator);
     try testing.expect(stale_loaded == null);
 }
@@ -878,7 +879,7 @@ test "LeaseStore.save replaces lease when expiry matches but content differs" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -895,7 +896,7 @@ test "LeaseStore.save replaces lease when expiry matches but content differs" {
         .soul = try testing.allocator.dupe(u8, "current"),
         .sts = null,
         .assigned_at_ms = 100,
-        .expires_at_ms = std.time.milliTimestamp() + 120_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 120_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer current.deinit(testing.allocator);
@@ -912,7 +913,7 @@ test "LeaseStore.save replaces lease when expiry matches but content differs" {
     try testing.expectEqual(SaveDecision.saved, try store.save(current));
     try testing.expectEqual(SaveDecision.saved, try store.save(updated));
 
-    var loaded = try store.load(testing.allocator, updated.key(), std.time.milliTimestamp());
+    var loaded = try store.load(testing.allocator, updated.key(), std_compat.time.milliTimestamp());
     defer if (loaded) |*value| value.deinit(testing.allocator);
     try testing.expect(loaded != null);
     try testing.expectEqualStrings("anthropic", loaded.?.provider);
@@ -930,7 +931,7 @@ test "LeaseStore.pruneExpired leaves unrelated json files alone" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -947,7 +948,7 @@ test "LeaseStore.pruneExpired leaves unrelated json files alone" {
         .soul = null,
         .sts = null,
         .assigned_at_ms = 100,
-        .expires_at_ms = std.time.milliTimestamp() - 1,
+        .expires_at_ms = std_compat.time.milliTimestamp() - 1,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer owned.deinit(testing.allocator);
@@ -962,7 +963,7 @@ test "LeaseStore.pruneExpired leaves unrelated json files alone" {
         \\{"sender_user_id":"@other:example.com","sender_device_id":"device-z","agent_id":"agent-z","provider":"openai","model":"gpt-4.1","api_key":"test-key","assigned_at_ms":100,"expires_at_ms":50,"content_hash":"deadbeef"}
     );
 
-    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
+    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std_compat.time.milliTimestamp()));
     try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(owned_path, .{}));
     try std.fs.accessAbsolute(unrelated_path, .{});
 }
@@ -981,7 +982,7 @@ test "LeaseStore overwrites when content hash changes" {
         .soul = try testing.allocator.dupe(u8, "helpful"),
         .sts = null,
         .assigned_at_ms = 100,
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder-a"),
     };
     defer lease_a.deinit(testing.allocator);
@@ -1000,7 +1001,7 @@ test "LeaseStore overwrites when content hash changes" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -1009,7 +1010,7 @@ test "LeaseStore overwrites when content hash changes" {
     _ = try store.save(lease_a);
     _ = try store.save(lease_b);
 
-    var loaded = try store.load(testing.allocator, lease_b.key(), std.time.milliTimestamp());
+    var loaded = try store.load(testing.allocator, lease_b.key(), std_compat.time.milliTimestamp());
     defer if (loaded) |*value| value.deinit(testing.allocator);
     try testing.expect(loaded != null);
     try testing.expectEqualStrings("very helpful", loaded.?.soul.?);
@@ -1040,7 +1041,7 @@ test "LeaseStore rejects mismatched sender context at lookup path" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -1057,7 +1058,7 @@ test "LeaseStore rejects mismatched sender context at lookup path" {
         .soul = null,
         .sts = null,
         .assigned_at_ms = 100,
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder-a"),
     };
     defer lease_a.deinit(testing.allocator);
@@ -1076,7 +1077,7 @@ test "LeaseStore rejects mismatched sender context at lookup path" {
 
     try writeLeaseFile(testing.allocator, path, lease_b.toRecord());
 
-    const loaded = try store.load(testing.allocator, lease_a.key(), std.time.milliTimestamp());
+    const loaded = try store.load(testing.allocator, lease_a.key(), std_compat.time.milliTimestamp());
     try testing.expect(loaded == null);
     try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
 }
@@ -1086,7 +1087,7 @@ test "LeaseStore.load self-heals malformed lease file" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -1102,7 +1103,7 @@ test "LeaseStore.load self-heals malformed lease file" {
     defer testing.allocator.free(path);
     try writeRawFile(path, "{not-json}\n");
 
-    const loaded = try store.load(testing.allocator, key, std.time.milliTimestamp());
+    const loaded = try store.load(testing.allocator, key, std_compat.time.milliTimestamp());
     try testing.expect(loaded == null);
     try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
 }
@@ -1112,7 +1113,7 @@ test "LeaseStore.load self-heals schema-invalid lease file" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -1130,7 +1131,7 @@ test "LeaseStore.load self-heals schema-invalid lease file" {
         \\{"sender_user_id":"@alice:example.com","sender_device_id":"device-a","agent_id":"agent-a","provider":"openai"}
     );
 
-    const loaded = try store.load(testing.allocator, key, std.time.milliTimestamp());
+    const loaded = try store.load(testing.allocator, key, std_compat.time.milliTimestamp());
     try testing.expect(loaded == null);
     try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
 }
@@ -1140,7 +1141,7 @@ test "LeaseStore prunes stale hash-version records" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -1157,7 +1158,7 @@ test "LeaseStore prunes stale hash-version records" {
         .soul = null,
         .sts = null,
         .assigned_at_ms = 100,
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer lease.deinit(testing.allocator);
@@ -1170,7 +1171,7 @@ test "LeaseStore prunes stale hash-version records" {
     defer testing.allocator.free(path);
     try writeLeaseFile(testing.allocator, path, lease.toRecord());
 
-    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
+    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std_compat.time.milliTimestamp()));
     try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
 }
 
@@ -1179,7 +1180,7 @@ test "LeaseStore.pruneExpired removes malformed lease file" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -1195,7 +1196,7 @@ test "LeaseStore.pruneExpired removes malformed lease file" {
     defer testing.allocator.free(path);
     try writeRawFile(path, "{not-json}\n");
 
-    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
+    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std_compat.time.milliTimestamp()));
     try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
 }
 
@@ -1204,7 +1205,7 @@ test "LeaseStore.pruneExpired removes schema-invalid lease file" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -1222,7 +1223,7 @@ test "LeaseStore.pruneExpired removes schema-invalid lease file" {
         \\{"sender_user_id":"@alice:example.com","sender_device_id":"device-a","agent_id":"agent-a","provider":"openai"}
     );
 
-    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std.time.milliTimestamp()));
+    try testing.expectEqual(@as(u64, 1), try store.pruneExpired(std_compat.time.milliTimestamp()));
     try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
 }
 
@@ -1231,7 +1232,7 @@ test "LeaseStore treats stale hash-version records as cache misses" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const lease_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const lease_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(lease_dir);
 
     var store = try LeaseStore.init(testing.allocator, lease_dir);
@@ -1248,7 +1249,7 @@ test "LeaseStore treats stale hash-version records as cache misses" {
         .soul = null,
         .sts = null,
         .assigned_at_ms = 100,
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer lease.deinit(testing.allocator);
@@ -1261,7 +1262,7 @@ test "LeaseStore treats stale hash-version records as cache misses" {
     defer testing.allocator.free(path);
     try writeLeaseFile(testing.allocator, path, lease.toRecord());
 
-    const loaded = try store.load(testing.allocator, lease.key(), std.time.milliTimestamp());
+    const loaded = try store.load(testing.allocator, lease.key(), std_compat.time.milliTimestamp());
     try testing.expect(loaded == null);
     try testing.expectError(error.FileNotFound, std.fs.accessAbsolute(path, .{}));
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 
 const credentials_mod = @import("../credentials.zig");
 const store_mod = @import("../matrix/store.zig");
@@ -198,7 +199,7 @@ pub fn matrixDbPath(
 }
 
 fn absolutePathExists(path: []const u8) bool {
-    std.fs.accessAbsolute(path, .{}) catch return false;
+    std_compat.fs.accessAbsolute(path, .{}) catch return false;
     return true;
 }
 
@@ -208,21 +209,18 @@ fn makePathAbsoluteAware(path: []const u8) !void {
         if (absolutePathExists(path)) return;
         const parent = std.fs.path.dirname(path) orelse return;
         if (!std.mem.eql(u8, parent, path)) try makePathAbsoluteAware(parent);
-        std.fs.makeDirAbsolute(path) catch |err| switch (err) {
+        std_compat.fs.makeDirAbsolute(path) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
         };
         return;
     }
 
-    std.fs.cwd().makePath(path) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
-    };
+    try std_compat.fs.cwd().makePath(path);
 }
 
 fn loadCredentials(allocator: std.mem.Allocator, credentials_path: []const u8) !?credentials_mod.Credentials {
-    const raw = std.fs.cwd().readFileAlloc(allocator, credentials_path, 64 * 1024) catch |err| switch (err) {
+    const raw = std_compat.fs.cwd().readFileAlloc(allocator, credentials_path, 64 * 1024) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -246,7 +244,7 @@ fn loadCredentials(allocator: std.mem.Allocator, credentials_path: []const u8) !
 }
 
 fn credentialsPath(allocator: std.mem.Allocator) ![]u8 {
-    const home = std.process.getEnvVarOwned(allocator, "HOME") catch |err| switch (err) {
+    const home = std_compat.process.getEnvVarOwned(allocator, "HOME") catch |err| switch (err) {
         error.EnvironmentVariableNotFound => return error.MissingHome,
         else => return err,
     };
@@ -339,7 +337,7 @@ pub fn renderRuntimeStatusForCredentialsPath(
     var store = try openStoreForCredentials(allocator, creds_path);
     defer store.close();
 
-    const status = try runtime_read_mod.readRuntimeStatus(&store, allocator, std.time.milliTimestamp());
+    const status = try runtime_read_mod.readRuntimeStatus(&store, allocator, std_compat.time.milliTimestamp());
     defer status.deinit(allocator);
     try ops_render_mod.renderRuntimeStatus(writer, status, mode);
 }
@@ -494,20 +492,20 @@ test "ops runtime-status bootstraps profile store from credentials-only home" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root = try tmp.dir.realpathAlloc(allocator, ".");
+    const root = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(root);
     const home_dir = try std.fs.path.join(allocator, &.{ root, "home" });
     defer allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(allocator, &.{ home_dir, ".config", "nullclaw" });
     defer allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(allocator, &.{ config_dir, "credentials.json" });
     defer allocator.free(creds_path);
     {
-        const file = try std.fs.cwd().createFile(creds_path, .{});
+        const file = try std_compat.fs.cwd().createFile(creds_path, .{});
         defer file.close();
         try file.writeAll("{\"homeserver\":\"https://example.com\",\"access_token\":\"token\",\"device_id\":\"DEVICE\",\"user_id\":\"@alice:hs\"}");
     }
@@ -592,20 +590,20 @@ test "ops devices and verification-status commands render persisted local state"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root = try tmp.dir.realpathAlloc(allocator, ".");
+    const root = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(root);
     const home_dir = try std.fs.path.join(allocator, &.{ root, "home" });
     defer allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(allocator, &.{ home_dir, ".config", "nullclaw" });
     defer allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(allocator, &.{ config_dir, "credentials.json" });
     defer allocator.free(creds_path);
     {
-        const file = try std.fs.cwd().createFile(creds_path, .{});
+        const file = try std_compat.fs.cwd().createFile(creds_path, .{});
         defer file.close();
         try file.writeAll("{\"homeserver\":\"https://example.com\",\"access_token\":\"token\",\"device_id\":\"CURRENT\",\"user_id\":\"@alice:example.com\"}");
     }
@@ -625,7 +623,7 @@ test "ops devices and verification-status commands render persisted local state"
 
     const db_path = try matrixDbPath(allocator, "https://example.com", "@alice:example.com", "CURRENT", creds_path);
     defer allocator.free(db_path);
-    if (std.fs.path.dirname(db_path)) |dir| try std.fs.cwd().makePath(dir);
+    if (std.fs.path.dirname(db_path)) |dir| try std_compat.fs.cwd().makePath(dir);
 
     var store = try store_mod.MatrixStore.open(allocator, db_path);
     defer store.close();
@@ -773,20 +771,20 @@ test "ops surface read-only projections stay local and complete" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root = try tmp.dir.realpathAlloc(allocator, ".");
+    const root = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(root);
     const home_dir = try std.fs.path.join(allocator, &.{ root, "home" });
     defer allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(allocator, &.{ home_dir, ".config", "nullclaw" });
     defer allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(allocator, &.{ config_dir, "credentials.json" });
     defer allocator.free(creds_path);
     {
-        const file = try std.fs.cwd().createFile(creds_path, .{});
+        const file = try std_compat.fs.cwd().createFile(creds_path, .{});
         defer file.close();
         try file.writeAll("{\"homeserver\":\"https://example.com\",\"access_token\":\"token\",\"device_id\":\"DEVICE\",\"user_id\":\"@alice:hs\"}");
     }
@@ -806,7 +804,7 @@ test "ops surface read-only projections stay local and complete" {
 
     const db_path = try matrixDbPath(allocator, "https://example.com", "@alice:hs", "DEVICE", creds_path);
     defer allocator.free(db_path);
-    if (std.fs.path.dirname(db_path)) |dir| try std.fs.cwd().makePath(dir);
+    if (std.fs.path.dirname(db_path)) |dir| try std_compat.fs.cwd().makePath(dir);
 
     var store = try store_mod.MatrixStore.open(allocator, db_path);
     defer store.close();
@@ -950,20 +948,20 @@ test "ops history command renders multi-event json array" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root = try tmp.dir.realpathAlloc(allocator, ".");
+    const root = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(root);
     const home_dir = try std.fs.path.join(allocator, &.{ root, "home" });
     defer allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try std_compat.fs.cwd().makePath(home_dir);
 
     const config_dir = try std.fs.path.join(allocator, &.{ home_dir, ".config", "nullclaw" });
     defer allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(allocator, &.{ config_dir, "credentials.json" });
     defer allocator.free(creds_path);
     {
-        const file = try std.fs.cwd().createFile(creds_path, .{});
+        const file = try std_compat.fs.cwd().createFile(creds_path, .{});
         defer file.close();
         try file.writeAll("{\"homeserver\":\"https://example.com\",\"access_token\":\"token\",\"device_id\":\"DEVICE\",\"user_id\":\"@alice:hs\"}");
     }
@@ -983,7 +981,7 @@ test "ops history command renders multi-event json array" {
 
     const db_path = try matrixDbPath(allocator, "https://example.com", "@alice:hs", "DEVICE", creds_path);
     defer allocator.free(db_path);
-    if (std.fs.path.dirname(db_path)) |dir| try std.fs.cwd().makePath(dir);
+    if (std.fs.path.dirname(db_path)) |dir| try std_compat.fs.cwd().makePath(dir);
 
     var store = try store_mod.MatrixStore.open(allocator, db_path);
     defer store.close();

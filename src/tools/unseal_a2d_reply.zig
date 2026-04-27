@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 const root = @import("root.zig");
 const Tool = root.Tool;
 const ToolResult = root.ToolResult;
@@ -30,7 +31,7 @@ pub const UnsealA2DReplyTool = struct {
         entity_id: []const u8,
     ) !a2d_protocol_mod.MessageMetaView {
         self.emit_seq += 1;
-        const meta_id = try std.fmt.allocPrint(allocator, "local-{d}-{d}-{s}", .{ std.time.milliTimestamp(), self.emit_seq, entity_id });
+        const meta_id = try std.fmt.allocPrint(allocator, "local-{d}-{d}-{s}", .{ std_compat.time.milliTimestamp(), self.emit_seq, entity_id });
         const agent_id = if (root.getString(args, "agent_id")) |value|
             try allocator.dupe(u8, value)
         else if (self.default_agent_id) |value|
@@ -55,7 +56,7 @@ pub const UnsealA2DReplyTool = struct {
             .lease_id = null,
             .reply_to = reply_to,
             .causation_id = causation_id,
-            .ts = std.time.milliTimestamp(),
+            .ts = std_compat.time.milliTimestamp(),
             .attempt = 1,
         };
     }

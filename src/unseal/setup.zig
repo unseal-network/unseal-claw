@@ -9,6 +9,7 @@
 //!   - HTTP types reuse `matrix/client.zig` definitions.
 
 const std = @import("std");
+const std_compat = @import("compat");
 const builtin = @import("builtin");
 const matrix_client_mod = @import("matrix/client.zig");
 const daemon_mod = @import("matrix/daemon.zig");
@@ -87,7 +88,7 @@ const OLM_PICKLE_KEY = "nullclaw-olm-pickle-key-v1";
 /// The caller is responsible for calling `account.deinit(allocator)`.
 pub fn loadOrInitOlmAccount(allocator: std.mem.Allocator, pickle_path: []const u8) !olm_mod.OlmAccount {
     // Try to read an existing pickle.
-    const pickled = std.fs.cwd().readFileAlloc(allocator, pickle_path, 64 * 1024) catch |err| {
+    const pickled = std_compat.fs.cwd().readFileAlloc(allocator, pickle_path, 64 * 1024) catch |err| {
         if (err == error.FileNotFound) {
             // No pickle yet — create a fresh account and persist it.
             const account = try olm_mod.OlmAccount.init(allocator);
@@ -118,12 +119,12 @@ pub fn saveOlmPickle(allocator: std.mem.Allocator, pickle_path: []const u8, acco
 
     // Ensure parent directory exists.
     if (std.fs.path.dirname(pickle_path)) |dir| {
-        std.fs.cwd().makePath(dir) catch |err| {
+        std_compat.fs.cwd().makePath(dir) catch |err| {
             if (err != error.PathAlreadyExists) return err;
         };
     }
 
-    const file = try std.fs.cwd().createFile(pickle_path, .{});
+    const file = try std_compat.fs.cwd().createFile(pickle_path, .{});
     defer file.close();
     try file.writeAll(pickled);
 }
@@ -135,7 +136,7 @@ pub fn saveOlmPickle(allocator: std.mem.Allocator, pickle_path: []const u8, acco
 /// Load credentials from `path`.  Returns null if the file does not exist.
 /// Returns an error for any other failure (I/O error, malformed JSON, etc.).
 pub fn loadCredentials(allocator: std.mem.Allocator, path: []const u8) !?Credentials {
-    const json = std.fs.cwd().readFileAlloc(allocator, path, 64 * 1024) catch |err| {
+    const json = std_compat.fs.cwd().readFileAlloc(allocator, path, 64 * 1024) catch |err| {
         if (err == error.FileNotFound) return null;
         return err;
     };
@@ -185,7 +186,7 @@ pub fn saveCredentials(
 ) !void {
     // Ensure parent directory exists.
     if (std.fs.path.dirname(path)) |dir_path| {
-        try std.fs.cwd().makePath(dir_path);
+        try std_compat.fs.cwd().makePath(dir_path);
     }
 
     const json = if (creds.device_session_token) |dst|
@@ -198,7 +199,7 @@ pub fn saveCredentials(
         , .{ creds.homeserver, creds.access_token, creds.device_id, creds.user_id });
     defer allocator.free(json);
 
-    const file = try std.fs.cwd().createFile(path, .{});
+    const file = try std_compat.fs.cwd().createFile(path, .{});
     defer file.close();
     try file.writeAll(json);
 }
@@ -277,7 +278,7 @@ fn copyFileAbsolute(allocator: std.mem.Allocator, src: []const u8, dst: []const 
     const src_file = try std.fs.openFileAbsolute(src, .{});
     defer src_file.close();
 
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.copy-{d}", .{ dst, std.time.milliTimestamp() });
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.copy-{d}", .{ dst, std_compat.time.milliTimestamp() });
     defer allocator.free(tmp_path);
 
     {
@@ -322,7 +323,7 @@ fn resolveMatrixDbPath(
 
             if (try legacyStoreMatchesProfile(&legacy_store, allocator, homeserver, user_id, device_id)) {
                 if (std.fs.path.dirname(profile_db_path)) |db_dir| {
-                    try std.fs.cwd().makePath(db_dir);
+                    try std_compat.fs.cwd().makePath(db_dir);
                 }
                 try copyFileAbsolute(allocator, legacy_db_path, profile_db_path);
             }
@@ -438,7 +439,7 @@ fn acquireSyncLoopLock(allocator: std.mem.Allocator, lock_path: []const u8) !voi
         const payload = try std.fmt.allocPrint(
             allocator,
             "{{\"pid\":{},\"started_at_ms\":{}}}",
-            .{ std.c.getpid(), std.time.milliTimestamp() },
+            .{ std.c.getpid(), std_compat.time.milliTimestamp() },
         );
         defer allocator.free(payload);
         try file.writeAll(payload);
@@ -480,7 +481,7 @@ pub fn openMatrixStoreForCredentials(
     const db_path = try resolveMatrixDbPath(allocator, homeserver, user_id, device_id, credentials_path);
     defer allocator.free(db_path);
     if (std.fs.path.dirname(db_path)) |db_dir| {
-        try std.fs.cwd().makePath(db_dir);
+        try std_compat.fs.cwd().makePath(db_dir);
     }
     var store = try store_mod.MatrixStore.open(allocator, db_path);
     errdefer store.close();
@@ -689,7 +690,7 @@ test "matrixDbPath scopes runtime store by profile" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const credentials_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
@@ -736,7 +737,7 @@ test "matrixDbPath returns different files for different profiles" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const credentials_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
@@ -788,7 +789,7 @@ test "openMatrixStoreForCredentials copies a legacy matrix db into the profile-s
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
@@ -845,7 +846,7 @@ test "openMatrixStoreForCredentials ignores legacy matrix db for a different pro
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
@@ -901,7 +902,7 @@ fn saveClientRegistration(
     client: ClientRegistration,
 ) !void {
     if (std.fs.path.dirname(path)) |dir_path| {
-        try std.fs.cwd().makePath(dir_path);
+        try std_compat.fs.cwd().makePath(dir_path);
     }
     const json = try std.fmt.allocPrint(allocator,
         \\{{"client_id":"{s}","client_name":"{s}","registered_at":{d},"registration_endpoint":"{s}"}}
@@ -913,13 +914,13 @@ fn saveClientRegistration(
     });
     defer allocator.free(json);
 
-    const file = try std.fs.cwd().createFile(path, .{});
+    const file = try std_compat.fs.cwd().createFile(path, .{});
     defer file.close();
     try file.writeAll(json);
 }
 
 fn loadClientRegistration(allocator: std.mem.Allocator, path: []const u8) !?ClientRegistration {
-    const json = std.fs.cwd().readFileAlloc(allocator, path, 4096) catch |err| {
+    const json = std_compat.fs.cwd().readFileAlloc(allocator, path, 4096) catch |err| {
         if (err == error.FileNotFound) return null;
         return err;
     };
@@ -1947,7 +1948,7 @@ test "saveCredentials and loadCredentials round-trip" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "creds.json" });
@@ -1982,7 +1983,7 @@ test "bootstrapMatrixRuntime imports a legacy sidecar Olm account into the profi
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
@@ -2019,7 +2020,7 @@ test "bootstrapMatrixRuntime keeps daemon and key manager pointers bound to retu
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
@@ -2074,7 +2075,7 @@ test "startMatrixRuntimeSession keeps daemon and key manager pointers bound to r
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
@@ -2106,7 +2107,7 @@ test "MatrixRuntimeSession.startSync starts and owns a live daemon thread" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
@@ -2130,8 +2131,8 @@ test "MatrixRuntimeSession.startSync starts and owns a live daemon thread" {
     try session.startSync();
     try session.startSync();
 
-    const deadline_ns = std.time.nanoTimestamp() + (2 * std.time.ns_per_s);
-    while (state.sync_calls.load(.acquire) == 0 and std.time.nanoTimestamp() < deadline_ns) {
+    const deadline_ns = std_compat.time.nanoTimestamp() + (2 * std.time.ns_per_s);
+    while (state.sync_calls.load(.acquire) == 0 and std_compat.time.nanoTimestamp() < deadline_ns) {
         std.Thread.sleep(10 * std.time.ns_per_ms);
     }
 
@@ -2144,7 +2145,7 @@ test "syncLoopOwnerRunning removes stale lock file for dead pid" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });
@@ -2157,7 +2158,7 @@ test "syncLoopOwnerRunning removes stale lock file for dead pid" {
     defer allocator.free(lock_path);
 
     const lock_dir = std.fs.path.dirname(lock_path) orelse return error.TestUnexpectedResult;
-    try std.fs.cwd().makePath(lock_dir);
+    try std_compat.fs.cwd().makePath(lock_dir);
     {
         var file = try std.fs.createFileAbsolute(lock_path, .{ .truncate = true });
         defer file.close();
@@ -2265,7 +2266,7 @@ test "startMatrixRuntimeSession attaches runtime auth for sync refresh" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const creds_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json" });

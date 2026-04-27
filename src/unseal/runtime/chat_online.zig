@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 
 const api_unseal_mod = @import("../matrix/api_unseal.zig");
 const read_mod = @import("read.zig");
@@ -60,7 +61,7 @@ pub const OnlineChatExecutor = struct {
         const target_user_id = try backend.resolveAgentUserId(self.allocator, &session, agent_selector);
         defer self.allocator.free(target_user_id);
 
-        const send_started_at_ms = std.time.milliTimestamp();
+        const send_started_at_ms = std_compat.time.milliTimestamp();
         var send_result = try backend.sendDirectMessage(
             self.allocator,
             &session,
@@ -621,7 +622,7 @@ test "online chat single turn waits for reply from local room history" {
             _ = creds;
             _ = credentials_path;
             var tmp = std.testing.tmpDir(.{});
-            const root_dir = try tmp.dir.realpathAlloc(alloc, ".");
+            const root_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(alloc, ".");
             errdefer alloc.free(root_dir);
             const db_path = try std.fs.path.join(alloc, &.{ root_dir, "matrix.db" });
             errdefer alloc.free(db_path);
@@ -634,7 +635,7 @@ test "online chat single turn waits for reply from local room history" {
             errdefer alloc.free(target_user_id);
             const user_id = try alloc.dupe(u8, "@local:example.com");
             errdefer alloc.free(user_id);
-            const now_ms = std.time.milliTimestamp();
+            const now_ms = std_compat.time.milliTimestamp();
 
             try store.upsertRoom(room_id, null, null);
             try store.upsertRoomMember(room_id, user_id, "join", null);
@@ -695,7 +696,7 @@ test "online chat single turn waits for reply from local room history" {
                 .direct_message_resolution = .existing,
                 .direct_message_route = .{
                     .resolution = .existing,
-                    .last_confirmed_at_ms = std.time.milliTimestamp(),
+                    .last_confirmed_at_ms = std_compat.time.milliTimestamp(),
                 },
                 .target_user_id = try alloc.dupe(u8, target_user_id),
                 .event_id = try alloc.dupe(u8, "$sent-event"),
@@ -714,7 +715,7 @@ test "online chat single turn waits for reply from local room history" {
             _ = timeout_ms;
             if (session.reply_inserted) return;
             session.reply_inserted = true;
-            const reply_ms = std.time.milliTimestamp();
+            const reply_ms = std_compat.time.milliTimestamp();
             try session.store.insertRoomEvent(
                 "$reply-event",
                 session.room_id,
@@ -816,7 +817,7 @@ test "online chat prefers reply closest to locally persisted sent event" {
             _ = creds;
             _ = credentials_path;
             var tmp = std.testing.tmpDir(.{});
-            const root_dir = try tmp.dir.realpathAlloc(alloc, ".");
+            const root_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(alloc, ".");
             errdefer alloc.free(root_dir);
             const db_path = try std.fs.path.join(alloc, &.{ root_dir, "matrix.db" });
             errdefer alloc.free(db_path);
@@ -876,7 +877,7 @@ test "online chat prefers reply closest to locally persisted sent event" {
                 "m.room.message",
                 "{\"body\":\"hello online runtime\",\"msgtype\":\"m.text\"}",
                 "{\"body\":\"hello online runtime\",\"msgtype\":\"m.text\"}",
-                std.time.milliTimestamp(),
+                std_compat.time.milliTimestamp(),
             );
             return .{
                 .destination = try alloc.dupe(u8, session.room_id),
@@ -885,7 +886,7 @@ test "online chat prefers reply closest to locally persisted sent event" {
                 .direct_message_resolution = .existing,
                 .direct_message_route = .{
                     .resolution = .existing,
-                    .last_confirmed_at_ms = std.time.milliTimestamp(),
+                    .last_confirmed_at_ms = std_compat.time.milliTimestamp(),
                 },
                 .target_user_id = try alloc.dupe(u8, target_user_id),
                 .event_id = try alloc.dupe(u8, "$sent-event"),
@@ -904,7 +905,7 @@ test "online chat prefers reply closest to locally persisted sent event" {
             _ = timeout_ms;
             if (session.reply_inserted) return;
             session.reply_inserted = true;
-            const reply_ms = std.time.milliTimestamp() + 10;
+            const reply_ms = std_compat.time.milliTimestamp() + 10;
             try session.store.insertRoomEvent(
                 "$actual-reply",
                 session.room_id,
@@ -1415,7 +1416,7 @@ test "online chat accepts reply already present in baseline history after send" 
             _ = creds;
             _ = credentials_path;
             var tmp = std.testing.tmpDir(.{});
-            const root_dir = try tmp.dir.realpathAlloc(alloc, ".");
+            const root_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(alloc, ".");
             errdefer alloc.free(root_dir);
             const db_path = try std.fs.path.join(alloc, &.{ root_dir, "matrix.db" });
             errdefer alloc.free(db_path);
@@ -1472,7 +1473,7 @@ test "online chat accepts reply already present in baseline history after send" 
                 .direct_message_resolution = .existing,
                 .direct_message_route = .{
                     .resolution = .existing,
-                    .last_confirmed_at_ms = std.time.milliTimestamp(),
+                    .last_confirmed_at_ms = std_compat.time.milliTimestamp(),
                 },
                 .target_user_id = try alloc.dupe(u8, session.target_user_id),
                 .event_id = try alloc.dupe(u8, "$sent-event"),
@@ -1511,7 +1512,7 @@ test "online chat accepts reply already present in baseline history after send" 
                     "m.room.message",
                     "{\"body\":\"baseline reply\",\"msgtype\":\"m.text\"}",
                     "{\"body\":\"baseline reply\",\"msgtype\":\"m.text\"}",
-                    std.time.milliTimestamp() + 1_000,
+                    std_compat.time.milliTimestamp() + 1_000,
                 );
             }
             return try read_mod.readNormalizedRoomHistory(&session.store, alloc, session.room_id, limit);

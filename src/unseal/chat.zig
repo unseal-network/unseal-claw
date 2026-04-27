@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 const builtin = @import("builtin");
 const c = @cImport({
     @cInclude("stdlib.h");
@@ -46,7 +47,7 @@ fn waitForRefreshedLease(
 
     var attempt: usize = 0;
     while (attempt < 20) : (attempt += 1) {
-        var active_lease = try lease_store.loadActiveForSelector(allocator, agent_selector, std.time.milliTimestamp());
+        var active_lease = try lease_store.loadActiveForSelector(allocator, agent_selector, std_compat.time.milliTimestamp());
         if (active_lease) |*lease| {
             defer lease.deinit(allocator);
             return;
@@ -480,7 +481,7 @@ fn resolveLocalAgentSelectorWithTransport(
     defer allocator.free(lease_dir);
     var lease_store = try runtime_root.LeaseStore.init(allocator, lease_dir);
     defer lease_store.deinit();
-    if (try lease_store.loadActiveForSelector(allocator, agent_selector, std.time.milliTimestamp())) |lease| {
+    if (try lease_store.loadActiveForSelector(allocator, agent_selector, std_compat.time.milliTimestamp())) |lease| {
         var existing_lease = lease;
         defer existing_lease.deinit(allocator);
         return allocator.dupe(u8, agent_selector);
@@ -652,7 +653,7 @@ fn makeRuntimeLeaseFixture(
 ) !void {
     const lease_dir = try runtime_root.leaseDirForCredentialsPath(allocator, credentials_path);
     defer allocator.free(lease_dir);
-    try std.fs.cwd().makePath(lease_dir);
+    try std_compat.fs.cwd().makePath(lease_dir);
 
     var lease_store = try runtime_root.LeaseStore.init(allocator, lease_dir);
     defer lease_store.deinit();
@@ -667,8 +668,8 @@ fn makeRuntimeLeaseFixture(
         .base_url = try allocator.dupe(u8, "https://api.example.com"),
         .soul = try allocator.dupe(u8, "helpful"),
         .sts = try allocator.dupe(u8, "{\"role\":\"device\"}"),
-        .assigned_at_ms = std.time.milliTimestamp(),
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .assigned_at_ms = std_compat.time.milliTimestamp(),
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
         .content_hash = try allocator.dupe(u8, "placeholder"),
     };
     defer lease.deinit(allocator);
@@ -736,12 +737,12 @@ test "resolveLocalAgentSelectorWithTransport keeps an existing lease selector wi
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const root_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(root_dir);
 
     const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
     defer testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
     defer testing.allocator.free(creds_path);
@@ -764,12 +765,12 @@ test "resolveLocalAgentSelectorWithTransport resolves display selector to agent 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const root_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(root_dir);
 
     const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
     defer testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
     defer testing.allocator.free(creds_path);
@@ -797,12 +798,12 @@ test "run local chat text prints assistant output only" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const root_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(root_dir);
 
     const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
     defer testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
     defer testing.allocator.free(creds_path);
@@ -857,12 +858,12 @@ test "run local chat json includes assistant output and metadata" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const root_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(root_dir);
 
     const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
     defer testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
     defer testing.allocator.free(creds_path);
@@ -929,12 +930,12 @@ test "run local chat repl enters interactive mode on missing message" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const root_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(root_dir);
 
     const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
     defer testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
     defer testing.allocator.free(creds_path);
@@ -1022,7 +1023,7 @@ fn writeLeaseAfterDelay(args: DelayedLeaseWriteArgs) void {
 
     const lease_dir = runtime_root.leaseDirForCredentialsPath(args.allocator, args.credentials_path) catch return;
     defer args.allocator.free(lease_dir);
-    std.fs.cwd().makePath(lease_dir) catch return;
+    std_compat.fs.cwd().makePath(lease_dir) catch return;
 
     var lease_store = runtime_root.LeaseStore.init(args.allocator, lease_dir) catch return;
     defer lease_store.deinit();
@@ -1037,8 +1038,8 @@ fn writeLeaseAfterDelay(args: DelayedLeaseWriteArgs) void {
         .base_url = args.allocator.dupe(u8, "https://api.example.com") catch return,
         .soul = args.allocator.dupe(u8, "runtime soul") catch return,
         .sts = args.allocator.dupe(u8, "{\"role\":\"device\"}") catch return,
-        .assigned_at_ms = std.time.milliTimestamp(),
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .assigned_at_ms = std_compat.time.milliTimestamp(),
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
         .content_hash = args.allocator.dupe(u8, "placeholder") catch return,
     };
     defer lease.deinit(args.allocator);
@@ -1050,12 +1051,12 @@ test "local ingress refresh falls back to a short lived sync loop when no owner 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const root_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(root_dir);
 
     const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
     defer testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
     defer testing.allocator.free(creds_path);
@@ -1103,12 +1104,12 @@ test "local ingress refresh reuses the active sync owner when a live lock exists
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const root_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(root_dir);
 
     const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
     defer testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
     defer testing.allocator.free(creds_path);
@@ -1145,7 +1146,7 @@ test "local ingress refresh reuses the active sync owner when a live lock exists
         const payload = try std.fmt.allocPrint(
             testing.allocator,
             "{{\"pid\":{},\"started_at_ms\":{}}}",
-            .{ std.c.getpid(), std.time.milliTimestamp() },
+            .{ std.c.getpid(), std_compat.time.milliTimestamp() },
         );
         defer testing.allocator.free(payload);
         try file.writeAll(payload);
@@ -1183,7 +1184,7 @@ test "local ingress refresh reuses the active sync owner when a live lock exists
     var lease = (try lease_store.loadActiveForSelector(
         testing.allocator,
         "@kimi:keepsecret.io",
-        std.time.milliTimestamp(),
+        std_compat.time.milliTimestamp(),
     )) orelse return error.TestUnexpectedResult;
     defer lease.deinit(testing.allocator);
     try testing.expectEqualStrings("@kimi:keepsecret.io", lease.agent_id);
@@ -1201,12 +1202,12 @@ test "local ingress refresh ignores stale lock with dead pid" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const root_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(root_dir);
 
     const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
     defer testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
     defer testing.allocator.free(creds_path);
@@ -1228,7 +1229,7 @@ test "local ingress refresh ignores stale lock with dead pid" {
     }
     {
         const lock_dir = std.fs.path.dirname(lock_path) orelse return error.TestUnexpectedResult;
-        try std.fs.cwd().makePath(lock_dir);
+        try std_compat.fs.cwd().makePath(lock_dir);
         var file = try std.fs.createFileAbsolute(lock_path, .{ .truncate = true });
         defer file.close();
         try file.writeAll("{\"pid\":999999,\"started_at_ms\":1234}");

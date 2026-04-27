@@ -1,4 +1,5 @@
 const std = @import("std");
+const compat = @import("compat");
 
 const unseal_test_exports = @import("unseal_test_exports");
 const ops_surface_mod = unseal_test_exports.ops_surface;
@@ -15,7 +16,7 @@ const HomeState = struct {
 };
 
 fn setHome(home_dir: []const u8) !HomeState {
-    const previous_home = std.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
+    const previous_home = compat.process.getEnvVarOwned(std.testing.allocator, "HOME") catch |err| switch (err) {
         error.EnvironmentVariableNotFound => null,
         else => return err,
     };
@@ -40,23 +41,44 @@ fn restoreHome(state: HomeState) void {
     if (state.previous_home) |value| std.testing.allocator.free(value);
 }
 
+fn absolutePathExists(path: []const u8) bool {
+    compat.fs.accessAbsolute(path, .{}) catch return false;
+    return true;
+}
+
+fn makePathAbsoluteAware(path: []const u8) !void {
+    if (path.len == 0) return;
+    if (std.fs.path.isAbsolute(path)) {
+        if (absolutePathExists(path)) return;
+        const parent = std.fs.path.dirname(path) orelse return;
+        if (!std.mem.eql(u8, parent, path)) try makePathAbsoluteAware(parent);
+        compat.fs.makeDirAbsolute(path) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+        return;
+    }
+
+    try compat.fs.cwd().makePath(path);
+}
+
 test "ops runtime-status command renders consolidated runtime state as json" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try makePathAbsoluteAware(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try makePathAbsoluteAware(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
-    try std.fs.cwd().writeFile(.{ .sub_path = creds_path, .data = "{\"homeserver\":\"https://example.com\",\"access_token\":\"tok_abc\",\"device_id\":\"DEVTEST\",\"user_id\":\"@alice:example.com\"}" });
+    try compat.fs.cwd().writeFile(.{ .sub_path = creds_path, .data = "{\"homeserver\":\"https://example.com\",\"access_token\":\"tok_abc\",\"device_id\":\"DEVTEST\",\"user_id\":\"@alice:example.com\"}" });
 
     const db_path = try ops_surface_mod.matrixDbPath(
         std.testing.allocator,
@@ -67,23 +89,23 @@ test "ops runtime-status command renders consolidated runtime state as json" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try makePathAbsoluteAware(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
-    const recent_sync_ms = std.time.milliTimestamp();
+    const recent_sync_ms = compat.time.milliTimestamp();
     try store.recordProfileScope("https://example.com", "@alice:example.com", "DEVTEST");
     try store.recordSuccessfulSyncAt("s-sync-status", recent_sync_ms);
 
     const home_state = try setHome(home_dir);
     defer restoreHome(home_state);
 
-    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stdout_buf.deinit(std.testing.allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stderr_buf.deinit(std.testing.allocator);
+    var stdout_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stdout_buf.deinit();
+    var stderr_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stderr_buf.deinit();
 
-    try ops_surface_mod.run(std.testing.allocator, &.{ "runtime-status", "--json" }, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+    try ops_surface_mod.run(std.testing.allocator, &.{ "runtime-status", "--json" }, &stdout_buf.writer, &stderr_buf.writer);
 
     const expected_prefix = try std.fmt.allocPrint(
         std.testing.allocator,
@@ -92,28 +114,28 @@ test "ops runtime-status command renders consolidated runtime state as json" {
     );
     defer std.testing.allocator.free(expected_prefix);
 
-    try std.testing.expect(std.mem.startsWith(u8, stdout_buf.items, expected_prefix));
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "\"readiness\":{\"state\":\"ready\",\"freshness_state\":\"fresh\"") != null);
-    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, stdout_buf.written(), expected_prefix));
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buf.written(), "\"readiness\":{\"state\":\"ready\",\"freshness_state\":\"fresh\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.written().len);
 }
 
 test "ops rooms command renders normalized room summaries as json" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try makePathAbsoluteAware(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try makePathAbsoluteAware(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
-    try std.fs.cwd().writeFile(.{ .sub_path = creds_path, .data = "{\"homeserver\":\"https://example.com\",\"access_token\":\"tok_abc\",\"device_id\":\"DEVTEST\",\"user_id\":\"@alice:example.com\"}" });
+    try compat.fs.cwd().writeFile(.{ .sub_path = creds_path, .data = "{\"homeserver\":\"https://example.com\",\"access_token\":\"tok_abc\",\"device_id\":\"DEVTEST\",\"user_id\":\"@alice:example.com\"}" });
 
     const db_path = try ops_surface_mod.matrixDbPath(
         std.testing.allocator,
@@ -124,7 +146,7 @@ test "ops rooms command renders normalized room summaries as json" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try makePathAbsoluteAware(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -134,37 +156,37 @@ test "ops rooms command renders normalized room summaries as json" {
     const home_state = try setHome(home_dir);
     defer restoreHome(home_state);
 
-    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stdout_buf.deinit(std.testing.allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stderr_buf.deinit(std.testing.allocator);
+    var stdout_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stdout_buf.deinit();
+    var stderr_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stderr_buf.deinit();
 
-    try ops_surface_mod.run(std.testing.allocator, &.{ "rooms", "--json" }, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+    try ops_surface_mod.run(std.testing.allocator, &.{ "rooms", "--json" }, &stdout_buf.writer, &stderr_buf.writer);
 
     try std.testing.expectEqualStrings(
         "[{\"room_id\":\"!alpha:hs\",\"lifecycle_state\":\"join\",\"name\":\"Alpha\",\"encryption_algorithm\":\"m.megolm.v1.aes-sha2\"},{\"room_id\":\"!beta:hs\",\"lifecycle_state\":\"join\",\"name\":null,\"encryption_algorithm\":null}]\n",
-        stdout_buf.items,
+        stdout_buf.written(),
     );
-    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.written().len);
 }
 
 test "ops history command renders multi-event history as json array" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try makePathAbsoluteAware(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try makePathAbsoluteAware(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
-    try std.fs.cwd().writeFile(.{ .sub_path = creds_path, .data = "{\"homeserver\":\"https://example.com\",\"access_token\":\"tok_abc\",\"device_id\":\"DEVTEST\",\"user_id\":\"@alice:example.com\"}" });
+    try compat.fs.cwd().writeFile(.{ .sub_path = creds_path, .data = "{\"homeserver\":\"https://example.com\",\"access_token\":\"tok_abc\",\"device_id\":\"DEVTEST\",\"user_id\":\"@alice:example.com\"}" });
 
     const db_path = try ops_surface_mod.matrixDbPath(
         std.testing.allocator,
@@ -175,7 +197,7 @@ test "ops history command renders multi-event history as json array" {
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try makePathAbsoluteAware(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -201,14 +223,14 @@ test "ops history command renders multi-event history as json array" {
     const home_state = try setHome(home_dir);
     defer restoreHome(home_state);
 
-    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stdout_buf.deinit(std.testing.allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stderr_buf.deinit(std.testing.allocator);
+    var stdout_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stdout_buf.deinit();
+    var stderr_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stderr_buf.deinit();
 
-    try ops_surface_mod.run(std.testing.allocator, &.{ "history", "!alpha:hs", "--json" }, stdout_buf.writer(std.testing.allocator), stderr_buf.writer(std.testing.allocator));
+    try ops_surface_mod.run(std.testing.allocator, &.{ "history", "!alpha:hs", "--json" }, &stdout_buf.writer, &stderr_buf.writer);
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.items, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, stdout_buf.written(), .{});
     defer parsed.deinit();
     const array = switch (parsed.value) {
         .array => |value| value,
@@ -238,26 +260,26 @@ test "ops history command renders multi-event history as json array" {
     }
     try std.testing.expect(saw_ev1);
     try std.testing.expect(saw_ev2);
-    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.written().len);
 }
 
 test "ops runtime-status command accepts writer interface pointers from entry wiring" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
 
     const home_dir = try std.fs.path.join(std.testing.allocator, &.{ path, "home" });
     defer std.testing.allocator.free(home_dir);
-    try std.fs.cwd().makePath(home_dir);
+    try makePathAbsoluteAware(home_dir);
 
     const config_dir = try std.fs.path.join(std.testing.allocator, &.{ home_dir, ".config", "nullclaw" });
     defer std.testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try makePathAbsoluteAware(config_dir);
 
     const creds_path = try std.fs.path.join(std.testing.allocator, &.{ config_dir, "credentials.json" });
     defer std.testing.allocator.free(creds_path);
-    try std.fs.cwd().writeFile(.{ .sub_path = creds_path, .data = "{\"homeserver\":\"https://example.com\",\"access_token\":\"tok_abc\",\"device_id\":\"DEVTEST\",\"user_id\":\"@alice:example.com\"}" });
+    try compat.fs.cwd().writeFile(.{ .sub_path = creds_path, .data = "{\"homeserver\":\"https://example.com\",\"access_token\":\"tok_abc\",\"device_id\":\"DEVTEST\",\"user_id\":\"@alice:example.com\"}" });
 
     const db_path = try ops_surface_mod.matrixDbPath(
         std.testing.allocator,
@@ -268,7 +290,7 @@ test "ops runtime-status command accepts writer interface pointers from entry wi
     );
     defer std.testing.allocator.free(db_path);
     const db_dir = std.fs.path.dirname(db_path) orelse return error.ExpectedDbDir;
-    try std.fs.cwd().makePath(db_dir);
+    try makePathAbsoluteAware(db_dir);
 
     var store = try store_mod.MatrixStore.open(std.testing.allocator, db_path);
     defer store.close();
@@ -278,15 +300,15 @@ test "ops runtime-status command accepts writer interface pointers from entry wi
     const home_state = try setHome(home_dir);
     defer restoreHome(home_state);
 
-    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stdout_buf.deinit(std.testing.allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer stderr_buf.deinit(std.testing.allocator);
+    var stdout_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stdout_buf.deinit();
+    var stderr_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stderr_buf.deinit();
     try ops_surface_mod.run(
         std.testing.allocator,
         &.{"runtime-status"},
-        stdout_buf.writer(std.testing.allocator),
-        stderr_buf.writer(std.testing.allocator),
+        &stdout_buf.writer,
+        &stderr_buf.writer,
     );
-    try std.testing.expect(stdout_buf.items.len != 0);
+    try std.testing.expect(stdout_buf.written().len != 0);
 }

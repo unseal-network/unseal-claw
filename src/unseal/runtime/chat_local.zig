@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 
 const chat_models_mod = @import("chat_models.zig");
 const execution_request_mod = @import("execution_request.zig");
@@ -50,7 +51,7 @@ pub const LocalChatExecutor = struct {
         creds: setup_mod.Credentials,
         requester: ContextRequesterFn,
     ) !lease_mod.RuntimeLease {
-        if (try self.loadActiveLease(credentials_path, agent_selector, std.time.milliTimestamp())) |lease| {
+        if (try self.loadActiveLease(credentials_path, agent_selector, std_compat.time.milliTimestamp())) |lease| {
             return lease;
         }
 
@@ -58,7 +59,7 @@ pub const LocalChatExecutor = struct {
 
         var attempt: usize = 0;
         while (attempt < REFRESH_POLL_ATTEMPTS) : (attempt += 1) {
-            if (try self.loadActiveLease(credentials_path, agent_selector, std.time.milliTimestamp())) |lease| {
+            if (try self.loadActiveLease(credentials_path, agent_selector, std_compat.time.milliTimestamp())) |lease| {
                 return lease;
             }
             std.Thread.sleep(REFRESH_POLL_INTERVAL_MS * std.time.ns_per_ms);
@@ -156,7 +157,7 @@ fn testLeaseRequester(
 ) !void {
     const lease_dir = try leaseDirForCredentialsPath(self.allocator, credentials_path);
     defer self.allocator.free(lease_dir);
-    try std.fs.cwd().makePath(lease_dir);
+    try std_compat.fs.cwd().makePath(lease_dir);
 
     var lease_store = try lease_store_mod.LeaseStore.init(self.allocator, lease_dir);
     defer lease_store.deinit();
@@ -171,8 +172,8 @@ fn testLeaseRequester(
         .base_url = try self.allocator.dupe(u8, "https://api.example.com"),
         .soul = try self.allocator.dupe(u8, "helpful"),
         .sts = try self.allocator.dupe(u8, "{\"role\":\"device\"}"),
-        .assigned_at_ms = std.time.milliTimestamp(),
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .assigned_at_ms = std_compat.time.milliTimestamp(),
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
         .content_hash = try self.allocator.dupe(u8, "placeholder"),
     };
     defer lease.deinit(self.allocator);
@@ -184,12 +185,12 @@ test "local chat executes against an active runtime lease" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const root_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(root_dir);
 
     const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
     defer testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
     defer testing.allocator.free(creds_path);
@@ -205,7 +206,7 @@ test "local chat executes against an active runtime lease" {
 
     const lease_dir = try leaseDirForCredentialsPath(testing.allocator, creds_path);
     defer testing.allocator.free(lease_dir);
-    try std.fs.cwd().makePath(lease_dir);
+    try std_compat.fs.cwd().makePath(lease_dir);
 
     var lease_store = try lease_store_mod.LeaseStore.init(testing.allocator, lease_dir);
     defer lease_store.deinit();
@@ -220,8 +221,8 @@ test "local chat executes against an active runtime lease" {
         .base_url = try testing.allocator.dupe(u8, "https://api.example.com"),
         .soul = try testing.allocator.dupe(u8, "helpful"),
         .sts = try testing.allocator.dupe(u8, "{\"role\":\"device\"}"),
-        .assigned_at_ms = std.time.milliTimestamp(),
-        .expires_at_ms = std.time.milliTimestamp() + 60_000,
+        .assigned_at_ms = std_compat.time.milliTimestamp(),
+        .expires_at_ms = std_compat.time.milliTimestamp() + 60_000,
         .content_hash = try testing.allocator.dupe(u8, "placeholder"),
     };
     defer lease.deinit(testing.allocator);
@@ -250,12 +251,12 @@ test "local chat rejects missing runtime lease" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const root_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(root_dir);
 
     const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
     defer testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
     defer testing.allocator.free(creds_path);
@@ -288,12 +289,12 @@ test "local chat refreshes a missing runtime lease through the requester path" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const root_dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(root_dir);
 
     const config_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, ".config", "nullclaw" });
     defer testing.allocator.free(config_dir);
-    try std.fs.cwd().makePath(config_dir);
+    try std_compat.fs.cwd().makePath(config_dir);
 
     const creds_path = try std.fs.path.join(testing.allocator, &.{ config_dir, "credentials.json" });
     defer testing.allocator.free(creds_path);

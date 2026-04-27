@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 const builtin = @import("builtin");
 const device_verification_messages = @import("device_verification_messages.zig");
 const device_verification_session = @import("device_verification_session.zig");
@@ -707,7 +708,7 @@ pub const DeviceVerification = struct {
         const daemon = try self.requireMatrixDaemon();
         try daemon.store.recordVerificationSuccess(self.user_id, self.device_id, .{
             .last_verified_method = method,
-            .last_verified_at_ms = std.time.milliTimestamp(),
+            .last_verified_at_ms = std_compat.time.milliTimestamp(),
             .ssss_default_key_present = ssss_default_key_present,
             .recovery_key_path_available = recovery_key_path_available,
         });
@@ -729,11 +730,11 @@ pub const DeviceVerification = struct {
     }
 
     fn computeDeadline(timeout_ms: u64) i64 {
-        return std.time.milliTimestamp() + @as(i64, @intCast(timeout_ms));
+        return std_compat.time.milliTimestamp() + @as(i64, @intCast(timeout_ms));
     }
 
     fn remainingTimeoutMs(deadline_ms: i64) ?u32 {
-        const now = std.time.milliTimestamp();
+        const now = std_compat.time.milliTimestamp();
         if (now >= deadline_ms) return null;
         const remaining_ms: i64 = deadline_ms - now;
         return @as(u32, @intCast(@min(remaining_ms, std.math.maxInt(u32))));
@@ -2947,7 +2948,7 @@ pub const DeviceVerification = struct {
 
         store.recordVerificationSuccess(self.user_id, self.device_id, .{
             .last_verified_method = "recovery_key",
-            .last_verified_at_ms = std.time.milliTimestamp(),
+            .last_verified_at_ms = std_compat.time.milliTimestamp(),
             .ssss_default_key_present = true,
             .recovery_key_path_available = true,
         }) catch |err| {
@@ -3416,7 +3417,7 @@ const VerificationDaemonHarness = struct {
 
     fn init(allocator: std.mem.Allocator) !VerificationDaemonHarness {
         var tmp_dir = std.testing.tmpDir(.{});
-        const tmp_root = try tmp_dir.dir.realpathAlloc(allocator, ".");
+        const tmp_root = try std_compat.fs.Dir.wrap(tmp_dir.dir).realpathAlloc(allocator, ".");
         defer allocator.free(tmp_root);
         const db_path = try std.fs.path.join(allocator, &.{ tmp_root, "matrix.db" });
         defer allocator.free(db_path);
@@ -4732,7 +4733,7 @@ test "secret storage recovery restore clears recovery-needed marker after succes
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root = try tmp.dir.realpathAlloc(allocator, ".");
+    const root = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(root);
     const db_path = try std.fs.path.join(allocator, &.{ root, "matrix.db" });
     defer allocator.free(db_path);

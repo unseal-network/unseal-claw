@@ -44,16 +44,16 @@ pub const UnsealSkillDiscoveryTool = struct {
         cloud_skills: []const SkillCatalogEntry,
         local_skills: []const SkillCatalogEntry,
     ) ![]u8 {
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer buf.deinit(allocator);
-        const writer = buf.writer(allocator);
+        var writer_buf: std.Io.Writer.Allocating = .init(allocator);
+        errdefer writer_buf.deinit();
+        const writer = &writer_buf.writer;
 
         try writer.writeByte('{');
         try writer.writeAll("\"skills\":");
         try writeMergedSkillCatalog(writer, cloud_skills, local_skills);
         try writer.writeByte('}');
 
-        return buf.toOwnedSlice(allocator);
+        return writer_buf.toOwnedSlice();
     }
 
     fn writeMergedSkillCatalog(

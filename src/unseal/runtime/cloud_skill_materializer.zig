@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 const cache_mod = @import("cloud_skill_cache.zig");
 
 var materialization_attempt_nonce = std.atomic.Value(u64).init(0);
@@ -66,10 +67,10 @@ pub const CloudSkillMaterializer = struct {
         }
 
         const final_parent = std.fs.path.dirname(paths.final_path) orelse return error.InvalidPath;
-        try std.fs.cwd().makePath(final_parent);
+        try std_compat.fs.cwd().makePath(final_parent);
 
         std.fs.deleteTreeAbsolute(paths.temp_path) catch {};
-        try std.fs.cwd().makePath(paths.temp_path);
+        try std_compat.fs.cwd().makePath(paths.temp_path);
         errdefer std.fs.deleteTreeAbsolute(paths.temp_path) catch {};
 
         try request.materialize_fn(request.materialize_ctx, self.allocator, paths.temp_path);
@@ -175,7 +176,7 @@ fn versionedCachePath(
 }
 
 fn makePathAbsolute(path: []const u8) !void {
-    try std.fs.cwd().makePath(path);
+    try std_compat.fs.cwd().makePath(path);
 }
 
 fn deleteTreeAbsolute(path: []const u8) !void {
@@ -207,7 +208,7 @@ test "cache hit path reuses the existing versioned cache location" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base_path);
     const cache_root = try std.fs.path.join(testing.allocator, &.{ base_path, "cache" });
     defer testing.allocator.free(cache_root);
@@ -251,7 +252,7 @@ test "cache hit path revalidates cached skill root before returning success" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base_path);
     const cache_root = try std.fs.path.join(testing.allocator, &.{ base_path, "cache" });
     defer testing.allocator.free(cache_root);
@@ -293,7 +294,7 @@ test "validation failure removes temp directory and rejects invalid materializat
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base_path);
     const cache_root = try std.fs.path.join(testing.allocator, &.{ base_path, "cache" });
     defer testing.allocator.free(cache_root);
@@ -331,7 +332,7 @@ test "cache miss materializes successfully and next call reuses published cache"
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base_path);
     const cache_root = try std.fs.path.join(testing.allocator, &.{ base_path, "cache" });
     defer testing.allocator.free(cache_root);
@@ -376,7 +377,7 @@ test "invalid materialization uses a unique temp directory per attempt" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base_path);
     const cache_root = try std.fs.path.join(testing.allocator, &.{ base_path, "cache" });
     defer testing.allocator.free(cache_root);
@@ -409,7 +410,7 @@ test "stale cache invalidation failure does not return lingering invalid cache a
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base_path);
     const cache_root = try std.fs.path.join(testing.allocator, &.{ base_path, "cache" });
     defer testing.allocator.free(cache_root);
@@ -455,7 +456,7 @@ test "concurrent publish winner is treated as a valid materialization success" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const base_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const base_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
     defer testing.allocator.free(base_path);
     const cache_root = try std.fs.path.join(testing.allocator, &.{ base_path, "cache" });
     defer testing.allocator.free(cache_root);

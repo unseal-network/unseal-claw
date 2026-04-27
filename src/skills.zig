@@ -747,85 +747,53 @@ pub fn listSkills(allocator: std.mem.Allocator, workspace_dir: []const u8, obser
     return try skills_list.toOwnedSlice(allocator);
 }
 
-fn findSkillIndex(skills: []const Skill, name: []const u8) ?usize {
-    for (skills, 0..) |skill, idx| {
-        if (std.mem.eql(u8, skill.name, name)) return idx;
-    }
-    return null;
-}
-
-fn listSkillsFromRoot(
-    allocator: std.mem.Allocator,
-    root: []const u8,
-    observer: ?observability.Observer,
-) ![]Skill {
-    const skills_dir_path = try std.fmt.allocPrint(allocator, "{s}/skills", .{root});
-    defer allocator.free(skills_dir_path);
-
-    if (std.fs.cwd().openDir(skills_dir_path, .{ .iterate = true })) |_| {
-        return listSkills(allocator, root, observer);
-    } else |_| {}
-
-    const direct_skill = loadSkill(allocator, root, observer) catch return try allocator.alloc(Skill, 0);
-    var single = try allocator.alloc(Skill, 1);
-    single[0] = direct_skill;
-    return single;
-}
-
-/// Load skills from multiple roots.
-/// Later roots override earlier roots when skill names collide.
-/// Also runs checkRequirements() on each loaded skill.
-pub fn listSkillsFromRoots(
-    allocator: std.mem.Allocator,
-    roots: []const []const u8,
-    observer: ?observability.Observer,
-) ![]Skill {
-    var merged: std.ArrayList(Skill) = .empty;
-    errdefer {
-        for (merged.items) |*skill| freeSkill(allocator, skill);
-        merged.deinit(allocator);
-    }
-
-    for (roots) |root| {
-        const root_skills = listSkillsFromRoot(allocator, root, observer) catch try allocator.alloc(Skill, 0);
-        errdefer allocator.free(root_skills);
-
-        for (root_skills, 0..) |skill, idx| {
-            if (findSkillIndex(merged.items, skill.name)) |existing_idx| {
-                freeSkill(allocator, &merged.items[existing_idx]);
-                merged.items[existing_idx] = skill;
-                continue;
-            }
-
-            merged.append(allocator, skill) catch |err| {
-                var owned_skill = skill;
-                freeSkill(allocator, &owned_skill);
-
-                var remaining_idx = idx + 1;
-                while (remaining_idx < root_skills.len) : (remaining_idx += 1) {
-                    var pending_skill = root_skills[remaining_idx];
-                    freeSkill(allocator, &pending_skill);
-                }
-
-                return err;
-            };
-        }
-
-        allocator.free(root_skills);
-    }
-
-    for (merged.items) |*skill| {
-        checkRequirements(allocator, skill);
-    }
-
-    return try merged.toOwnedSlice(allocator);
-}
-
 /// Load skills from two sources: built-in and workspace.
 /// Workspace skills with the same name override built-in skills.
 /// Also runs checkRequirements() on each loaded skill.
 pub fn listSkillsMerged(allocator: std.mem.Allocator, builtin_dir: []const u8, workspace_dir: []const u8, observer: ?observability.Observer) ![]Skill {
-    return listSkillsFromRoots(allocator, &.{ builtin_dir, workspace_dir }, observer);
+    // Load built-in skills first
+    const builtin = listSkills(allocator, builtin_dir, observer) catch try allocator.alloc(Skill, 0);
+
+    // Load workspace skills
+    const workspace = listSkills(allocator, workspace_dir, observer) catch try allocator.alloc(Skill, 0);
+
+    // Build a set of workspace skill names for override detection
+    var ws_names = std.StringHashMap(void).init(allocator);
+    defer ws_names.deinit();
+    for (workspace) |s| {
+        ws_names.put(s.name, {}) catch {};
+    }
+
+    // Merge: keep built-in skills that are NOT overridden
+    var merged: std.ArrayList(Skill) = .empty;
+    errdefer {
+        for (merged.items) |*s| freeSkill(allocator, s);
+        merged.deinit(allocator);
+    }
+
+    for (builtin) |s| {
+        if (ws_names.contains(s.name)) {
+            // Overridden by workspace — free the built-in copy
+            var s_mut = s;
+            freeSkill(allocator, &s_mut);
+        } else {
+            try merged.append(allocator, s);
+        }
+    }
+    allocator.free(builtin); // free outer slice only (items moved into merged or freed)
+
+    // Add all workspace skills
+    for (workspace) |s| {
+        try merged.append(allocator, s);
+    }
+    allocator.free(workspace);
+
+    // Check requirements for all skills
+    for (merged.items) |*s| {
+        checkRequirements(allocator, s);
+    }
+
+    return try merged.toOwnedSlice(allocator);
 }
 
 // ── Installation ────────────────────────────────────────────────
@@ -4707,87 +4675,6 @@ test "listSkillsMerged runs checkRequirements" {
     // checkRequirements should have been called by listSkillsMerged
     try std.testing.expect(!skills[0].available);
     try std.testing.expect(std.mem.indexOf(u8, skills[0].missing_deps, "bin:nullclaw_fake_bin_zzz") != null);
-}
-
-test "listSkillsFromRoots merges workspace and materialized cloud roots" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.makePath("workspace/skills/local-only");
-    try tmp.dir.makePath("workspace/skills/shared");
-    try tmp.dir.makePath("cloud-cache/skills/cloud-only");
-    try tmp.dir.makePath("cloud-cache/skills/shared");
-
-    try tmp.dir.writeFile(.{
-        .sub_path = "workspace/skills/local-only/skill.json",
-        .data = "{\"name\": \"local-only\", \"description\": \"workspace skill\"}",
-    });
-    try tmp.dir.writeFile(.{
-        .sub_path = "workspace/skills/shared/skill.json",
-        .data = "{\"name\": \"shared\", \"description\": \"workspace version\"}",
-    });
-    try tmp.dir.writeFile(.{
-        .sub_path = "cloud-cache/skills/cloud-only/skill.json",
-        .data = "{\"name\": \"cloud-only\", \"description\": \"cloud skill\"}",
-    });
-    try tmp.dir.writeFile(.{
-        .sub_path = "cloud-cache/skills/shared/skill.json",
-        .data = "{\"name\": \"shared\", \"description\": \"cloud version\"}",
-    });
-
-    const base = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(base);
-    const workspace_root = try std.fs.path.join(allocator, &.{ base, "workspace" });
-    defer allocator.free(workspace_root);
-    const cloud_root = try std.fs.path.join(allocator, &.{ base, "cloud-cache" });
-    defer allocator.free(cloud_root);
-
-    const skills = try listSkillsFromRoots(allocator, &.{ workspace_root, cloud_root }, null);
-    defer freeSkills(allocator, skills);
-
-    try std.testing.expectEqual(@as(usize, 3), skills.len);
-
-    var found_local_only = false;
-    var found_cloud_only = false;
-    var shared_desc: ?[]const u8 = null;
-    for (skills) |skill| {
-        if (std.mem.eql(u8, skill.name, "local-only")) found_local_only = true;
-        if (std.mem.eql(u8, skill.name, "cloud-only")) found_cloud_only = true;
-        if (std.mem.eql(u8, skill.name, "shared")) shared_desc = skill.description;
-    }
-
-    try std.testing.expect(found_local_only);
-    try std.testing.expect(found_cloud_only);
-    try std.testing.expectEqualStrings("cloud version", shared_desc.?);
-}
-
-test "listSkillsFromRoots loads direct materialized skill roots" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.makePath("cloud-cache/materialized-skill");
-    try tmp.dir.writeFile(.{
-        .sub_path = "cloud-cache/materialized-skill/skill.json",
-        .data = "{\"name\": \"materialized-skill\", \"description\": \"direct root\"}",
-    });
-    try tmp.dir.writeFile(.{
-        .sub_path = "cloud-cache/materialized-skill/SKILL.md",
-        .data = "Cloud materialized skill instructions.",
-    });
-
-    const base = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(base);
-    const cloud_root = try std.fs.path.join(allocator, &.{ base, "cloud-cache", "materialized-skill" });
-    defer allocator.free(cloud_root);
-
-    const skills = try listSkillsFromRoots(allocator, &.{cloud_root}, null);
-    defer freeSkills(allocator, skills);
-
-    try std.testing.expectEqual(@as(usize, 1), skills.len);
-    try std.testing.expectEqualStrings("materialized-skill", skills[0].name);
-    try std.testing.expectEqualStrings("direct root", skills[0].description);
 }
 
 // ── SyncResult API Tests ────────────────────────────────────────

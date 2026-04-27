@@ -1,4 +1,5 @@
 const std = @import("std");
+const std_compat = @import("compat");
 const client_mod = @import("../matrix/client.zig");
 const store_mod = @import("../matrix/store.zig");
 const megolm = @import("megolm.zig");
@@ -239,7 +240,7 @@ pub const KeyManager = struct {
             return false;
         }
 
-        const pickled = std.fs.cwd().readFileAlloc(self.allocator, pickle_path, 64 * 1024) catch |err| switch (err) {
+        const pickled = std_compat.fs.cwd().readFileAlloc(self.allocator, pickle_path, 64 * 1024) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
         };
@@ -1269,7 +1270,7 @@ pub const KeyManager = struct {
         if (try self.store.loadMegolmOutbound(allocator, room_id)) |row| {
             defer row.deinit(allocator);
             const should_rotate = row.message_index >= row.rotation_messages or
-                std.time.milliTimestamp() - row.created_at >= row.rotation_ms;
+                std_compat.time.milliTimestamp() - row.created_at >= row.rotation_ms;
             if (!should_rotate) {
                 const pickle_key = self.derivePickleKey();
                 const session = try megolm.MegolmOutboundSession.fromPickle(
@@ -1293,7 +1294,7 @@ pub const KeyManager = struct {
         return .{
             .session = session,
             .session_id = session_id,
-            .created_at = std.time.milliTimestamp(),
+            .created_at = std_compat.time.milliTimestamp(),
             .rotation_messages = 100,
             .rotation_ms = 7 * 24 * 60 * 60 * 1000,
             .is_new = true,
@@ -2044,7 +2045,7 @@ test "KeyManager.queuePendingA2D frees partial duplicates on out of memory" {
 test "KeyManager.persistToStore and loadFromStore keep restored sessions clean" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
@@ -2127,7 +2128,7 @@ test "KeyManager imports a legacy sidecar account into store once" {
     defer tmp.cleanup();
 
     const allocator = std.testing.allocator;
-    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(tmp_path);
 
     const pickle_path = try std.fs.path.join(allocator, &.{ tmp_path, "credentials.json.olm" });
@@ -2140,7 +2141,7 @@ test "KeyManager imports a legacy sidecar account into store once" {
     const pickled = try legacy_account.pickle(allocator, legacy_pickle_key);
     defer allocator.free(pickled);
 
-    const file = try std.fs.cwd().createFile(pickle_path, .{});
+    const file = try std_compat.fs.cwd().createFile(pickle_path, .{});
     defer file.close();
     try file.writeAll(pickled);
 
@@ -2171,7 +2172,7 @@ test "KeyManager imports a legacy sidecar account into store once" {
 test "KeyManager.loadFromStore recovers staged outbound Olm session after persist failure" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(path);
     const db_path = try std.fs.path.join(std.testing.allocator, &.{ path, "test.db" });
     defer std.testing.allocator.free(db_path);
